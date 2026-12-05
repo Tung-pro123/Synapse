@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SynapseMessageContract",
+  "description": "Format JSON thống nhất giữa Streaming (Tùng) <-> AI Engine (Bình) <-> Dashboard/Eval (Nhật). Cập nhật theo schema chính thức của BTC khi nhận đề.",
+  "input_example": {
+    "message_id": "msg_001",
+    "conversation_id": "conv_12345",
+    "user_id": "user_999",
+    "channel": "facebook_comment",
+    "text": "Shop giao thiếu 1 cái áo ròi, ko rep ib à 😡",
+    "timestamp": "2026-12-06T09:00:00+07:00",
+    "metadata": {}
+  },
+  "output_example": {
+    "message_id": "msg_001",
+    "conversation_id": "conv_12345",
+    "action": "escalate",
+    "intent": "complaint_missing_item",
+    "sentiment": "negative",
+    "confidence": 0.91,
+    "reply_text": "Dạ em xin lỗi anh/chị rất nhiều vì sự cố thiếu hàng ạ. Em đã chuyển thông tin cho bộ phận hỗ trợ ưu tiên kiểm tra và phản hồi anh/chị ngay.",
+    "rag_sources": [
+      "policy_missing_item_v2.md"
+    ],
+    "guardrail_passed": true,
+    "retry_count": 0,
+    "latency_ms": 420
+  }
+}
