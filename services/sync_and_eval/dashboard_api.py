@@ -1,0 +1,926 @@
+"""FastAPI backend for the Synapse Command Center Dashboard."""
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from typing import Any, Literal
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import httpx
+from pydantic import BaseModel, Field
+
+from services.sync_and_eval.db import get_db, init_db
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+class MockEventPayload(BaseModel):
+    """Unified event payload matching SynapseMessageContract for mock/Kafka ingestion."""
+
+    message_id: str = Field(default_factory=lambda: f"msg_{uuid4().hex[:8]}")
+    conversation_id: str = Field(default_factory=lambda: f"conv_{uuid4().hex[:6]}")
+    user_id: str = "user_demo"
+    channel: str = "facebook_comment"
+    text: str
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+    action: Literal["reply", "ignore", "escalate"] = "reply"
+    intent: str = "general_inquiry"
+    sentiment: str = "neutral"
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    reply_text: str = ""
+    rag_sources: list[str] = Field(default_factory=list)
+    guardrail_passed: bool = True
+    retry_count: int = Field(default=0, ge=0)
+    latency_ms: int = Field(default=150, ge=0)
+
+    escalation_reason: str | None = None
+    delivery_status: Literal["sent", "retrying", "dlq"] | None = None
+    last_error: str | None = None
+
+
+class ResolveEscalationRequest(BaseModel):
+    """Payload for human-in-the-loop escalation resolution."""
+
+    status: Literal["approved", "edited_sent", "dismissed"] = "approved"
+    human_reply: str | None = None
+    reviewed_by: str = "CSKH_Agent"
+
+
+class RegisterRequest(BaseModel):
+    """User registration payload supporting First/Last name + Email or Username."""
+
+    first_name: str = Field(default="", max_length=60)
+    last_name: str = Field(default="", max_length=60)
+    username: str | None = Field(default=None, min_length=3, max_length=40, pattern=r"^[a-zA-Z0-9_.-]+$")
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    """User login payload (supports email or username)."""
+
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    """OWASP-compliant password change payload."""
+
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ProfileUpdateRequest(BaseModel):
+    """Operator profile update payload."""
+
+    email: str = Field(min_length=5, max_length=120)
+    bio: str = Field(default="", max_length=160)
+    links: list[str] = Field(default_factory=list, max_length=5)
+
+
+class AIConfigUpdateRequest(BaseModel):
+    """Profile AI provider, key pool, and local endpoint configuration."""
+
+    provider: Literal["openai", "deepseek", "openrouter", "ollama_local"] = "openai"
+    model_name: str = "gpt-4o-mini"
+    api_keys: list[str] | None = None
+    local_endpoint: str = "http://localhost:11434"
+
+
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_MINUTES = 5
+SESSION_TTL_HOURS = 24
+COMMON_PASSWORDS = {"password", "12345678", "qwerty123", "admin123", "letmein1"}
+DUMMY_HASH = "0" * 32 + "$" + "0" * 64
+
+
+def validate_password_strength(password: str) -> None:
+    """Enforce OWASP ASVS password complexity rules."""
+    if password.lower() in COMMON_PASSWORDS:
+        raise HTTPException(status_code=400, detail="Mật khẩu nằm trong danh sách mật khẩu yếu phổ biến")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Mật khẩu phải có ít nhất 8 ký tự")
+    if not (re.search(r"[A-Z]", password) and re.search(r"[a-z]", password) and re.search(r"\d", password)):
+        raise HTTPException(
+            status_code=400,
+            detail="Mật khẩu phải chứa ít nhất 1 chữ hoa, 1 chữ thường và 1 chữ số",
+        )
+
+
+def hash_token(raw_token: str) -> str:
+    """Hash a session token with SHA-256 before storing or querying in DB."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    """Hash password with PBKDF2-HMAC-SHA256 (310,000 iterations per OWASP) and a random salt."""
+    used_salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), used_salt.encode("utf-8"), 310_000)
+    return f"{used_salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify password against stored PBKDF2 hash in constant time."""
+    if "$" not in stored_hash:
+        return False
+    salt, _ = stored_hash.split("$", 1)
+    return hmac.compare_digest(hash_password(password, salt), stored_hash)
+
+
+def mask_api_key(key: str) -> str:
+    """Mask an API key for safe UI display."""
+    cleaned = key.strip()
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:5]}...{cleaned[-4:]}"
+
+
+async def get_current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Resolve authenticated user from Bearer token using hashed token lookup and TTL check."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
+    raw_token = authorization.removeprefix("Bearer ").strip()
+    token_digest = hash_token(raw_token)
+    now_iso = utc_now_iso()
+
+    async with get_db() as db:
+        cursor = await db.execute(
+            """
+            SELECT u.id, u.username, u.email, u.role, u.bio, u.links_json, u.created_at, s.expires_at
+            FROM sessions s
+            JOIN users u ON s.user_id = u.id
+            WHERE s.token_hash = ?
+            """,
+            (token_digest,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="Session expired or invalid")
+        if row["expires_at"] <= now_iso:
+            await db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_digest,))
+            await db.commit()
+            raise HTTPException(status_code=401, detail="Session expired")
+
+    result = dict(row)
+    result["links"] = json.loads(result.pop("links_json", "[]") or "[]")
+    result.pop("expires_at", None)
+    return result
+
+
+class ConnectionManager:
+    """Manages active WebSocket connections for real-time dashboard updates."""
+
+    def __init__(self) -> None:
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket) -> None:
+        """Accept and register a new WebSocket client."""
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        """Remove a disconnected WebSocket client."""
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        """Send a JSON message to all connected clients, pruning dead sockets."""
+        stale: list[WebSocket] = []
+        for connection in self.active_connections:
+            try:
+                await connection.send_json(message)
+            except Exception:
+                stale.append(connection)
+
+        for connection in stale:
+            self.disconnect(connection)
+
+
+manager = ConnectionManager()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Initialize SQLite schema on startup."""
+    await init_db()
+    yield
+
+
+app = FastAPI(title="Synapse Dashboard API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def add_owasp_security_headers(request: Request, call_next):
+    """Attach OWASP-recommended security headers and disable caching on auth/profile routes."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith(("/api/auth", "/api/profile")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def ingest_event(event: MockEventPayload) -> dict[str, Any]:
+    """Persist an incoming event to SQLite and broadcast it over WebSocket."""
+    now = utc_now_iso()
+    delivery_status = event.delivery_status
+    if delivery_status is None and event.action == "reply":
+        delivery_status = "dlq" if event.retry_count >= 3 else ("retrying" if event.retry_count > 0 else "sent")
+
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                raw_text = excluded.raw_text,
+                channel = excluded.channel
+            """,
+            (
+                event.message_id,
+                event.conversation_id,
+                event.user_id,
+                event.channel,
+                event.text,
+                event.timestamp,
+            ),
+        )
+
+        await db.execute(
+            """
+            INSERT INTO ai_results (
+                message_id, action, intent, sentiment, confidence,
+                reply_text, rag_sources, guardrail_passed, latency_ms, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                action = excluded.action,
+                intent = excluded.intent,
+                sentiment = excluded.sentiment,
+                confidence = excluded.confidence,
+                reply_text = excluded.reply_text,
+                rag_sources = excluded.rag_sources,
+                guardrail_passed = excluded.guardrail_passed,
+                latency_ms = excluded.latency_ms
+            """,
+            (
+                event.message_id,
+                event.action,
+                event.intent,
+                event.sentiment,
+                event.confidence,
+                event.reply_text,
+                json.dumps(event.rag_sources, ensure_ascii=False),
+                int(event.guardrail_passed),
+                event.latency_ms,
+                now,
+            ),
+        )
+
+        if event.action == "escalate":
+            reason = event.escalation_reason or (
+                "Guardrail blocked" if not event.guardrail_passed else f"Sentiment={event.sentiment}, Confidence={event.confidence:.2f}"
+            )
+            await db.execute(
+                """
+                INSERT INTO escalations (message_id, reason, status, created_at)
+                VALUES (?, ?, 'pending', ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    reason = excluded.reason
+                """,
+                (event.message_id, reason, now),
+            )
+
+        if delivery_status is not None:
+            await db.execute(
+                """
+                INSERT INTO delivery_logs (message_id, status, retry_count, last_error, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    status = excluded.status,
+                    retry_count = excluded.retry_count,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    event.message_id,
+                    delivery_status,
+                    event.retry_count,
+                    event.last_error,
+                    now,
+                ),
+            )
+
+        await db.commit()
+
+    record = event.model_dump()
+    record["delivery_status"] = delivery_status
+    await manager.broadcast({"type": "new_event", "data": record})
+    return record
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    """Return service health status."""
+    return {"status": "ok"}
+
+
+@app.websocket("/ws/dashboard")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    """Stream real-time events to connected Dashboard clients."""
+    await manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
+
+
+@app.post("/mock/event")
+async def post_mock_event(payload: MockEventPayload) -> dict[str, Any]:
+    """Ingest a mock event into SQLite and broadcast it to the Dashboard."""
+    record = await ingest_event(payload)
+    return {"status": "ingested", "data": record}
+
+
+def _build_date_clause(column: str, start_date: str | None, end_date: str | None) -> tuple[str, list[str]]:
+    """Build parameterized SQL date range filter clauses."""
+    clauses: list[str] = []
+    params: list[str] = []
+    if start_date:
+        clauses.append(f"{column} >= ?")
+        params.append(start_date)
+    if end_date:
+        clauses.append(f"{column} <= ?")
+        params.append(end_date)
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
+
+@app.get("/api/stats")
+async def get_stats(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return aggregated metrics for Live Metrics and System Health tabs."""
+    ai_where, ai_params = _build_date_clause("created_at", start_date, end_date)
+    del_where, del_params = _build_date_clause("updated_at", start_date, end_date)
+    esc_where, esc_params = _build_date_clause("created_at", start_date, end_date)
+    esc_filter = f"{esc_where} AND status = 'pending'" if esc_where else " WHERE status = 'pending'"
+
+    async with get_db() as db:
+        cursor = await db.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN action = 'reply' THEN 1 ELSE 0 END) AS reply_count,
+                SUM(CASE WHEN action = 'ignore' THEN 1 ELSE 0 END) AS ignore_count,
+                SUM(CASE WHEN action = 'escalate' THEN 1 ELSE 0 END) AS escalate_count,
+                SUM(CASE WHEN guardrail_passed = 0 THEN 1 ELSE 0 END) AS guardrail_blocked,
+                COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
+            FROM ai_results{ai_where}
+            """,
+            tuple(ai_params),
+        )
+        ai_row = await cursor.fetchone()
+
+        lat_cursor = await db.execute(
+            f"SELECT latency_ms FROM ai_results{ai_where} ORDER BY latency_ms ASC",
+            tuple(ai_params),
+        )
+        latencies = [row["latency_ms"] for row in await lat_cursor.fetchall()]
+        p95_latency = latencies[int(0.95 * (len(latencies) - 1))] if latencies else 0
+
+        del_cursor = await db.execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
+                SUM(CASE WHEN status = 'retrying' THEN 1 ELSE 0 END) AS retrying_count,
+                SUM(CASE WHEN status = 'dlq' THEN 1 ELSE 0 END) AS dlq_count
+            FROM delivery_logs{del_where}
+            """,
+            tuple(del_params),
+        )
+        del_row = await del_cursor.fetchone()
+
+        esc_cursor = await db.execute(
+            f"SELECT COUNT(*) AS pending_escalations FROM escalations{esc_filter}",
+            tuple(esc_params),
+        )
+        esc_row = await esc_cursor.fetchone()
+
+    return {
+        "total_messages": ai_row["total"] or 0,
+        "reply_count": ai_row["reply_count"] or 0,
+        "ignore_count": ai_row["ignore_count"] or 0,
+        "escalate_count": ai_row["escalate_count"] or 0,
+        "guardrail_blocked": ai_row["guardrail_blocked"] or 0,
+        "avg_latency_ms": round(float(ai_row["avg_latency_ms"] or 0), 1),
+        "p95_latency_ms": p95_latency,
+        "sent_count": del_row["sent_count"] or 0,
+        "retrying_count": del_row["retrying_count"] or 0,
+        "dlq_count": del_row["dlq_count"] or 0,
+        "pending_escalations": esc_row["pending_escalations"] or 0,
+    }
+
+
+@app.get("/api/messages")
+async def list_recent_messages(
+    limit: int = Query(default=50, ge=1, le=500),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    """Return recent processed messages joined with AI results."""
+    msg_where, msg_params = _build_date_clause("a.created_at", start_date, end_date)
+    async with get_db() as db:
+        cursor = await db.execute(
+            f"""
+            SELECT
+                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.created_at,
+                a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                a.rag_sources, a.guardrail_passed, a.latency_ms,
+                d.status AS delivery_status, d.retry_count
+            FROM messages m
+            JOIN ai_results a ON m.message_id = a.message_id
+            LEFT JOIN delivery_logs d ON m.message_id = d.message_id
+            {msg_where}
+            ORDER BY a.id DESC
+            LIMIT ?
+            """,
+            (*msg_params, limit),
+        )
+        rows = await cursor.fetchall()
+
+    results = []
+    for row in rows:
+        item = dict(row)
+        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["guardrail_passed"] = bool(item["guardrail_passed"])
+        results.append(item)
+    return results
+
+
+@app.get("/api/escalations")
+async def list_escalations(status: str = Query(default="pending")) -> list[dict[str, Any]]:
+    """Return escalation tickets filtered by status (or 'all')."""
+    query = """
+        SELECT
+            e.id, e.message_id, e.reason, e.status, e.human_reply, e.reviewed_by, e.reviewed_at, e.created_at,
+            m.channel, m.user_id, m.raw_text,
+            a.intent, a.sentiment, a.confidence, a.reply_text AS ai_draft_reply, a.rag_sources
+        FROM escalations e
+        JOIN messages m ON e.message_id = m.message_id
+        JOIN ai_results a ON e.message_id = a.message_id
+    """
+    params: tuple[Any, ...] = ()
+    if status != "all":
+        query += " WHERE e.status = ?"
+        params = (status,)
+    query += " ORDER BY e.id DESC"
+
+    async with get_db() as db:
+        cursor = await db.execute(query, params)
+        rows = await cursor.fetchall()
+
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        items.append(item)
+    return items
+
+
+@app.post("/api/escalations/{escalation_id}/resolve")
+async def resolve_escalation(escalation_id: int, body: ResolveEscalationRequest) -> dict[str, Any]:
+    """Approve, edit-and-send, or dismiss an escalation ticket."""
+    now = utc_now_iso()
+    async with get_db() as db:
+        cursor = await db.execute("SELECT id, message_id FROM escalations WHERE id = ?", (escalation_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Escalation {escalation_id} not found")
+
+        await db.execute(
+            """
+            UPDATE escalations
+            SET status = ?, human_reply = ?, reviewed_by = ?, reviewed_at = ?
+            WHERE id = ?
+            """,
+            (body.status, body.human_reply, body.reviewed_by, now, escalation_id),
+        )
+        await db.commit()
+
+    resolved_payload = {
+        "id": escalation_id,
+        "message_id": row["message_id"],
+        "status": body.status,
+        "human_reply": body.human_reply,
+        "reviewed_by": body.reviewed_by,
+        "reviewed_at": now,
+    }
+    await manager.broadcast({"type": "escalation_resolved", "data": resolved_payload})
+    return {"status": "resolved", "data": resolved_payload}
+
+
+@app.get("/api/delivery-logs")
+async def list_delivery_logs(status: str = Query(default="all")) -> list[dict[str, Any]]:
+    """Return delivery retry and DLQ logs for the System Health tab."""
+    query = """
+        SELECT d.id, d.message_id, d.status, d.retry_count, d.last_error, d.updated_at,
+               m.channel, m.raw_text
+        FROM delivery_logs d
+        JOIN messages m ON d.message_id = m.message_id
+    """
+    params: tuple[Any, ...] = ()
+    if status != "all":
+        query += " WHERE d.status = ?"
+        params = (status,)
+    query += " ORDER BY d.id DESC LIMIT 100"
+
+    async with get_db() as db:
+        cursor = await db.execute(query, params)
+        rows = await cursor.fetchall()
+
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/auth/register")
+async def register_user(body: RegisterRequest, request: Request) -> dict[str, Any]:
+    """Register a new operator account enforcing OWASP password policy."""
+    validate_password_strength(body.password)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(hours=SESSION_TTL_HOURS)).isoformat()
+    password_hash = hash_password(body.password)
+    raw_token = secrets.token_urlsafe(32)
+    token_digest = hash_token(raw_token)
+    user_agent = (request.headers.get("user-agent") or "")[:120]
+
+    clean_email = body.email.strip().lower()
+    derived_handle = re.sub(r"[^a-zA-Z0-9_.-]", "", clean_email.split("@")[0])[:30] or "operator"
+    username = body.username or f"{derived_handle}_{secrets.token_hex(2)}"
+    full_name = f"{body.first_name.strip()} {body.last_name.strip()}".strip()
+
+    async with get_db() as db:
+        existing = await (
+            await db.execute(
+                "SELECT id FROM users WHERE username = ? OR lower(email) = ?",
+                (username, clean_email),
+            )
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="Email hoặc tên đăng nhập đã được sử dụng")
+
+        cursor = await db.execute(
+            """
+            INSERT INTO users (username, email, password_hash, role, bio, links_json, created_at)
+            VALUES (?, ?, ?, 'operator', ?, '[]', ?)
+            """,
+            (username, clean_email, password_hash, full_name, now),
+        )
+        user_id = cursor.lastrowid
+        await db.execute(
+            "INSERT INTO sessions (token_hash, user_id, user_agent, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+            (token_digest, user_id, user_agent, expires_at, now),
+        )
+        await db.execute(
+            """
+            INSERT INTO ai_configs (user_id, provider, model_name, api_keys_json, active_key_index, local_endpoint, updated_at)
+            VALUES (?, 'openai', 'gpt-4o-mini', '[]', 0, 'http://localhost:11434', ?)
+            """,
+            (user_id, now),
+        )
+        await db.commit()
+
+    return {
+        "token": raw_token,
+        "expires_at": expires_at,
+        "user": {
+            "id": user_id,
+            "username": username,
+            "email": clean_email,
+            "role": "operator",
+            "bio": full_name,
+            "links": [],
+        },
+    }
+
+
+@app.post("/api/auth/login")
+async def login_user(body: LoginRequest, request: Request) -> dict[str, Any]:
+    """Authenticate credentials (by username or email) with OWASP lockout and constant-time check."""
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(hours=SESSION_TTL_HOURS)).isoformat()
+    user_agent = (request.headers.get("user-agent") or "")[:120]
+    identifier = body.username.strip()
+
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                """
+                SELECT id, username, email, password_hash, role, bio, links_json, failed_attempts, locked_until
+                FROM users WHERE username = ? OR lower(email) = lower(?)
+                """,
+                (identifier, identifier),
+            )
+        ).fetchone()
+
+        if row is not None and row["locked_until"] and row["locked_until"] > now:
+            raise HTTPException(
+                status_code=429,
+                detail="Tài khoản tạm khóa 5 phút do đăng nhập sai quá 5 lần (OWASP Brute-force Protection)",
+            )
+
+        stored_hash = row["password_hash"] if row is not None else DUMMY_HASH
+        is_valid = verify_password(body.password, stored_hash)
+
+        if row is None or not is_valid:
+            if row is not None:
+                attempts = (row["failed_attempts"] or 0) + 1
+                locked_until = (
+                    (now_dt + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()
+                    if attempts >= MAX_FAILED_ATTEMPTS
+                    else None
+                )
+                await db.execute(
+                    "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, locked_until, row["id"]),
+                )
+                await db.commit()
+            raise HTTPException(status_code=401, detail="Tên đăng nhập hoặc mật khẩu không đúng")
+
+        raw_token = secrets.token_urlsafe(32)
+        token_digest = hash_token(raw_token)
+        await db.execute(
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
+            (row["id"],),
+        )
+        await db.execute(
+            "INSERT INTO sessions (token_hash, user_id, user_agent, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+            (token_digest, row["id"], user_agent, expires_at, now),
+        )
+        await db.commit()
+
+    return {
+        "token": raw_token,
+        "expires_at": expires_at,
+        "user": {
+            "id": row["id"],
+            "username": row["username"],
+            "email": row["email"],
+            "role": row["role"],
+            "bio": row["bio"],
+            "links": json.loads(row["links_json"] or "[]"),
+        },
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout_user(authorization: str | None = Header(default=None)) -> dict[str, str]:
+    """Revoke the current session token on the server."""
+    if authorization and authorization.startswith("Bearer "):
+        token_digest = hash_token(authorization.removeprefix("Bearer ").strip())
+        async with get_db() as db:
+            await db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_digest,))
+            await db.commit()
+    return {"status": "logged_out"}
+
+
+@app.post("/api/auth/logout-all")
+async def logout_all_sessions(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
+    """Revoke all active sessions for the authenticated user."""
+    async with get_db() as db:
+        await db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        await db.commit()
+    return {"status": "all_sessions_revoked"}
+
+
+@app.get("/api/auth/sessions")
+async def list_active_sessions(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
+    """List active non-expired sessions for the authenticated user."""
+    now = utc_now_iso()
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT substr(token_hash, 1, 10) AS session_id, user_agent, expires_at, created_at
+                FROM sessions WHERE user_id = ? AND expires_at > ?
+                ORDER BY created_at DESC
+                """,
+                (user["id"], now),
+            )
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/auth/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    """Verify current password, enforce complexity on new password, and revoke old sessions."""
+    validate_password_strength(body.new_password)
+    async with get_db() as db:
+        row = await (
+            await db.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],))
+        ).fetchone()
+        if row is None or not verify_password(body.current_password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Mật khẩu hiện tại không đúng")
+
+        new_hash = hash_password(body.new_password)
+        await db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
+        await db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        await db.commit()
+    return {"status": "password_updated"}
+
+
+@app.get("/api/auth/me")
+async def get_me(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Return the currently authenticated user profile."""
+    return user
+
+
+@app.put("/api/profile")
+async def update_profile(
+    body: ProfileUpdateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Update operator public email, bio (max 160 chars), and up to 5 profile links."""
+    cleaned_links = [link.strip() for link in body.links if link.strip()][:5]
+    async with get_db() as db:
+        await db.execute(
+            "UPDATE users SET email = ?, bio = ?, links_json = ? WHERE id = ?",
+            (body.email.strip(), body.bio.strip(), json.dumps(cleaned_links), user["id"]),
+        )
+        await db.commit()
+        row = await (
+            await db.execute(
+                "SELECT id, username, email, role, bio, links_json, created_at FROM users WHERE id = ?",
+                (user["id"],),
+            )
+        ).fetchone()
+    result = dict(row)
+    result["links"] = json.loads(result.pop("links_json", "[]") or "[]")
+    return result
+
+
+def _format_ai_config(row: Any) -> dict[str, Any]:
+    raw_keys: list[str] = json.loads(row["api_keys_json"] or "[]")
+    active_idx = row["active_key_index"] if raw_keys else 0
+    if raw_keys and active_idx >= len(raw_keys):
+        active_idx = 0
+    return {
+        "provider": row["provider"],
+        "model_name": row["model_name"],
+        "masked_keys": [mask_api_key(k) for k in raw_keys],
+        "key_count": len(raw_keys),
+        "active_key_index": active_idx,
+        "active_key_masked": mask_api_key(raw_keys[active_idx]) if raw_keys else None,
+        "local_endpoint": row["local_endpoint"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/api/profile/ai-config")
+async def get_ai_config(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Return the user's AI provider, masked key pool, and local endpoint settings."""
+    async with get_db() as db:
+        row = await (
+            await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+        if row is None:
+            now = utc_now_iso()
+            await db.execute(
+                """
+                INSERT INTO ai_configs (user_id, provider, model_name, api_keys_json, active_key_index, local_endpoint, updated_at)
+                VALUES (?, 'openai', 'gpt-4o-mini', '[]', 0, 'http://localhost:11434', ?)
+                """,
+                (user["id"], now),
+            )
+            await db.commit()
+            row = await (
+                await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+            ).fetchone()
+    return _format_ai_config(row)
+
+
+@app.put("/api/profile/ai-config")
+async def update_ai_config(
+    body: AIConfigUpdateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Update AI provider, model, key pool, or local AI endpoint."""
+    now = utc_now_iso()
+    async with get_db() as db:
+        row = await (
+            await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+        existing_keys: list[str] = json.loads(row["api_keys_json"] or "[]") if row else []
+        cleaned_keys = (
+            [k.strip() for k in body.api_keys if k.strip()]
+            if body.api_keys is not None
+            else existing_keys
+        )
+
+        await db.execute(
+            """
+            INSERT INTO ai_configs (user_id, provider, model_name, api_keys_json, active_key_index, local_endpoint, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                provider = excluded.provider,
+                model_name = excluded.model_name,
+                api_keys_json = excluded.api_keys_json,
+                local_endpoint = excluded.local_endpoint,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user["id"],
+                body.provider,
+                body.model_name,
+                json.dumps(cleaned_keys),
+                body.local_endpoint.rstrip("/"),
+                now,
+            ),
+        )
+        await db.commit()
+        updated = await (
+            await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+    return _format_ai_config(updated)
+
+
+@app.post("/api/profile/ai-config/rotate-key")
+async def rotate_api_key(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Rotate to the next API key in the user's configured key pool."""
+    now = utc_now_iso()
+    async with get_db() as db:
+        row = await (
+            await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="AI config not found")
+        keys: list[str] = json.loads(row["api_keys_json"] or "[]")
+        if len(keys) < 2:
+            raise HTTPException(status_code=400, detail="Cần ít nhất 2 API key trong pool để xoay")
+
+        next_idx = (row["active_key_index"] + 1) % len(keys)
+        await db.execute(
+            "UPDATE ai_configs SET active_key_index = ?, updated_at = ? WHERE user_id = ?",
+            (next_idx, now, user["id"]),
+        )
+        await db.commit()
+        updated = await (
+            await db.execute("SELECT * FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+    return _format_ai_config(updated)
+
+
+@app.post("/api/profile/ai-config/test-local")
+async def test_local_ai(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Ping the configured local AI endpoint (e.g., Ollama /api/tags or /v1/models)."""
+    async with get_db() as db:
+        row = await (
+            await db.execute("SELECT local_endpoint FROM ai_configs WHERE user_id = ?", (user["id"],))
+        ).fetchone()
+    endpoint = (row["local_endpoint"] if row else "http://localhost:11434").rstrip("/")
+
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for path in ("/api/tags", "/v1/models", "/health"):
+            try:
+                res = await client.get(f"{endpoint}{path}")
+                if res.status_code == 200:
+                    return {
+                        "connected": True,
+                        "endpoint": endpoint,
+                        "probe_path": path,
+                        "detail": "Kết nối Local AI thành công!",
+                    }
+            except Exception:
+                continue
+
+    return {
+        "connected": False,
+        "endpoint": endpoint,
+        "probe_path": None,
+        "detail": f"Không thể kết nối tới {endpoint} (Hãy chắc chắn Ollama/LocalAI đang bật)",
+    }

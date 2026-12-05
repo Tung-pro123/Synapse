@@ -24,6 +24,10 @@ build/
 logs/
 *.log
 tmp/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
 
 # IDE & OS
 .vscode/
