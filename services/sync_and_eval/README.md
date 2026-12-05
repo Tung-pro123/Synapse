@@ -1,6 +1,10 @@
 # Knowledge Sync, Traffic Simulator & Evaluation (Nhật)
 
-Thư mục này chứa:
-- `sync/`: Đồng bộ thay đổi tri thức real-time vào RAG.
-- `simulator/`: Script giả lập 10.000 tương tác (nhiều kênh, teencode, spam, ca khó, giả lập rớt mạng).
-- `eval/`: Đo độ chính xác phân loại, chất lượng output theo label BTC và bộ test Pentest (Prompt Injection / PII).
+`dataset.py` tạo dữ liệu giả và so sánh nhãn `action` theo ID. Các lệnh sau chạy từ thư mục gốc.
+
+```powershell
+python -m services.streaming simulate --count 10000 --namespace load --output tmp/load.jsonl
+python -m services.streaming eval tmp/demo-output.jsonl data/samples/demo-labels.jsonl
+```
+
+Khi có dữ liệu BTC, dùng `--id-field` và `--label-field` để chỉ định cột trong file nhãn. Chỉ số hiện tại là độ chính xác phân loại `action` và số kết quả bị thiếu. Đồng bộ kho tri thức, tiêu chí chất lượng câu trả lời và màn hình demo sẽ nối theo đề.
