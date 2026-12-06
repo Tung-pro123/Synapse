@@ -2,6 +2,8 @@
 
 Synapse chuẩn bị cho Track 2 **AI Response Engine**. Luồng mẫu nhận tương tác, giới hạn tải gọi AI, ghi kết quả và đưa tương tác vào một trong ba nhánh `reply`, `ignore`, `escalate`. [Hợp đồng JSON nội bộ](contracts/message_contract.json) là bản dùng để tích hợp trong lúc chờ đề BTC.
 
+Đề chính thức hướng đến trợ lý LumaPlay trả lời theo tài liệu, lịch sử cập nhật và ngữ cảnh hội thoại. [Phân tích đề LumaPlay](docs/phan-tich-de-thi-track-2.md) · [Dashboard kết nối WebSocket](apps/dashboard/README.md)
+
 ## Chạy thử ngay
 
 Cả đội có thể bắt đầu bằng một lệnh diễn tập và dùng bảng phân công cho giờ đầu khi nhận đề. [Kế hoạch trước ngày thi](docs/ke-hoach-truoc-ngay-thi.md)
