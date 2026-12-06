@@ -27,8 +27,8 @@
   #status { padding: .4rem .7rem; border: 1px solid #344a64; border-radius: 99px; font-size: .85rem; text-align: center; }
   #status[data-state="receiving"], #status[data-state="waiting"] { color: #87e5b4; border-color: #316c54; }
   #status[data-state="retrying"], #status[data-state="error"] { color: #ffcb83; border-color: #845a33; }
-  #session, #detail, #form-error, #count, .empty { color: #aebdd0; font-size: .86rem; overflow-wrap: anywhere; }
-  #session:not(:empty), #detail:not(:empty), #form-error:not(:empty) { margin-top: .65rem; }
+  #session, #detail, #transport, #form-error, #count, .empty { color: #aebdd0; font-size: .86rem; overflow-wrap: anywhere; }
+  #session:not(:empty), #detail:not(:empty), #transport:not(:empty), #form-error:not(:empty) { margin-top: .65rem; }
   #form-error { color: #ffa69e; }
   .workspace { display: grid; grid-template-columns: 1.55fr 1fr; gap: 1rem; }
   .section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .65rem; }
@@ -80,6 +80,7 @@
     </form>
     <p id="form-error" role="alert"></p>
     <p id="session"></p>
+    <p id="transport"></p>
     <p id="detail"></p>
   </section>
   <div class="workspace">
@@ -214,6 +215,16 @@
         el('event-ai-answer').textContent = ai_result.answer;
         const cites = (ai_result.citations || []).join(', ') || 'Không có';
         el('event-ai-meta').textContent = `Citations: ${cites} · M4 Verifier: ${ai_result.guardrail_passed ? 'PASS' : 'FALLBACK'}`;
+        if (ai_result.transport?.mode === 'kafka') {
+          const {topic, partition, offset} = ai_result.transport;
+          el('event-ai-meta').textContent += ` · Kafka: ${topic} / partition ${partition} / offset ${offset}`;
+        }
+      } else if (ai_result?.status === 'failed') {
+        el('event-ai-box').hidden = false;
+        el('event-ai-badge').className = 'badge';
+        el('event-ai-badge').textContent = 'Xử lý thất bại';
+        el('event-ai-answer').textContent = ai_result.error_type || '';
+        el('event-ai-meta').textContent = '';
       }
       const p = envelope.payload ?? {};
       el('message').textContent = p.content ?? p.text ?? 'Bản tin chưa có trường nội dung.';
@@ -256,6 +267,14 @@
     el('status').textContent = statusLabels[state.status];
     el('session').textContent = [state.session.track_code, state.session.environment, state.session.stream_mode]
       .filter(Boolean).join(' · ');
+    const transport = state.transport;
+    if (transport?.mode === 'kafka') {
+      const errors = Object.values(transport.errors).filter(Boolean);
+      const info = `Kafka · ${transport.topic} · ${transport.pending_publish} chờ gửi · ${transport.published} đã gửi broker · ${transport.processed} đã ghi kết quả`;
+      el('transport').textContent = errors.length ? `${info} · ${errors.join(', ')}` : info;
+    } else {
+      el('transport').textContent = transport?.mode === 'local' ? 'Xử lý trực tiếp trong Python' : '';
+    }
     el('detail').textContent = state.detail;
     el('disconnect').disabled = sending || state.status === 'idle';
     connectionState = state;
@@ -274,9 +293,10 @@
     el('empty').textContent = page.events.length ? '' : params.has('q') ? 'Không có kết quả phù hợp.' : 'Chưa có event đã lưu.';
     el('newer').disabled = cursors.length === 1;
     el('older').disabled = !page.more;
-    const nextSignature = page.events.map(item => item.id).join(',');
+    const nextSignature = page.events.map(item => `${item.id}:${item.ai_status ?? ''}`).join(',');
     if (nextSignature === signature) return;
     signature = nextSignature;
+    const prior = latest.find(item => item.id === selected);
     latest = page.events;
     const rows = latest.map(record => {
       const row = document.createElement('tr');
@@ -297,6 +317,7 @@
     });
     el('events').replaceChildren(...rows);
     if (selected === null && latest.length) select(latest[0].id);
+    else if (prior && latest.some(item => item.id === selected && item.ai_status !== prior.ai_status)) select(selected);
   }
 
   async function refresh() {

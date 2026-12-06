@@ -58,7 +58,8 @@ def validate_url(url):
 
 
 class TrackReceiver:
-    def __init__(self, database, default_url=OFFICIAL_URL, engine=None):
+    def __init__(self, database, default_url=OFFICIAL_URL, engine=None,
+                 kafka_bootstrap=None, kafka_topic="track2-live-inputs"):
         validate_url(default_url)
         self.database = Path(database)
         self.database.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +89,14 @@ class TrackReceiver:
         self.detail = ""
         self.session = {}
         self.count = 0
-        self._ai_queue: queue.Queue | None = queue.Queue() if engine is not None else None
+        self.kafka = None
+        if kafka_bootstrap:
+            from .kafka_bridge import TrackKafkaBridge
+
+            if engine is None:
+                raise ValueError("Kafka transport requires an AI engine")
+            self.kafka = TrackKafkaBridge(self, kafka_bootstrap, kafka_topic)
+        self._ai_queue: queue.Queue | None = queue.Queue() if engine is not None and self.kafka is None else None
         self._ai_thread: threading.Thread | None = None
         if self._ai_queue is not None:
             self._ai_thread = threading.Thread(target=self._ai_worker, daemon=True)
@@ -96,10 +104,14 @@ class TrackReceiver:
 
     def snapshot(self):
         with self.lock:
-            return {
+            state = {
                 "url": self.url, "status": self.status, "detail": self.detail,
                 "session": dict(self.session), "count": self.count,
             }
+        state["transport"] = self.kafka.snapshot() if self.kafka else {
+            "mode": "local" if self.engine else "capture",
+        }
+        return state
 
     def page(self, before=None, query=""):
         needle = search_text(query)
@@ -141,6 +153,7 @@ class TrackReceiver:
             item = event_summary(row_id, received, json.loads(frame))
             if ai_raw:
                 ai = json.loads(ai_raw)
+                item["ai_status"] = ai.get("status")
                 item["recommended_action"] = ai.get("recommended_action")
                 item["confidence"] = ai.get("confidence")
                 item["citations"] = ai.get("citations") or []
@@ -192,6 +205,13 @@ class TrackReceiver:
             self.detail = ""
             self.session = {}
 
+    def close(self):
+        self.disconnect()
+        if self.kafka:
+            self.kafka.stop.set()
+        if self._ai_queue is not None:
+            self._ai_queue.put(None)
+
     def _status(self, stop, status, detail="", session=None):
         with self.lock:
             if not stop.is_set():
@@ -211,6 +231,8 @@ class TrackReceiver:
                     (url, received_at, frame),
                 )
                 row_id = cursor.lastrowid
+                if self.kafka is not None:
+                    db.execute("INSERT INTO track_kafka_outbox (event_row_id) VALUES (?)", (row_id,))
             self.count += 1
             self.status = "receiving"
             self.detail = ""
@@ -221,24 +243,37 @@ class TrackReceiver:
         while True:
             item = self._ai_queue.get()
             if item is None:
+                self._ai_queue.task_done()
                 break
             row_id, envelope = item
             try:
-                result = self.engine.process_envelope(envelope)
-                processed_at = datetime.now(timezone.utc).isoformat()
-                business_key = result.get("business_event_id") or result.get("message_id")
-                with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
-                    db.execute(
-                        """
-                        INSERT OR REPLACE INTO ai_results (event_row_id, business_key, processed_at, result_json)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (row_id, business_key, processed_at, json.dumps(result, ensure_ascii=False)),
-                    )
+                self.process_event(row_id, envelope)
             except Exception:
                 pass
             finally:
                 self._ai_queue.task_done()
+
+    def process_event(self, row_id, envelope, transport=None):
+        with closing(sqlite3.connect(self.database, timeout=5)) as db:
+            prior = db.execute("SELECT 1 FROM ai_results WHERE event_row_id = ?", (row_id,)).fetchone()
+        if prior:
+            return
+        result = self.engine.process_envelope(envelope)
+        for field in ("event_id", "business_event_id"):
+            if envelope.get(field) is not None:
+                result[field] = envelope[field]
+        if transport:
+            result["transport"] = transport
+        self.save_result(row_id, result)
+
+    def save_result(self, row_id, result):
+        processed_at = datetime.now(timezone.utc).isoformat()
+        business_key = result.get("business_event_id") or result.get("message_id")
+        with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
+            db.execute("""
+                INSERT INTO ai_results (event_row_id, business_key, processed_at, result_json)
+                VALUES (?, ?, ?, ?) ON CONFLICT(event_row_id) DO NOTHING
+            """, (row_id, business_key, processed_at, json.dumps(result, ensure_ascii=False)))
 
     def _receive(self, url, stop):
         delay = 1

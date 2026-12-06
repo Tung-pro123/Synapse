@@ -128,11 +128,14 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--url", default=OFFICIAL_URL, help="Prefill the dashboard URL")
     parser.add_argument("--db", type=Path, default=Path("tmp/track2-events.sqlite3"))
-    parser.add_argument("--kb", type=Path, default=None, help="Optional KB JSON/CSV/XLSX path or directory")
+    parser.add_argument("--kb", type=Path, default=None, help="Optional KB data path or directory")
+    parser.add_argument("--kafka-bootstrap", help="Enable the live Kafka bridge, e.g. localhost:9092")
+    parser.add_argument("--kafka-topic", default="track2-live-inputs")
     args = parser.parse_args()
     kb = KnowledgeBase.load_default(args.kb)
     engine = LumaResponseEngine(kb=kb, db_path=args.db)
-    receiver = TrackReceiver(args.db, args.url, engine=engine)
+    receiver = TrackReceiver(args.db, args.url, engine=engine,
+                             kafka_bootstrap=args.kafka_bootstrap, kafka_topic=args.kafka_topic)
     with ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler) as server:
         server.receiver = receiver
         server.engine = engine
@@ -140,7 +143,9 @@ def main():
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            receiver.disconnect()
+            pass
+        finally:
+            receiver.close()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import json
+import importlib.util
 import sqlite3
 import threading
 import time
@@ -6,6 +7,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 try:
     from websockets.sync.server import serve
@@ -15,6 +17,37 @@ except ModuleNotFoundError:
 
 @unittest.skipIf(serve is None, "Install apps/dashboard/requirements.txt for WebSocket tests")
 class TrackReceiverTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("confluent_kafka"), "Install streaming/requirements.txt")
+    def test_kafka_outbox_is_durable_and_result_is_idempotent(self):
+        from apps.dashboard.track2 import TrackReceiver
+
+        envelope = {
+            "type": "event", "event_id": "evt-retry", "business_event_id": "biz",
+            "payload": {"conversation_id": "conv", "content": "Tập đó chiếu lúc mấy giờ?"},
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "events.sqlite3"
+            engine = Mock()
+            engine.process_envelope.return_value = {"status": "processed", "event_id": "evt-original"}
+            with patch("apps.dashboard.kafka_bridge.ensure_topics"), patch("threading.Thread.start"):
+                receiver = TrackReceiver(path, engine=engine, kafka_bootstrap="localhost:9092")
+                with closing(sqlite3.connect(path)) as db:
+                    receiver._persist(db, receiver.stop, receiver.url, json.dumps(envelope), envelope)
+                self.assertEqual(receiver.snapshot()["transport"]["pending_publish"], 1)
+                first_group = receiver.kafka.group
+                receiver.close()
+                receiver = TrackReceiver(path, engine=engine, kafka_bootstrap="localhost:9092")
+            self.assertEqual(receiver.kafka.group, first_group)
+            self.assertEqual(receiver.snapshot()["transport"]["pending_publish"], 1)
+            row_id = receiver.page()["events"][0]["id"]
+            transport = {"mode": "kafka", "partition": 0, "offset": 9}
+            receiver.process_event(row_id, envelope, transport)
+            receiver.process_event(row_id, envelope, transport)
+            self.assertEqual(receiver.event(row_id)["ai_result"]["event_id"], "evt-retry")
+            self.assertEqual(receiver.event(row_id)["ai_result"]["transport"], transport)
+            engine.process_envelope.assert_called_once_with(envelope)
+            receiver.close()
+
     def test_switch_url_retains_retry_envelopes(self):
         from apps.dashboard.track2 import TrackReceiver
 
