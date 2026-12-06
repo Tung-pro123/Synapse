@@ -12,6 +12,7 @@ import {
   formatViewerName,
   formatVnDateTime,
 } from '@/lib/formatters';
+import { useTitleCatalog } from '@/lib/catalog';
 import { API_BASE_URL, type ActionType, type ConversationThread, type MessageItem, type WSMessage } from '../types';
 import PlatformLogo from './PlatformLogo';
 
@@ -63,6 +64,7 @@ function getThreadTitle(thread: ConversationThread): string {
 }
 
 export default function ConversationsView({ lastMessage }: ConversationsViewProps) {
+  const { resolveFilmTitle, resolveSourceTitle } = useTitleCatalog();
   const [threads, setThreads] = useState<ConversationThread[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeThread, setActiveThread] = useState<ConversationThread | null>(null);
@@ -480,7 +482,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                   <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px] font-mono text-muted-foreground">
                     <span>{msgCount} case</span>
                     {userCount > 1 && <span>• {userCount} khán giả</span>}
-                    {thread.film_id && <span>• {thread.film_id}</span>}
+                    {thread.film_id && <span>• {resolveFilmTitle(thread.film_id)}</span>}
                     {escCount > 0 && (
                       <span className="text-amber-600 dark:text-amber-400 font-semibold">
                         • {escCount} chờ hỗ trợ
@@ -518,9 +520,9 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                       </span>
                     )}
                   </p>
-                  <p className="text-xs text-muted-foreground font-mono">
-                    {activeThread.conversation_id}
-                    {activeThread.film_id ? ` • Phim ${activeThread.film_id}` : ''}
+                  <p className="text-xs text-muted-foreground">
+                    {formatConversationLabel(activeThread.conversation_id)}
+                    {activeThread.film_id ? ` • ${resolveFilmTitle(activeThread.film_id)}` : ''}
                     {` • ${activeThread.messages.length} case trong luồng`}
                     {threadHasContext ? ' • Có ngữ cảnh nối tiếp M3' : ''}
                   </p>
@@ -553,7 +555,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {visibleMessages.map((m) => {
+              {visibleMessages.map((m, idx) => {
                 const isAdminMsg = m.intent === 'human_support_reply';
                 const confPct = Math.round((m.confidence || 0) * 100);
                 const parentId = m.metadata?.parent_message_id;
@@ -564,8 +566,8 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                     ? m.metadata.trace_steps
                     : [
                         `Đầu vào: "${(m.raw_text || m.text || '').slice(0, 70)}"`,
-                        `Ngữ cảnh M3: ${parentId ? `Nối tiếp hội thoại từ #${parentId}` : 'Câu hỏi độc lập'}`,
-                        `Truy xuất RAG: ${m.rag_sources.length > 0 ? m.rag_sources.join(', ') : 'Không tìm thấy nguồn phù hợp'}`,
+                        `Ngữ cảnh M3: ${parentId ? 'Nối tiếp hội thoại trước đó' : 'Câu hỏi độc lập'}`,
+                        `Truy xuất RAG: ${m.rag_sources.length > 0 ? m.rag_sources.map((s) => resolveSourceTitle(s)).join(', ') : 'Không tìm thấy nguồn phù hợp'}`,
                         `Guardrails & Kết quả: ${formatAction(m.action)} • Độ tin cậy ${confPct}% (${m.latency_ms || 0}ms)`,
                       ];
 
@@ -585,14 +587,14 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                           <span className="font-semibold text-foreground">
                             {formatViewerName(m.user_id)}
                           </span>
-                          <span className="font-mono text-muted-foreground">#{m.message_id}</span>
+                          <span className="text-muted-foreground">Tin nhắn #{idx + 1}</span>
                           {parentId && (
                             <button
                               type="button"
                               onClick={() => scrollToMessage(parentId)}
-                              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-mono"
+                              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
                             >
-                              <CornerDownRight size={11} /> Trả lời #{parentId}
+                              <CornerDownRight size={11} /> Trả lời tin nhắn trước
                             </button>
                           )}
                         </div>
@@ -638,10 +640,10 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                                       type="button"
                                       onClick={() => handlePreviewCitation(m.message_id, uri)}
                                       className="inline-flex items-center gap-1 underline decoration-dotted hover:text-blue-800 dark:hover:text-blue-300"
-                                      title="Nhấn để xem nội dung nguồn trích dẫn"
+                                      title={`Nhấn để xem nội dung nguồn: ${resolveSourceTitle(uri)}`}
                                     >
                                       <BookOpen size={11} />
-                                      {uri}
+                                      {resolveSourceTitle(uri)}
                                     </button>
                                   );
                                 })

@@ -17,6 +17,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { formatAction, formatPlatformName, formatTopic } from '@/lib/formatters';
+import { useTitleCatalog } from '@/lib/catalog';
 import {
   API_BASE_URL,
   type ActionType,
@@ -68,6 +69,7 @@ const EMPTY_STATS: DashboardStats = {
 };
 
 export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onStatsChange }: LiveMetricsProps) {
+  const { resolveFilmTitle, resolveSourceTitle } = useTitleCatalog();
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [wssStatus, setWssStatus] = useState<WssStatus>({
     total_raw_events: 0,
@@ -249,7 +251,9 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     if (sentimentFilter !== 'all' && (m.sentiment || 'neutral').toLowerCase() !== sentimentFilter) return false;
     if (filmFilter.trim()) {
       const f = filmFilter.trim().toLowerCase();
-      if (!(m.metadata?.film_id || '').toLowerCase().includes(f)) return false;
+      const fid = (m.metadata?.film_id || '').toLowerCase();
+      const fTitle = resolveFilmTitle(m.metadata?.film_id).toLowerCase();
+      if (!fid.includes(f) && !fTitle.includes(f)) return false;
     }
     if (actionFilter !== 'all' && m.action !== actionFilter) return false;
     if (filterText) {
@@ -258,7 +262,8 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         (m.raw_text || m.text || '').toLowerCase().includes(q) ||
         formatPlatformName(m.channel).toLowerCase().includes(q) ||
         formatTopic(m.intent).toLowerCase().includes(q) ||
-        (m.metadata?.film_id || '').toLowerCase().includes(q)
+        (m.metadata?.film_id || '').toLowerCase().includes(q) ||
+        resolveFilmTitle(m.metadata?.film_id).toLowerCase().includes(q)
       );
     }
     return true;
@@ -478,8 +483,8 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           <Input
             value={filmFilter}
             onChange={(e) => setFilmFilter(e.target.value)}
-            placeholder="Lọc mã phim (vd: FILM001)..."
-            className="h-8 w-44 text-xs font-mono"
+            placeholder="Lọc theo phim (tên hoặc mã)..."
+            className="h-8 w-52 text-xs"
           />
         </div>
 
@@ -743,11 +748,15 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                         <p className="text-xs font-medium truncate">{m.raw_text || m.text}</p>
                         <p className="text-[11px] text-muted-foreground">
                           {formatTopic(m.intent)}
-                          {m.metadata?.film_id ? ` • Phim ${m.metadata.film_id}` : ''}
+                          {m.metadata?.film_id ? ` • ${resolveFilmTitle(m.metadata.film_id)}` : ''}
                         </p>
                       </TableCell>
-                      <TableCell className="font-mono text-[11px] text-blue-600 dark:text-blue-400">
-                        <div>{m.rag_sources.length > 0 ? m.rag_sources.join(', ') : '—'}</div>
+                      <TableCell className="text-[11px] text-blue-600 dark:text-blue-400">
+                        <div>
+                          {m.rag_sources.length > 0
+                            ? m.rag_sources.map((src) => resolveSourceTitle(src)).join(', ')
+                            : '—'}
+                        </div>
                         {m.track?.transport?.mode === 'kafka' && (
                           <div className="text-[10px] text-muted-foreground">
                             Kafka P{m.track.transport.partition}·#{m.track.transport.offset}

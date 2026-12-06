@@ -882,6 +882,39 @@ async def get_kb_source_detail(source_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=404, detail=f"Không tìm thấy nguồn {clean_id}")
 
 
+@app.get("/api/kb/catalog")
+async def get_kb_title_catalog() -> dict[str, dict[str, str]]:
+    """Return film_id -> title and source_id -> title lookup maps for human-readable UI rendering."""
+    films: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    async with get_db() as db:
+        for r in await (await db.execute("SELECT film_id, title FROM kb_films")).fetchall():
+            fid = str(r["film_id"] or "").strip().upper()
+            title = str(r["title"] or "").strip()
+            if fid and title:
+                films[fid] = title
+
+        for r in await (await db.execute("SELECT source_id, title, sub_title FROM kb_knowledge")).fetchall():
+            sid = str(r["source_id"] or "").strip().upper()
+            title = str(r["title"] or r["sub_title"] or "").strip()
+            if sid and title:
+                sources[sid] = title
+
+        for r in await (await db.execute("SELECT policy_id, policy_group FROM kb_brand_policy")).fetchall():
+            pid = str(r["policy_id"] or "").strip().upper()
+            title = str(r["policy_group"] or "").strip()
+            if pid and title:
+                sources[pid] = title
+
+        for r in await (await db.execute("SELECT stt, question FROM kb_qa")).fetchall():
+            stt = str(r["stt"] or "").strip()
+            q = str(r["question"] or "").strip()
+            if stt and q:
+                sources[f"QA_{stt}".upper()] = q
+
+    return {"films": films, "sources": sources}
+
+
 @app.post("/api/kb/update")
 async def update_knowledge_base(body: KbUpdateRequest) -> dict[str, Any]:
     """Allow Admin CSKH to add or update knowledge in SQLite kb_knowledge (Module 02)."""

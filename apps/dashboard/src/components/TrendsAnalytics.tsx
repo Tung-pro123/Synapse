@@ -221,7 +221,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
               </span>
               {summary.top_film && (
                 <span className="text-xs text-muted-foreground shrink-0">
-                  {summary.top_film.film_id}
+                  {summary.top_film.genre}
                 </span>
               )}
             </div>
@@ -434,7 +434,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
                       <div className="min-w-0">
                         <p className="font-medium text-foreground truncate">{film.title}</p>
                         <p className="text-[11px] text-muted-foreground truncate">
-                          {film.film_id} · {film.genre}
+                          {film.genre} · {film.total} lượt thảo luận
                         </p>
                       </div>
                       <div className="text-right shrink-0 tabular-nums">
