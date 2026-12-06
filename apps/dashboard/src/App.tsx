@@ -226,8 +226,19 @@ export function App() {
                 {isConnected ? 'Trực tuyến' : 'Mất kết nối'}
               </span>
 
-              <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => setActiveTab('escalate')}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-8 px-2 gap-1.5"
+                onClick={() => setActiveTab('escalate')}
+                title="Hàng đợi hỗ trợ"
+              >
                 <Bell size={16} />
+                {pendingEscalations > 0 && (
+                  <span className="text-xs font-mono font-semibold text-amber-600 dark:text-amber-400">
+                    {pendingEscalations}
+                  </span>
+                )}
               </Button>
 
               <Button
@@ -295,7 +306,7 @@ export function App() {
                 reviewerName={user.username}
               />
             )}
-            {activeTab === 'logs' && <WssIdempotencyLogs />}
+            {activeTab === 'logs' && <WssIdempotencyLogs lastMessage={lastMessage} />}
             {activeTab === 'demo' && (
               <DemoEvaluation onOpenConversations={() => setActiveTab('conversations')} />
             )}

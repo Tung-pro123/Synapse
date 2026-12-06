@@ -6,13 +6,22 @@ const TOPIC_LABELS: Record<string, string> = {
   subscription: 'Gói cước & Giá',
   schedule_inquiry: 'Lịch phát sóng',
   schedule_lookup: 'Lịch phát sóng',
-  knowledge_inquiry: 'Thông tin nền tảng',
+  release_schedule: 'Lịch phát sóng',
+  episode_availability: 'Tình trạng tập phim',
   episode_info: 'Thông tin tập phim',
+  technical_issue: 'Lỗi kỹ thuật',
+  subtitle_issue: 'Phụ đề & Âm thanh',
+  account_issue: 'Tài khoản & Đăng nhập',
+  billing: 'Thanh toán & Gói cước',
+  complaint: 'Khiếu nại',
+  feedback: 'Góp ý phản hồi',
+  knowledge_inquiry: 'Thông tin nền tảng',
   clarification: 'Cần hỏi lại',
   human_support_reply: 'Hỗ trợ trực tiếp',
   spam: 'Tin rác',
   spam_or_noise: 'Tin rác',
   general_inquiry: 'Câu hỏi chung',
+  other: 'Chủ đề khác',
   lumaplay_pending_ai: 'Đang chờ xử lý',
 };
 
@@ -49,7 +58,8 @@ export function formatViewerName(userId?: string | null): string {
 
 export function formatTopic(intent?: string | null): string {
   if (!intent) return 'Câu hỏi chung';
-  if (TOPIC_LABELS[intent]) return TOPIC_LABELS[intent];
+  const key = intent.trim().toLowerCase().replace(/\s+/g, '_');
+  if (TOPIC_LABELS[key]) return TOPIC_LABELS[key];
   return intent.replace(/_/g, ' ');
 }
 

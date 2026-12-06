@@ -1,12 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  Bar,
-  BarChart,
   Cell,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip as RechartsTooltip,
-  XAxis,
-  YAxis,
 } from 'recharts';
 import { ArrowRight, Plug, PlugZap, Radio, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -244,10 +242,43 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     acc[key] = (acc[key] || 0) + 1;
     return acc;
   }, {});
+  const totalTopicCount = Math.max(
+    Object.values(topicCounts).reduce((sum, v) => sum + v, 0),
+    1,
+  );
   const topicData = Object.entries(topicCounts)
-    .map(([topic, count]) => ({ topic, count }))
+    .map(([topic, count]) => ({
+      topic,
+      count,
+      pct: Math.round((count / totalTopicCount) * 1000) / 10,
+    }))
     .sort((a, b) => b.count - a.count)
     .slice(0, 6);
+  const maxTopicCount = Math.max(topicData[0]?.count || 1, 1);
+
+  const platformCounts = messages.reduce<Record<string, number>>((acc, m) => {
+    const label = formatPlatformName(m.channel);
+    acc[label] = (acc[label] || 0) + 1;
+    return acc;
+  }, {});
+  const totalPlatformCount = Math.max(
+    Object.values(platformCounts).reduce((sum, v) => sum + v, 0),
+    1,
+  );
+  const PLATFORM_COLORS: Record<string, string> = {
+    YouTube: '#ef4444',
+    Facebook: '#2563eb',
+    TikTok: '#18181b',
+    'Mạng xã hội': '#a1a1aa',
+  };
+  const platformData = Object.entries(platformCounts)
+    .map(([name, value]) => ({
+      name,
+      value,
+      pct: Math.round((value / totalPlatformCount) * 1000) / 10,
+      color: PLATFORM_COLORS[name] || '#a1a1aa',
+    }))
+    .sort((a, b) => b.value - a.value);
 
   const filteredMessages = messages
     .filter((m) => {
@@ -394,52 +425,123 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         </Card>
       </div>
 
-      {/* Topic Breakdown + Live Events Table */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <Card className="lg:col-span-4 border-border shadow-sm flex flex-col">
-          <CardHeader className="pb-2">
+      {/* 2-Column Charts: Topic Pill Bars + Platform Donut */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <Card className="border-border shadow-sm flex flex-col">
+          <CardHeader className="pb-3">
             <CardTitle className="text-base font-semibold">Phân bổ theo chủ đề</CardTitle>
             <CardDescription className="text-xs">
-              Khuyến mãi, lịch phát sóng, giá gói, hoàn tiền
+              Tỷ trọng các nhóm câu hỏi khán giả gửi về
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex-1 min-h-[240px]">
+          <CardContent className="flex-1">
             {topicData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
+              <div className="h-[220px] flex items-center justify-center text-xs text-muted-foreground">
                 Chưa có dữ liệu chủ đề
               </div>
             ) : (
-              <ResponsiveContainer width="100%" height={240}>
-                <BarChart data={topicData} layout="vertical" margin={{ left: 10, right: 16 }}>
-                  <XAxis type="number" hide />
-                  <YAxis
-                    type="category"
-                    dataKey="topic"
-                    width={120}
-                    tick={{ fontSize: 11 }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <RechartsTooltip
-                    contentStyle={{
-                      backgroundColor: 'hsl(var(--card))',
-                      borderColor: 'hsl(var(--border))',
-                      fontSize: '12px',
-                      borderRadius: '8px',
-                    }}
-                  />
-                  <Bar dataKey="count" radius={[0, 4, 4, 0]}>
-                    {topicData.map((_, idx) => (
-                      <Cell key={idx} fill={idx === 0 ? 'hsl(var(--foreground))' : '#a1a1aa'} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+              <div className="space-y-2.5">
+                {topicData.map((item) => {
+                  const barWidth = Math.max(12, Math.round((item.count / maxTopicCount) * 100));
+                  return (
+                    <div
+                      key={item.topic}
+                      className="relative h-9 rounded-lg bg-muted/35 overflow-hidden flex items-center justify-between px-3.5 text-sm"
+                    >
+                      <div
+                        className="absolute inset-y-0 left-0 rounded-lg bg-muted/90 dark:bg-muted transition-all duration-300"
+                        style={{ width: `${barWidth}%` }}
+                      />
+                      <span className="relative z-10 font-medium text-foreground truncate pr-3">
+                        {item.topic}
+                      </span>
+                      <div className="relative z-10 flex items-center gap-3 font-mono text-xs shrink-0">
+                        <span className="font-semibold text-foreground">{item.count}</span>
+                        <span className="text-muted-foreground w-12 text-right">{item.pct}%</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-8 border-border shadow-sm">
+        <Card className="border-border shadow-sm flex flex-col">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base font-semibold">Tỷ lệ nền tảng</CardTitle>
+            <CardDescription className="text-xs">
+              Phân bổ tương tác giữa YouTube và Facebook
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex-1 flex flex-col justify-between gap-4">
+            {platformData.length === 0 ? (
+              <div className="h-[220px] flex items-center justify-center text-xs text-muted-foreground">
+                Chưa có dữ liệu nền tảng
+              </div>
+            ) : (
+              <>
+                <div className="relative h-[180px] w-full flex items-center justify-center">
+                  <ResponsiveContainer width="100%" height={180}>
+                    <PieChart>
+                      <Pie
+                        data={platformData}
+                        dataKey="value"
+                        nameKey="name"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={56}
+                        outerRadius={76}
+                        paddingAngle={4}
+                        cornerRadius={6}
+                        stroke="none"
+                      >
+                        {platformData.map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                      </Pie>
+                      <RechartsTooltip
+                        formatter={(value: unknown, name: unknown) => [`${value} lượt`, String(name)]}
+                        contentStyle={{
+                          backgroundColor: 'hsl(var(--card))',
+                          borderColor: 'hsl(var(--border))',
+                          fontSize: '12px',
+                          borderRadius: '8px',
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                    <span className="text-[11px] text-muted-foreground">Tương tác</span>
+                    <span className="text-xl font-bold font-mono">{messages.length}</span>
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  {platformData.map((item) => (
+                    <div key={item.name} className="flex items-center justify-between text-sm">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: item.color }}
+                        />
+                        <span className="text-foreground font-medium">{item.name}</span>
+                      </div>
+                      <div className="flex items-center gap-4 font-mono text-xs">
+                        <span className="font-semibold text-foreground">{item.value}</span>
+                        <span className="text-muted-foreground w-12 text-right">{item.pct}%</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Live Events Table */}
+      <Card className="border-border shadow-sm">
           <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-3 pb-3">
             <div>
               <CardTitle className="text-base font-semibold">Luồng tương tác khán giả</CardTitle>
@@ -581,7 +683,6 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
             </Table>
           </CardContent>
         </Card>
-      </div>
     </div>
   );
 }

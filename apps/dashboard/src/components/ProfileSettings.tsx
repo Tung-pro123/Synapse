@@ -1,11 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  Bell,
   Cpu,
   KeyRound,
   Lock,
   LogOut,
-  Monitor,
   Palette,
   Plus,
   RefreshCw,
@@ -18,7 +16,6 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -44,7 +41,7 @@ interface ProfileSettingsProps {
   onLoggedOut: () => void;
 }
 
-type SettingsSection = 'profile' | 'account' | 'appearance' | 'notifications' | 'display' | 'ai';
+type SettingsSection = 'profile' | 'account' | 'appearance' | 'ai';
 
 interface SessionItem {
   session_id: string;
@@ -285,56 +282,25 @@ export default function ProfileSettings({
     </Card>
   );
 
-  const ToggleSwitch = ({
-    checked,
-    onChange,
-  }: {
-    checked: boolean;
-    onChange: (val: boolean) => void;
-  }) => (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-        checked ? 'bg-primary' : 'bg-zinc-300 dark:bg-zinc-700'
-      }`}
-    >
-      <span
-        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-background shadow-sm transition ${
-          checked ? 'translate-x-4' : 'translate-x-0'
-        }`}
-      />
-    </button>
-  );
-
   return (
     <div className="max-w-4xl mx-auto space-y-6 py-2">
       <div>
-        <h2 className="text-xl font-semibold tracking-tight">Settings</h2>
+        <h2 className="text-xl font-semibold tracking-tight">Cài đặt</h2>
         <p className="text-sm text-muted-foreground">
-          Manage your profile, account, appearance, notifications, display, and AI key preferences.
+          Quản lý hồ sơ cá nhân, bảo mật tài khoản, giao diện và khóa AI.
         </p>
       </div>
 
       <div className="flex flex-col md:flex-row gap-8 items-start">
-        {/* Left Settings Sub-navigation matching screenshots */}
         <nav className="w-full md:w-52 shrink-0 space-y-1">
           <button type="button" onClick={() => setSection('profile')} className={subNavBtn('profile')}>
-            <User size={16} /> Profile
+            <User size={16} /> Hồ sơ
           </button>
           <button type="button" onClick={() => setSection('account')} className={subNavBtn('account')}>
-            <Shield size={16} /> Account
+            <Shield size={16} /> Tài khoản
           </button>
           <button type="button" onClick={() => setSection('appearance')} className={subNavBtn('appearance')}>
-            <Palette size={16} /> Appearance
-          </button>
-          <button type="button" onClick={() => setSection('notifications')} className={subNavBtn('notifications')}>
-            <Bell size={16} /> Notifications
-          </button>
-          <button type="button" onClick={() => setSection('display')} className={subNavBtn('display')}>
-            <Monitor size={16} /> Display
+            <Palette size={16} /> Giao diện
           </button>
           <Separator className="my-2" />
           <button type="button" onClick={() => setSection('ai')} className={subNavBtn('ai')}>
@@ -346,12 +312,12 @@ export default function ProfileSettings({
         <div className="flex-1 w-full max-w-3xl space-y-5">
           {section === 'profile' &&
             (!token || !user ? (
-              renderAuthGate('Profile Settings')
+              renderAuthGate('Cài đặt hồ sơ')
             ) : (
               <Card className="border-border shadow-sm">
                 <CardHeader className="border-b border-border pb-4">
-                  <CardTitle className="text-base">Profile</CardTitle>
-                  <CardDescription>This is how other people see you across the dashboard.</CardDescription>
+                  <CardTitle className="text-base">Hồ sơ</CardTitle>
+                  <CardDescription>Thông tin hiển thị của bạn trên bảng điều khiển.</CardDescription>
                 </CardHeader>
 
                 <CardContent className="divide-y divide-border p-0">
@@ -444,13 +410,13 @@ export default function ProfileSettings({
                 </CardContent>
 
                 <CardFooter className="justify-between bg-muted/20">
-                  <p className="text-xs text-muted-foreground">Your username can be changed once every 30 days.</p>
+                  <p className="text-xs text-muted-foreground">Tên đăng nhập chỉ có thể đổi mỗi 30 ngày.</p>
                   <div className="flex items-center gap-2">
                     <Button type="button" variant="ghost" size="sm" onClick={() => setBio(user.bio || '')}>
-                      Reset
+                      Đặt lại
                     </Button>
                     <Button type="button" size="sm" onClick={handleSaveProfile} disabled={savingProfile}>
-                      {savingProfile ? 'Saving...' : 'Save changes'}
+                      {savingProfile ? 'Đang lưu...' : 'Lưu thay đổi'}
                     </Button>
                   </div>
                 </CardFooter>
@@ -459,19 +425,19 @@ export default function ProfileSettings({
 
           {section === 'account' &&
             (!token || !user ? (
-              renderAuthGate('Account & OWASP Security')
+              renderAuthGate('Tài khoản & Bảo mật OWASP')
             ) : (
               <>
                 <Card className="border-border shadow-sm">
                   <CardHeader className="border-b border-border pb-4">
-                    <CardTitle className="text-base">Account</CardTitle>
-                    <CardDescription>Personal details used in audit logs and notifications.</CardDescription>
+                    <CardTitle className="text-base">Tài khoản</CardTitle>
+                    <CardDescription>Thông tin cá nhân dùng trong nhật ký duyệt hỗ trợ.</CardDescription>
                   </CardHeader>
                   <CardContent className="divide-y divide-border p-0">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                       <div>
-                        <Label className="text-sm font-medium">Full name</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Shown on your profile and escalations.</p>
+                        <Label className="text-sm font-medium">Họ và tên</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">Hiển thị trên hồ sơ và hàng đợi hỗ trợ.</p>
                       </div>
                       <div className="sm:col-span-2">
                         <Input
@@ -482,8 +448,8 @@ export default function ProfileSettings({
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                       <div>
-                        <Label className="text-sm font-medium">Date of birth</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Never shown publicly.</p>
+                        <Label className="text-sm font-medium">Ngày sinh</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">Không hiển thị công khai.</p>
                       </div>
                       <div className="sm:col-span-2">
                         <Input
@@ -495,8 +461,8 @@ export default function ProfileSettings({
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                       <div>
-                        <Label className="text-sm font-medium">Language</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Language used for dashboard and alerts.</p>
+                        <Label className="text-sm font-medium">Ngôn ngữ</Label>
+                        <p className="text-xs text-muted-foreground mt-0.5">Ngôn ngữ giao diện bảng điều khiển.</p>
                       </div>
                       <div className="sm:col-span-2">
                         <select
@@ -511,22 +477,22 @@ export default function ProfileSettings({
                     </div>
                   </CardContent>
                   <CardFooter className="justify-end gap-2 bg-muted/20">
-                    <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Reset</Button>
-                    <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Account settings updated')}>Save changes</Button>
+                    <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Đặt lại</Button>
+                    <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Đã cập nhật cài đặt tài khoản')}>Lưu thay đổi</Button>
                   </CardFooter>
                 </Card>
 
                 <Card className="border-border shadow-sm">
                   <CardHeader className="border-b border-border pb-4">
-                    <CardTitle className="text-base">Password (OWASP ASVS)</CardTitle>
-                    <CardDescription>Use a strong password you do not use anywhere else.</CardDescription>
+                    <CardTitle className="text-base">Mật khẩu (Chuẩn OWASP ASVS)</CardTitle>
+                    <CardDescription>Sử dụng mật khẩu mạnh chưa từng dùng ở dịch vụ khác.</CardDescription>
                   </CardHeader>
                   <form onSubmit={handleChangePassword}>
                     <CardContent className="divide-y divide-border p-0">
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                         <div>
-                          <Label htmlFor="cur-pw" className="text-sm font-medium">Current password</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">Confirm it is you before making changes.</p>
+                          <Label htmlFor="cur-pw" className="text-sm font-medium">Mật khẩu hiện tại</Label>
+                          <p className="text-xs text-muted-foreground mt-0.5">Xác nhận danh tính trước khi đổi.</p>
                         </div>
                         <div className="sm:col-span-2">
                           <Input id="cur-pw" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required />
@@ -534,8 +500,8 @@ export default function ProfileSettings({
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                         <div>
-                          <Label htmlFor="new-pw" className="text-sm font-medium">New password</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">At least 8 characters, with a letter and a number.</p>
+                          <Label htmlFor="new-pw" className="text-sm font-medium">Mật khẩu mới</Label>
+                          <p className="text-xs text-muted-foreground mt-0.5">Tối thiểu 8 ký tự, gồm chữ hoa, thường và số.</p>
                         </div>
                         <div className="sm:col-span-2">
                           <Input id="new-pw" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} minLength={8} required />
@@ -543,8 +509,8 @@ export default function ProfileSettings({
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                         <div>
-                          <Label htmlFor="cfm-pw" className="text-sm font-medium">Confirm password</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">Type the new password again.</p>
+                          <Label htmlFor="cfm-pw" className="text-sm font-medium">Xác nhận mật khẩu</Label>
+                          <p className="text-xs text-muted-foreground mt-0.5">Nhập lại mật khẩu mới.</p>
                         </div>
                         <div className="sm:col-span-2">
                           <Input id="cfm-pw" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} minLength={8} required />
@@ -552,12 +518,12 @@ export default function ProfileSettings({
                       </div>
                     </CardContent>
                     <CardFooter className="justify-between bg-muted/20">
-                      <span className="text-xs text-muted-foreground">Active sessions: {sessions.length}</span>
+                      <span className="text-xs text-muted-foreground">Phiên đang hoạt động: {sessions.length}</span>
                       <div className="flex items-center gap-2">
                         <Button type="button" variant="outline" size="sm" onClick={handleLogoutAll}>
-                          <LogOut size={13} className="mr-1.5" /> Logout all
+                          <LogOut size={13} className="mr-1.5" /> Đăng xuất tất cả
                         </Button>
-                        <Button type="submit" size="sm">Update password</Button>
+                        <Button type="submit" size="sm">Cập nhật mật khẩu</Button>
                       </div>
                     </CardFooter>
                   </form>
@@ -568,14 +534,14 @@ export default function ProfileSettings({
           {section === 'appearance' && (
             <Card className="border-border shadow-sm">
               <CardHeader className="border-b border-border pb-4">
-                <CardTitle className="text-base">Appearance</CardTitle>
-                <CardDescription>Customize how the dashboard looks across every page.</CardDescription>
+                <CardTitle className="text-base">Giao diện</CardTitle>
+                <CardDescription>Tùy chỉnh màu sắc và phông chữ hiển thị trên toàn bảng điều khiển.</CardDescription>
               </CardHeader>
               <CardContent className="divide-y divide-border p-0">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
                   <div>
-                    <Label className="text-sm font-medium">Theme</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">System follows your device setting.</p>
+                    <Label className="text-sm font-medium">Chủ đề</Label>
+                    <p className="text-xs text-muted-foreground mt-0.5">Tự động theo hệ điều hành nếu chọn Hệ thống.</p>
                   </div>
                   <div className="sm:col-span-2 grid grid-cols-3 gap-3">
                     {(['light', 'dark', 'system'] as const).map((t) => {
@@ -596,8 +562,8 @@ export default function ProfileSettings({
                             <div className="h-2 w-14 rounded bg-zinc-400/40" />
                             <div className="h-2 w-8 rounded bg-zinc-400/30" />
                           </div>
-                          <span className={`text-xs capitalize ${active ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
-                            {t}
+                          <span className={`text-xs ${active ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>
+                            {t === 'light' ? 'Sáng' : t === 'dark' ? 'Tối' : 'Hệ thống'}
                           </span>
                         </button>
                       );
@@ -607,8 +573,8 @@ export default function ProfileSettings({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                   <div>
-                    <Label className="text-sm font-medium">Font</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Used for body text, tables and forms.</p>
+                    <Label className="text-sm font-medium">Phông chữ chính</Label>
+                    <p className="text-xs text-muted-foreground mt-0.5">Áp dụng cho văn bản và bảng dữ liệu.</p>
                   </div>
                   <div className="sm:col-span-2">
                     <select
@@ -616,7 +582,7 @@ export default function ProfileSettings({
                       onChange={(e) => setDraftPrefs({ ...draftPrefs, font: e.target.value as AppPreferences['font'] })}
                       className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
                     >
-                      <option value="default">Default (Inter)</option>
+                      <option value="default">Mặc định (Inter)</option>
                       <option value="inter">System UI</option>
                       <option value="mono">JetBrains Mono</option>
                     </select>
@@ -625,8 +591,8 @@ export default function ProfileSettings({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
                   <div>
-                    <Label className="text-sm font-medium">Display font</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Used for large numbers on stat cards.</p>
+                    <Label className="text-sm font-medium">Phông số liệu</Label>
+                    <p className="text-xs text-muted-foreground mt-0.5">Dùng cho các thẻ thống kê số lớn.</p>
                   </div>
                   <div className="sm:col-span-2">
                     <select
@@ -635,178 +601,16 @@ export default function ProfileSettings({
                       className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
                     >
                       <option value="mono">JetBrains Mono</option>
-                      <option value="default">Default (Inter)</option>
+                      <option value="default">Mặc định (Inter)</option>
                     </select>
                   </div>
                 </div>
               </CardContent>
               <CardFooter className="justify-between bg-muted/20">
-                <span className="text-xs text-muted-foreground">Saved in this browser.</span>
+                <span className="text-xs text-muted-foreground">Lưu trên trình duyệt hiện tại.</span>
                 <div className="flex items-center gap-2">
-                  <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Reset</Button>
-                  <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Appearance settings updated')}>Save changes</Button>
-                </div>
-              </CardFooter>
-            </Card>
-          )}
-
-          {section === 'notifications' && (
-            <Card className="border-border shadow-sm">
-              <CardHeader className="border-b border-border pb-4">
-                <CardTitle className="text-base">Notifications</CardTitle>
-                <CardDescription>Choose what alerts appear across the Command Center.</CardDescription>
-              </CardHeader>
-              <CardContent className="divide-y divide-border p-0">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                  <div>
-                    <Label className="text-sm font-medium">Notify me about</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Applies to in-app WebSocket alerts.</p>
-                  </div>
-                  <div className="sm:col-span-2 space-y-2.5 text-sm">
-                    {[
-                      { id: 'all', label: 'All new messages' },
-                      { id: 'mentions', label: 'Escalations & DLQ alerts only' },
-                      { id: 'nothing', label: 'Nothing (mute toasts)' },
-                    ].map((opt) => (
-                      <label key={opt.id} className="flex items-center gap-2.5 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="notifyAbout"
-                          checked={draftPrefs.notifyAbout === opt.id}
-                          onChange={() => setDraftPrefs({ ...draftPrefs, notifyAbout: opt.id as AppPreferences['notifyAbout'] })}
-                          className="accent-primary"
-                        />
-                        <span>{opt.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                {[
-                  { key: 'mobilePush', title: 'Mobile push notifications', desc: 'Send urgent escalation alerts to mobile.' },
-                  { key: 'communicationEmails', title: 'Communication emails', desc: 'Receive emails about escalation activity.' },
-                  { key: 'marketingEmails', title: 'Marketing emails', desc: 'Receive updates about new AI Engine features.' },
-                  { key: 'socialEmails', title: 'Social emails', desc: 'Receive digests for social channel traffic.' },
-                  { key: 'securityEmails', title: 'Security emails', desc: 'OWASP sign-in alerts and password changes.' },
-                ].map((item) => {
-                  const k = item.key as keyof AppPreferences;
-                  return (
-                    <div key={item.key} className="flex items-center justify-between gap-4 p-5">
-                      <div>
-                        <p className="text-sm font-medium">{item.title}</p>
-                        <p className="text-xs text-muted-foreground mt-0.5">{item.desc}</p>
-                      </div>
-                      <ToggleSwitch
-                        checked={Boolean(draftPrefs[k])}
-                        onChange={(val) => setDraftPrefs({ ...draftPrefs, [k]: val })}
-                      />
-                    </div>
-                  );
-                })}
-              </CardContent>
-              <CardFooter className="justify-end gap-2 bg-muted/20">
-                <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Reset</Button>
-                <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Notification preferences updated')}>Save changes</Button>
-              </CardFooter>
-            </Card>
-          )}
-
-          {section === 'display' && (
-            <Card className="border-border shadow-sm">
-              <CardHeader className="border-b border-border pb-4">
-                <CardTitle className="text-base">Display</CardTitle>
-                <CardDescription>Adjust the dashboard layout. Changes apply across all pages after you save.</CardDescription>
-              </CardHeader>
-              <CardContent className="divide-y divide-border p-0">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Content width</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Centered limits pages to 1280px wide.</p>
-                  </div>
-                  <div className="sm:col-span-2 flex gap-1 p-1 rounded-lg bg-muted w-fit">
-                    {(['full', 'centered'] as const).map((w) => (
-                      <button
-                        key={w}
-                        type="button"
-                        onClick={() => setDraftPrefs({ ...draftPrefs, contentWidth: w })}
-                        className={`px-3 py-1 rounded-md text-xs font-medium transition ${
-                          draftPrefs.contentWidth === w ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-                        }`}
-                      >
-                        {w === 'full' ? 'Full width' : 'Centered'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Sidebar style</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">How the sidebar sits next to page content.</p>
-                  </div>
-                  <div className="sm:col-span-2 flex gap-1 p-1 rounded-lg bg-muted w-fit">
-                    {(['inset', 'sidebar', 'floating'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setDraftPrefs({ ...draftPrefs, sidebarStyle: st })}
-                        className={`px-3 py-1 rounded-md text-xs font-medium capitalize transition ${
-                          draftPrefs.sidebarStyle === st ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-                        }`}
-                      >
-                        {st}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Collapsed sidebar</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">What the sidebar shows when collapsed.</p>
-                  </div>
-                  <div className="sm:col-span-2 flex gap-1 p-1 rounded-lg bg-muted w-fit">
-                    {(['icons', 'hidden'] as const).map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setDraftPrefs({ ...draftPrefs, collapsedSidebar: c })}
-                        className={`px-3 py-1 rounded-md text-xs font-medium capitalize transition ${
-                          draftPrefs.collapsedSidebar === c ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-                        }`}
-                      >
-                        {c}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Interface size</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Scales text and spacing across the dashboard.</p>
-                  </div>
-                  <div className="sm:col-span-2 flex gap-1 p-1 rounded-lg bg-muted w-fit">
-                    {(['compact', 'default', 'large'] as const).map((sz) => (
-                      <button
-                        key={sz}
-                        type="button"
-                        onClick={() => setDraftPrefs({ ...draftPrefs, interfaceSize: sz })}
-                        className={`px-3 py-1 rounded-md text-xs font-medium capitalize transition ${
-                          draftPrefs.interfaceSize === sz ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-                        }`}
-                      >
-                        {sz}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </CardContent>
-              <CardFooter className="justify-between bg-muted/20">
-                <span className="text-xs text-muted-foreground">Saved in this browser.</span>
-                <div className="flex items-center gap-2">
-                  <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Reset</Button>
-                  <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Display settings updated')}>Save changes</Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Đặt lại</Button>
+                  <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Đã cập nhật giao diện')}>Lưu thay đổi</Button>
                 </div>
               </CardFooter>
             </Card>
@@ -886,9 +690,16 @@ export default function ProfileSettings({
                       {config?.masked_keys.map((masked, idx) => {
                         const isActive = idx === config.active_key_index;
                         return (
-                          <Badge key={`${masked}-${idx}`} variant={isActive ? 'default' : 'secondary'} className="font-mono">
-                            #{idx + 1} {masked} {isActive ? '(ACTIVE)' : ''}
-                          </Badge>
+                          <span
+                            key={`${masked}-${idx}`}
+                            className={`text-xs font-mono px-2.5 py-1 rounded-md border ${
+                              isActive
+                                ? 'border-foreground bg-muted font-semibold text-foreground'
+                                : 'border-border text-muted-foreground'
+                            }`}
+                          >
+                            #{idx + 1} {masked} {isActive ? '(Đang dùng)' : ''}
+                          </span>
                         );
                       })}
                     </div>

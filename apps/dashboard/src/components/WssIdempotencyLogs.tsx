@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Database, RefreshCw, ShieldCheck } from 'lucide-react';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { formatDatasetTable } from '@/lib/formatters';
-import { API_BASE_URL, type TrackStatus } from '../types';
+import { API_BASE_URL, type TrackStatus, type WSMessage } from '../types';
 import ExportMenu from './ExportMenu';
 
 interface RawEventRow {
@@ -42,13 +43,18 @@ const WSS_STATUS_LABELS: Record<string, string> = {
   SKIPPED_STAGE: 'Bỏ qua giai đoạn',
 };
 
-export default function WssIdempotencyLogs() {
+interface WssIdempotencyLogsProps {
+  lastMessage?: WSMessage | null;
+}
+
+export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsProps) {
   const [subTab, setSubTab] = useState<'raw' | 'processed' | 'duplicates'>('raw');
   const [rawEvents, setRawEvents] = useState<RawEventRow[]>([]);
   const [processedEvents, setProcessedEvents] = useState<ProcessedEventRow[]>([]);
   const [duplicatesBlocked, setDuplicatesBlocked] = useState<DuplicateRow[]>([]);
   const [datasetStats, setDatasetStats] = useState<Record<string, number>>({});
   const [trackStatus, setTrackStatus] = useState<TrackStatus | null>(null);
+  const [reloadingExcel, setReloadingExcel] = useState(false);
 
   const fetchLogs = async () => {
     try {
@@ -76,14 +82,38 @@ export default function WssIdempotencyLogs() {
     }
   };
 
+  const handleReloadExcel = async () => {
+    setReloadingExcel(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/dataset/reload`, { method: 'POST' });
+      if (res.ok) {
+        const ds = await res.json();
+        setDatasetStats(ds.tables || {});
+        toast.success('Đã đồng bộ lại dữ liệu từ 2 file Excel');
+      } else {
+        toast.error('Không thể đồng bộ lại dữ liệu Excel');
+      }
+    } catch {
+      toast.error('Lỗi kết nối khi đồng bộ Excel');
+    } finally {
+      setReloadingExcel(false);
+    }
+  };
+
   useEffect(() => {
     fetchLogs();
   }, []);
 
+  useEffect(() => {
+    if (lastMessage?.type === 'new_event' || lastMessage?.type === 'wss_status') {
+      fetchLogs();
+    }
+  }, [lastMessage]);
+
   return (
     <div className="space-y-4">
       <Card className="border-border shadow-sm">
-        <CardHeader className="pb-2 flex flex-row items-center justify-between">
+        <CardHeader className="pb-2 flex flex-wrap flex-row items-center justify-between gap-2">
           <div>
             <CardTitle className="text-sm font-semibold flex items-center gap-2">
               <Database size={15} /> Dữ liệu LumaPlay đã nạp từ Ban Tổ Chức
@@ -92,9 +122,22 @@ export default function WssIdempotencyLogs() {
               Các bảng phục vụ tra cứu theo thời điểm và thông tin mạng xã hội ẩn danh
             </CardDescription>
           </div>
-          <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-            <ShieldCheck size={14} /> Bảo vệ riêng tư: Tách biệt tài khoản hệ thống
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+              <ShieldCheck size={14} /> Bảo vệ riêng tư: Tách biệt tài khoản hệ thống
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={handleReloadExcel}
+              disabled={reloadingExcel}
+              className="h-8 text-xs gap-1.5"
+            >
+              <RefreshCw size={13} className={reloadingExcel ? 'animate-spin' : ''} />
+              {reloadingExcel ? 'Đang đồng bộ...' : 'Đồng bộ lại Excel'}
+            </Button>
+          </div>
         </CardHeader>
         {trackStatus?.transport?.mode === 'kafka' && (
           <div className="mx-6 mb-1 px-3 py-2 rounded-lg border border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2 text-xs">
