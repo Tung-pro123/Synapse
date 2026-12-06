@@ -675,7 +675,7 @@ async def connect_wss_stream(body: WssConnectRequest) -> dict[str, Any]:
             status_code=400,
             detail="Địa chỉ WebSocket phải bắt đầu bằng ws:// hoặc wss://",
         )
-    if _track_archive_path() is not None or os.getenv("SYNAPSE_TRACK_URL"):
+    if os.getenv("SYNAPSE_TRACK_URL"):
         try:
             await request_collector("POST", "connect", {"url": target_url})
             payload = await build_wss_status_payload()
@@ -685,13 +685,14 @@ async def connect_wss_stream(body: WssConnectRequest) -> dict[str, Any]:
             if exc.status_code != 503:
                 raise
     await wss_manager.start(target_url)
+    await asyncio.sleep(0.25)
     return await build_wss_status_payload()
 
 
 @app.post("/api/wss/disconnect")
 async def disconnect_wss_stream() -> dict[str, Any]:
     """Stop the live Track 2 collector connection (or fallback WSS ingestor)."""
-    if _track_archive_path() is not None or os.getenv("SYNAPSE_TRACK_URL"):
+    if os.getenv("SYNAPSE_TRACK_URL"):
         try:
             await request_collector("POST", "disconnect", {})
             payload = await build_wss_status_payload()
@@ -986,6 +987,125 @@ async def validate_dataset_integrity() -> dict[str, Any]:
         },
     ]
     return {"checks": checks, "total_issues": sum(c["issues"] for c in checks)}
+
+
+@app.get("/api/analytics/trends")
+async def get_film_sentiment_trends() -> dict[str, Any]:
+    """Aggregate favorite films, positive comment trends, and sentiment distribution from SQLite."""
+    async with get_db() as db:
+        film_rows = await (
+            await db.execute("SELECT film_id, title, genre FROM kb_films")
+        ).fetchall()
+        film_lookup = {
+            str(r["film_id"]).upper(): {"title": r["title"] or r["film_id"], "genre": r["genre"] or "Phim"}
+            for r in film_rows
+            if r["film_id"]
+        }
+
+        msg_rows = await (
+            await db.execute(
+                """
+                SELECT m.message_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                       a.sentiment, a.intent, a.action
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                WHERE a.intent != 'human_support_reply'
+                ORDER BY m.rowid DESC
+                LIMIT 2000
+                """
+            )
+        ).fetchall()
+
+    pos_total = neu_total = neg_total = 0
+    film_stats: dict[str, dict[str, Any]] = {}
+    timeline_buckets: dict[str, dict[str, Any]] = {}
+    positive_highlights: list[dict[str, Any]] = []
+
+    for r in msg_rows:
+        sent = str(r["sentiment"] or "neutral").lower()
+        if sent == "positive":
+            pos_total += 1
+        elif sent == "negative":
+            neg_total += 1
+        else:
+            neu_total += 1
+
+        meta = json.loads(r["metadata_json"] or "{}")
+        fid = str(meta.get("film_id") or "").strip().upper()
+        ts = str(meta.get("created_at") or r["created_at"] or "")
+        bucket = ts[:13].replace("T", " ") + "h" if len(ts) >= 13 else "Hiện tại"
+
+        if bucket not in timeline_buckets:
+            timeline_buckets[bucket] = {"bucket": bucket, "positive": 0, "neutral": 0, "negative": 0, "total": 0}
+        timeline_buckets[bucket]["total"] += 1
+        if sent == "positive":
+            timeline_buckets[bucket]["positive"] += 1
+        elif sent == "negative":
+            timeline_buckets[bucket]["negative"] += 1
+        else:
+            timeline_buckets[bucket]["neutral"] += 1
+
+        if fid:
+            if fid not in film_stats:
+                f_info = film_lookup.get(fid, {"title": f"Phim {fid}", "genre": "LumaPlay"})
+                film_stats[fid] = {
+                    "film_id": fid,
+                    "title": f_info["title"],
+                    "genre": f_info["genre"],
+                    "total": 0,
+                    "positive": 0,
+                    "neutral": 0,
+                    "negative": 0,
+                }
+            film_stats[fid]["total"] += 1
+            if sent == "positive":
+                film_stats[fid]["positive"] += 1
+            elif sent == "negative":
+                film_stats[fid]["negative"] += 1
+            else:
+                film_stats[fid]["neutral"] += 1
+
+        if sent == "positive" and len(positive_highlights) < 8 and (r["raw_text"] or "").strip():
+            f_title = film_lookup.get(fid, {}).get("title") if fid else "LumaPlay chung"
+            positive_highlights.append({
+                "message_id": r["message_id"],
+                "film_id": fid or "CHUNG",
+                "film_title": f_title or fid,
+                "platform": r["channel"] or "youtube",
+                "text": (r["raw_text"] or "").strip(),
+                "created_at": ts,
+            })
+
+    total_all = max(pos_total + neu_total + neg_total, 1)
+    overall_positive_rate = round((pos_total / total_all) * 100, 1)
+
+    ranked_films = []
+    for item in film_stats.values():
+        pos_rate = round((item["positive"] / max(item["total"], 1)) * 100, 1)
+        ranked_films.append({
+            **item,
+            "positive_rate": pos_rate,
+            "benchmark_diff": round(pos_rate - overall_positive_rate, 1),
+        })
+    ranked_films.sort(key=lambda x: (x["positive"], x["total"]), reverse=True)
+    top_films = ranked_films[:6]
+
+    timeline = sorted(timeline_buckets.values(), key=lambda x: x["bucket"])[-16:]
+
+    return {
+        "summary": {
+            "total_analyzed": pos_total + neu_total + neg_total,
+            "total_film_mentions": sum(f["total"] for f in film_stats.values()),
+            "positive_count": pos_total,
+            "neutral_count": neu_total,
+            "negative_count": neg_total,
+            "positive_rate": overall_positive_rate,
+            "top_film": top_films[0] if top_films else None,
+        },
+        "timeline": timeline,
+        "top_films": top_films,
+        "positive_highlights": positive_highlights,
+    }
 
 
 DEFAULT_EVAL_CASES: list[dict[str, Any]] = [

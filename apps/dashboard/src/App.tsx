@@ -15,10 +15,12 @@ import EscalationQueue from './components/EscalationQueue';
 import LiveMetrics from './components/LiveMetrics';
 import ProfileSettings from './components/ProfileSettings';
 import Sidebar, { type NavTab } from './components/Sidebar';
+import TrendsAnalytics from './components/TrendsAnalytics';
 import WssIdempotencyLogs from './components/WssIdempotencyLogs';
 
 const TAB_TITLES: Record<NavTab, string> = {
   live: 'Giám sát trực tiếp',
+  trends: 'Xu hướng Phim & Cảm xúc',
   conversations: 'Hội thoại khán giả',
   escalate: 'Hàng đợi hỗ trợ',
   logs: 'Nhật ký luồng & Dữ liệu',
@@ -31,6 +33,7 @@ const TAB_TITLES: Record<NavTab, string> = {
 function getInitialTab(): NavTab {
   const path = window.location.pathname;
   if (path === '/' || path === '/dashboard') return 'live';
+  if (path === '/trends') return 'trends';
   if (path === '/conversations') return 'conversations';
   if (path === '/escalations') return 'escalate';
   if (path === '/logs') return 'logs';
@@ -295,6 +298,9 @@ export function App() {
                   setPendingEscalations(s.pending_escalations);
                 }}
               />
+            )}
+            {activeTab === 'trends' && (
+              <TrendsAnalytics lastMessage={lastMessage} />
             )}
             {activeTab === 'conversations' && (
               <ConversationsView lastMessage={lastMessage} />
