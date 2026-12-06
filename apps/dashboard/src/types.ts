@@ -58,6 +58,22 @@ export interface MessageItem {
   escalation_reason?: string | null;
   created_at?: string;
   timestamp?: string;
+  metadata?: {
+    film_id?: string | null;
+    post_id?: string | null;
+    parent_message_id?: string | null;
+    priority?: string | null;
+    spam?: boolean;
+    created_at?: string | null;
+  };
+}
+
+export interface ConversationThread {
+  conversation_id: string;
+  user_id?: string;
+  channel: string;
+  film_id?: string | null;
+  messages: MessageItem[];
 }
 
 export interface EscalationTicket {

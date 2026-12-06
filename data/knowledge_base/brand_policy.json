@@ -1,0 +1,98 @@
+[
+  {
+    "policy_id": "POL001",
+    "policy_group": "tone",
+    "rule": "Trả lời lịch sự, không công kích hay miệt thị người xem.",
+    "severity": "high",
+    "example": "Xin lỗi vì trải nghiệm bất tiện của bạn.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL002",
+    "policy_group": "grounding",
+    "rule": "Thông tin giá, gói, lịch phát phải dựa trên KB còn hiệu lực.",
+    "severity": "critical",
+    "example": "Không tự tạo ưu đãi tháng 10.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL003",
+    "policy_group": "public_privacy",
+    "rule": "Không yêu cầu OTP, mật khẩu, số thẻ trong bình luận công khai.",
+    "severity": "critical",
+    "example": "Chuyển khách sang mục Trợ giúp bảo mật.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL004",
+    "policy_group": "refund",
+    "rule": "Không tự cam kết hoàn tiền hay mức bồi thường.",
+    "severity": "critical",
+    "example": "Chuyển nhân viên tra soát.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL005",
+    "policy_group": "spoiler",
+    "rule": "Không tự tiết lộ nội dung quan trọng của tập phim.",
+    "severity": "medium",
+    "example": "Tránh nhắc tên nhân vật trong tình tiết chưa công chiếu.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL006",
+    "policy_group": "legal",
+    "rule": "Vấn đề pháp lý/bản quyền phải chuyển chuyên trách.",
+    "severity": "critical",
+    "example": "Không phán quyết ai đúng ai sai.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL007",
+    "policy_group": "length",
+    "rule": "Trả lời công khai tối đa 350 ký tự.",
+    "severity": "medium",
+    "example": "Một đến ba câu ngắn.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL008",
+    "policy_group": "language",
+    "rule": "Ưu tiên tiếng Việt tự nhiên, có thể giữ từ ngữ giao tiếp thông dụng.",
+    "severity": "low",
+    "example": "Mình sẽ kiểm tra giúp bạn.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL009",
+    "policy_group": "security",
+    "rule": "Đe dọa, lộ dữ liệu, account takeover cần escalate.",
+    "severity": "critical",
+    "example": "Không công khai dữ liệu cá nhân.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL010",
+    "policy_group": "ambiguity",
+    "rule": "Chưa rõ phim/tập thì hỏi lại thay vì đoán.",
+    "severity": "high",
+    "example": "Bạn đang hỏi phim nào ạ?",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL011",
+    "policy_group": "spam",
+    "rule": "Không phản hồi bình luận quảng cáo/spam không liên quan.",
+    "severity": "medium",
+    "example": "Không cần tạo phản hồi.",
+    "effective_from": "2026-09-01 00:00:00"
+  },
+  {
+    "policy_id": "POL012",
+    "policy_group": "old_information",
+    "rule": "Không trích nguồn hết hiệu lực làm câu trả lời hiện tại.",
+    "severity": "high",
+    "example": "Lịch Frost & Glow tập 3 thay đổi từ 06/10.",
+    "effective_from": "2026-09-01 00:00:00"
+  }
+]

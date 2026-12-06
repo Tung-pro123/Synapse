@@ -28,7 +28,7 @@ class MockEventPayload(BaseModel):
 
     message_id: str = Field(default_factory=lambda: f"msg_{uuid4().hex[:8]}")
     conversation_id: str = Field(default_factory=lambda: f"conv_{uuid4().hex[:6]}")
-    user_id: str = "user_demo"
+    user_id: str | None = "unknown"
     channel: str = "facebook_comment"
     text: str
     timestamp: str = Field(default_factory=utc_now_iso)
@@ -46,6 +46,7 @@ class MockEventPayload(BaseModel):
     escalation_reason: str | None = None
     delivery_status: Literal["sent", "retrying", "dlq"] | None = None
     last_error: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ResolveEscalationRequest(BaseModel):
@@ -95,6 +96,28 @@ class AIConfigUpdateRequest(BaseModel):
     model_name: str = "gpt-4o-mini"
     api_keys: list[str] | None = None
     local_endpoint: str = "http://localhost:11434"
+
+
+class ChatSendRequest(BaseModel):
+    """Send a message from the Conversations UI as either a simulated viewer or a human Admin."""
+
+    conversation_id: str
+    text: str = Field(min_length=1, max_length=1000)
+    mode: Literal["viewer", "admin"] = "viewer"
+    film_id: str = ""
+    question_time: str = "2026-09-28 16:15:32"
+    platform: str = "youtube"
+    reviewed_by: str = "Admin_CSKH"
+
+
+class DemoQueryRequest(BaseModel):
+    """Time-travel LumaPlay RAG query against official SQLite tables."""
+
+    question: str = Field(min_length=1, max_length=500)
+    film_id: str = ""
+    question_time: str = "2026-09-28 16:15:32"
+    conversation_id: str | None = None
+    platform: str = "youtube"
 
 
 MAX_FAILED_ATTEMPTS = 5
@@ -239,28 +262,31 @@ async def add_owasp_security_headers(request: Request, call_next):
     return response
 
 
-async def ingest_event(event: MockEventPayload) -> dict[str, Any]:
+async def ingest_event(event: MockEventPayload, infer_delivery: bool = True) -> dict[str, Any]:
     """Persist an incoming event to SQLite and broadcast it over WebSocket."""
     now = utc_now_iso()
+    safe_user_id = event.user_id or "unknown"
     delivery_status = event.delivery_status
-    if delivery_status is None and event.action == "reply":
+    if infer_delivery and delivery_status is None and event.action == "reply":
         delivery_status = "dlq" if event.retry_count >= 3 else ("retrying" if event.retry_count > 0 else "sent")
 
     async with get_db() as db:
         await db.execute(
             """
-            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 raw_text = excluded.raw_text,
-                channel = excluded.channel
+                channel = excluded.channel,
+                metadata_json = excluded.metadata_json
             """,
             (
                 event.message_id,
                 event.conversation_id,
-                event.user_id,
+                safe_user_id,
                 event.channel,
                 event.text,
+                json.dumps(event.metadata, ensure_ascii=False),
                 event.timestamp,
             ),
         )
@@ -344,6 +370,244 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/wss/status")
+async def get_wss_status() -> dict[str, Any]:
+    """Return ingestion statistics from the official BTC WSS stream."""
+    async with get_db() as db:
+        raw_row = await (
+            await db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_raw_events,
+                    SUM(CASE WHEN pipeline_stage = 'ANALYZED_ONLY' THEN 1 ELSE 0 END) AS analyzed_only_count,
+                    SUM(CASE WHEN status = 'DUPLICATE_IGNORED' THEN 1 ELSE 0 END) AS duplicate_ignored,
+                    MAX(sequence_number) AS latest_sequence_number,
+                    MAX(created_at) AS last_event_time
+                FROM raw_wss_events
+                """
+            )
+        ).fetchone()
+        proc_row = await (
+            await db.execute("SELECT COUNT(*) AS unique_processed FROM processed_business_events")
+        ).fetchone()
+
+    return {
+        "total_raw_events": raw_row["total_raw_events"] or 0,
+        "analyzed_only_count": raw_row["analyzed_only_count"] or 0,
+        "duplicate_ignored": raw_row["duplicate_ignored"] or 0,
+        "unique_processed": proc_row["unique_processed"] or 0,
+        "latest_sequence_number": raw_row["latest_sequence_number"] or 0,
+        "last_event_time": raw_row["last_event_time"],
+    }
+
+
+@app.get("/api/wss/logs")
+async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    """Return raw WSS events, processed business events, and blocked duplicates."""
+    async with get_db() as db:
+        raw_rows = await (
+            await db.execute(
+                """
+                SELECT event_id, run_id, sequence_number, business_event_id,
+                       event_time, pipeline_stage, status, created_at
+                FROM raw_wss_events
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+        proc_rows = await (
+            await db.execute(
+                """
+                SELECT business_event_id, first_event_id, processed_at
+                FROM processed_business_events
+                ORDER BY processed_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+        dup_rows = await (
+            await db.execute(
+                """
+                SELECT event_id, sequence_number, business_event_id, pipeline_stage, created_at
+                FROM raw_wss_events
+                WHERE status = 'DUPLICATE_IGNORED'
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+    return {
+        "raw_events": [dict(r) for r in raw_rows],
+        "processed_events": [dict(r) for r in proc_rows],
+        "duplicates_blocked": [dict(r) for r in dup_rows],
+    }
+
+
+@app.get("/api/dataset/stats")
+async def get_dataset_stats() -> dict[str, Any]:
+    """Return row counts of loaded official BTC LumaPlay tables (Privacy-by-Design isolated)."""
+    tables = {
+        "Knowledge": "kb_knowledge",
+        "Schedule_History": "kb_schedule_history",
+        "Episodes": "kb_episodes",
+        "Films": "kb_films",
+        "QA": "kb_qa",
+        "Brand_Policy": "kb_brand_policy",
+        "Automation_Policy": "kb_automation_policy",
+        "Social_Profiles": "kb_social_profiles",
+    }
+    counts: dict[str, int] = {}
+    async with get_db() as db:
+        for label, tbl in tables.items():
+            row = await (await db.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}")).fetchone()
+            counts[label] = row["cnt"] if row else 0
+    return {"tables": counts, "privacy_isolated": True}
+
+
+@app.post("/api/demo/query")
+async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
+    """Query official LumaPlay KB & Schedule_History filtered by question_time and conversation context."""
+    q_text = body.question.strip()
+    q_lower = q_text.lower()
+    q_time = body.question_time.strip()
+    conv_id = body.conversation_id or f"CONV_DEMO_{uuid4().hex[:6]}"
+    film_id = body.film_id.strip().upper()
+    context_applied = False
+    parent_msg_id = None
+
+    async with get_db() as db:
+        # M3 Context resolution: if question refers to "tập đó" / "phim đó", inspect previous turn in conversation
+        if any(kw in q_lower for kw in ("tập đó", "tap do", "phim đó", "phim do", "nó", "kênh nào", "kenh nao", "tốn phí", "ton phi")):
+            prev = await (
+                await db.execute(
+                    "SELECT message_id, raw_text, metadata_json FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (conv_id,),
+                )
+            ).fetchone()
+            if prev:
+                context_applied = True
+                parent_msg_id = prev["message_id"]
+                prev_meta = json.loads(prev["metadata_json"] or "{}")
+                if not film_id and prev_meta.get("film_id"):
+                    film_id = str(prev_meta["film_id"]).upper()
+
+        # Time-filtered Knowledge query
+        tokens = [t for t in re.findall(r"[a-zA-Z0-9À-ỹ]+", q_lower) if len(t) >= 2]
+        kb_rows = await (
+            await db.execute(
+                """
+                SELECT source_id, topic, title, content, text, film_id, valid_from, valid_to
+                FROM kb_knowledge
+                WHERE (valid_from = '' OR valid_from <= ?)
+                  AND (valid_to = '' OR valid_to >= ?)
+                  AND (? = '' OR film_id = '' OR upper(film_id) = ?)
+                """,
+                (q_time, q_time, film_id, film_id),
+            )
+        ).fetchall()
+
+        scored_kb: list[tuple[int, Any]] = []
+        for r in kb_rows:
+            hay = f"{r['topic']} {r['title']} {r['content']} {r['text']} {r['film_id']}".lower()
+            score = sum(1 for tok in tokens if tok in hay)
+            is_film_match = bool(film_id and (r["film_id"] or "").upper() == film_id)
+            if is_film_match:
+                score += 3
+            if film_id and not is_film_match and not any(kw in q_lower for kw in ("gói", "giá", "cine", "plus", "vip", "mã")):
+                continue
+            if score >= 2:
+                scored_kb.append((score, r))
+        scored_kb.sort(key=lambda x: x[0], reverse=True)
+
+        # Time-filtered Schedule_History query
+        sched_rows = []
+        if film_id:
+            sched_rows = await (
+                await db.execute(
+                    """
+                    SELECT s.schedule_id, s.film_id, s.episode_id, s.scheduled_release_at,
+                           s.valid_from, s.valid_to, s.channel, s.note,
+                           e.episode_number, e.episode_title
+                    FROM kb_schedule_history s
+                    LEFT JOIN kb_episodes e ON s.episode_id = e.episode_id
+                    WHERE upper(s.film_id) = ?
+                      AND (s.valid_from = '' OR s.valid_from <= ?)
+                      AND (s.valid_to = '' OR s.valid_to >= ?)
+                    ORDER BY s.scheduled_release_at ASC
+                    LIMIT 3
+                    """,
+                    (film_id, q_time, q_time),
+                )
+            ).fetchall()
+
+    source_codes: list[str] = []
+    answer_parts: list[str] = []
+
+    if any(kw in q_lower for kw in ("lịch", "chiếu", "tập", "mấy giờ", "phát")) and sched_rows:
+        s0 = sched_rows[0]
+        source_codes.append(f"kb://lumaplay/{s0['schedule_id']}")
+        ep_label = f"Tập {s0['episode_number']}" if s0["episode_number"] else s0["episode_id"]
+        answer_parts.append(
+            f"{ep_label} ({s0['film_id']}) dự kiến phát lúc {s0['scheduled_release_at']} trên {s0['channel'] or 'LumaPlay'} (hiệu lực tại {q_time})."
+        )
+
+    for _, kb in scored_kb[:2]:
+        sid = kb["source_id"]
+        if sid:
+            uri = sid if sid.startswith("kb://") else f"kb://lumaplay/{sid}"
+            if uri not in source_codes:
+                source_codes.append(uri)
+        snippet = (kb["content"] or kb["text"] or kb["title"] or "").strip()
+        if snippet and len(answer_parts) < 2:
+            answer_parts.append(snippet[:220])
+
+    if not source_codes:
+        action: Literal["reply", "ignore", "escalate"] = "escalate"
+        confidence = 0.45
+        answer = ""
+        reason = f"Không tìm thấy bằng chứng còn hiệu lực tại thời điểm {q_time}"
+    else:
+        action = "reply"
+        confidence = 0.94 if len(source_codes) >= 1 else 0.85
+        answer = " ".join(answer_parts)
+        reason = None
+
+    msg_id = f"DEMO_{uuid4().hex[:8]}"
+    event_payload = MockEventPayload(
+        message_id=msg_id,
+        conversation_id=conv_id,
+        user_id="SOC_DEMO_ANON",
+        channel=body.platform,
+        text=q_text,
+        timestamp=q_time,
+        action=action,
+        intent="schedule_inquiry" if sched_rows else "knowledge_inquiry",
+        sentiment="neutral",
+        confidence=confidence,
+        reply_text=answer,
+        rag_sources=source_codes,
+        guardrail_passed=action == "reply",
+        latency_ms=45,
+        escalation_reason=reason,
+        metadata={
+            "film_id": film_id or None,
+            "parent_message_id": parent_msg_id,
+            "context_applied": context_applied,
+            "created_at": q_time,
+        },
+    )
+    saved = await ingest_event(event_payload)
+    saved["context_applied"] = context_applied
+    return saved
+
+
 @app.websocket("/ws/dashboard")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Stream real-time events to connected Dashboard clients."""
@@ -358,8 +622,51 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 @app.post("/mock/event")
 async def post_mock_event(payload: MockEventPayload) -> dict[str, Any]:
     """Ingest a mock event into SQLite and broadcast it to the Dashboard."""
-    record = await ingest_event(payload)
+    record = await ingest_event(payload, infer_delivery=True)
     return {"status": "ingested", "data": record}
+
+
+@app.post("/api/events")
+async def post_official_event(payload: MockEventPayload) -> dict[str, Any]:
+    """Ingest an official AI Engine result without auto-marking delivery_status as sent."""
+    record = await ingest_event(payload, infer_delivery=False)
+    return {"status": "ingested", "data": record}
+
+
+@app.post("/api/chat/send")
+async def send_chat_message(body: ChatSendRequest) -> dict[str, Any]:
+    """Handle sending a follow-up viewer question (M3) or an Admin CSKH manual reply."""
+    if body.mode == "viewer":
+        return await query_lumaplay_time_machine(
+            DemoQueryRequest(
+                question=body.text,
+                film_id=body.film_id,
+                question_time=body.question_time,
+                conversation_id=body.conversation_id,
+                platform=body.platform,
+            )
+        )
+
+    msg_id = f"ADMIN_{uuid4().hex[:8]}"
+    now = utc_now_iso()
+    admin_event = MockEventPayload(
+        message_id=msg_id,
+        conversation_id=body.conversation_id,
+        user_id=body.reviewed_by,
+        channel=body.platform,
+        text="",
+        timestamp=now,
+        action="reply",
+        intent="human_support_reply",
+        sentiment="neutral",
+        confidence=1.0,
+        reply_text=body.text.strip(),
+        rag_sources=["Human_CSKH"],
+        guardrail_passed=True,
+        latency_ms=0,
+        metadata={"sender_role": "admin", "reviewed_by": body.reviewed_by, "created_at": now},
+    )
+    return await ingest_event(admin_event, infer_delivery=False)
 
 
 def _build_date_clause(column: str, start_date: str | None, end_date: str | None) -> tuple[str, list[str]]:
@@ -455,7 +762,7 @@ async def list_recent_messages(
         cursor = await db.execute(
             f"""
             SELECT
-                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.created_at,
+                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
                 a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
                 a.rag_sources, a.guardrail_passed, a.latency_ms,
                 d.status AS delivery_status, d.retry_count
@@ -474,9 +781,50 @@ async def list_recent_messages(
     for row in rows:
         item = dict(row)
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
         item["guardrail_passed"] = bool(item["guardrail_passed"])
         results.append(item)
     return results
+
+
+@app.get("/api/conversations")
+async def list_conversations(limit: int = Query(default=30, ge=1, le=200)) -> list[dict[str, Any]]:
+    """Return messages grouped by conversation_id for multi-turn M3 context view."""
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                ORDER BY a.id ASC
+                """
+            )
+        ).fetchall()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = dict(row)
+        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+        item["guardrail_passed"] = bool(item["guardrail_passed"])
+        conv_id = item["conversation_id"]
+        if conv_id not in grouped:
+            grouped[conv_id] = {
+                "conversation_id": conv_id,
+                "user_id": item["user_id"],
+                "channel": item["channel"],
+                "film_id": item["metadata"].get("film_id"),
+                "messages": [],
+            }
+        grouped[conv_id]["messages"].append(item)
+
+    threads = list(grouped.values())
+    threads.reverse()
+    return threads[:limit]
 
 
 @app.get("/api/escalations")

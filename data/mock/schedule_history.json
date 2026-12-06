@@ -1,0 +1,20 @@
+[
+  {
+    "source_id": "Schedule_History_1",
+    "film_id": "FILM319",
+    "episode": 1,
+    "air_time": "2026-09-28 20:00:00",
+    "valid_from": "2026-09-20 00:00:00",
+    "valid_to": "2026-10-05 23:59:59",
+    "channel": "LumaPlay VIP"
+  },
+  {
+    "source_id": "Schedule_History_2",
+    "film_id": "FILM218",
+    "episode": 5,
+    "air_time": "2026-09-29 21:00:00",
+    "valid_from": "2026-09-25 00:00:00",
+    "valid_to": "2026-10-10 23:59:59",
+    "channel": "LumaPlay Standard"
+  }
+]
