@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Plug, PlugZap, Radio, Search } from 'lucide-react';
+import { ArrowRight, Loader2, Plug, PlugZap, Radio, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -141,7 +141,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       }
     };
     fetchInitialData();
-    const timer = window.setInterval(refreshWssStatus, 4000);
+    const timer = window.setInterval(refreshWssStatus, 2500);
     return () => window.clearInterval(timer);
   }, [dateRange]);
 
@@ -325,23 +325,35 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         <CardContent className="p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
-              <Radio
-                size={15}
-                className={
-                  isConnectedLive
-                    ? 'text-emerald-500 animate-pulse'
-                    : isRunningLive
-                      ? 'text-amber-500 animate-pulse'
-                      : 'text-muted-foreground'
-                }
-              />
+              {wssLoading ? (
+                <Loader2 size={15} className="animate-spin text-blue-500" />
+              ) : (
+                <Radio
+                  size={15}
+                  className={
+                    isConnectedLive
+                      ? 'text-emerald-500 animate-pulse'
+                      : isRunningLive
+                        ? 'text-amber-500 animate-pulse'
+                        : 'text-muted-foreground'
+                  }
+                />
+              )}
               <span className="font-semibold">
-                {isConnectedLive
-                  ? 'Luồng WebSocket thực tế: Đang kết nối'
-                  : isRunningLive
-                    ? 'Luồng WebSocket thực tế: Đang kết nối lại...'
-                    : 'Luồng WebSocket thực tế: Chưa kết nối'}
+                {wssLoading
+                  ? 'Luồng WebSocket thực tế: Đang kết nối...'
+                  : isConnectedLive
+                    ? 'Luồng WebSocket thực tế: Đang kết nối'
+                    : isRunningLive
+                      ? 'Luồng WebSocket thực tế: Đang kết nối lại...'
+                      : 'Luồng WebSocket thực tế: Chưa kết nối'}
               </span>
+              {isConnectedLive && !wssLoading && (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                  Đang nhận luồng ({wssStatus.events_received_session ?? 0} bản tin phiên này)
+                </span>
+              )}
               {trackState?.transport?.mode === 'kafka' && (
                 <span className="px-2 py-0.5 rounded-md bg-muted font-mono text-[11px] text-foreground">
                   Kafka · {trackState.transport.topic} · {trackState.transport.processed ?? 0} đã xử lý
@@ -370,8 +382,12 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
             />
             <div className="flex items-center gap-2 shrink-0">
               <Button type="submit" size="sm" disabled={wssLoading} className="h-9 gap-1.5">
-                <PlugZap size={14} />
-                {isRunningLive ? 'Cập nhật & Kết nối lại' : 'Kết nối luồng'}
+                {wssLoading ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />}
+                {wssLoading
+                  ? 'Đang kết nối...'
+                  : isRunningLive
+                    ? 'Cập nhật & Kết nối lại'
+                    : 'Kết nối luồng'}
               </Button>
               {isRunningLive && (
                 <Button
@@ -382,8 +398,8 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                   onClick={handleDisconnectWss}
                   className="h-9 gap-1.5"
                 >
-                  <Plug size={14} />
-                  Ngắt kết nối
+                  {wssLoading ? <Loader2 size={14} className="animate-spin" /> : <Plug size={14} />}
+                  {wssLoading ? 'Đang ngắt...' : 'Ngắt kết nối'}
                 </Button>
               )}
             </div>

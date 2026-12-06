@@ -637,10 +637,11 @@ async def build_wss_status_payload() -> dict[str, Any]:
         }
 
     track_state: dict[str, Any] | None = None
-    try:
-        track_state = await request_collector("GET", "status")
-    except HTTPException:
-        track_state = None
+    if os.getenv("SYNAPSE_TRACK_URL"):
+        try:
+            track_state = await request_collector("GET", "status")
+        except HTTPException:
+            track_state = None
 
     if track_state is not None:
         st = track_state.get("status", "idle")
@@ -686,7 +687,9 @@ async def connect_wss_stream(body: WssConnectRequest) -> dict[str, Any]:
                 raise
     await wss_manager.start(target_url)
     await asyncio.sleep(0.25)
-    return await build_wss_status_payload()
+    payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": payload})
+    return payload
 
 
 @app.post("/api/wss/disconnect")
@@ -702,7 +705,9 @@ async def disconnect_wss_stream() -> dict[str, Any]:
             if exc.status_code != 503:
                 raise
     await wss_manager.stop()
-    return await build_wss_status_payload()
+    payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": payload})
+    return payload
 
 
 @app.get("/api/wss/logs")
