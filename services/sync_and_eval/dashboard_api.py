@@ -137,8 +137,8 @@ class ProfileUpdateRequest(BaseModel):
 class AIConfigUpdateRequest(BaseModel):
     """Profile AI provider, key pool, and local endpoint configuration."""
 
-    provider: Literal["openai", "deepseek", "openrouter", "ollama_local"] = "openai"
-    model_name: str = "gpt-4o-mini"
+    provider: Literal["gemini", "openai", "deepseek", "openrouter", "ollama_local"] = "gemini"
+    model_name: str = "gemini-3.5-flash-lite"
     api_keys: list[str] | None = None
     local_endpoint: str = "http://localhost:11434"
 

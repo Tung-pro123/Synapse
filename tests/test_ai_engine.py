@@ -1,8 +1,10 @@
 """Comprehensive test suite for LumaPlay Track 2 AI Response Engine (M1–M4)."""
 
+import io
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -477,6 +479,78 @@ class AIEngineTests(unittest.TestCase):
         self.assertEqual(out["citations"], ["KB-PRICE-VIP-2026"])
         self.assertTrue(out["verification"]["passed"])
         self.assertIsNone(client.status()["last_error"])
+
+    def test_gemini_key_rotation_on_error_and_aq_prefix(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=0):  # noqa: ARG001
+            seen_urls.append(req.full_url)
+            if len(seen_urls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+            payload = json.dumps({
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": '{"answer": "Gói VIP giá 99.000đ/tháng.", "citations": ["KB-1"], "confidence": 0.95, "recommended_action": "auto_reply"}'
+                        }]
+                    }
+                }]
+            }).encode("utf-8")
+            return io.BytesIO(payload)
+
+        client = RotatingLLMClient(
+            provider="auto",
+            api_keys=["AQ.firstKey", "AIzaSecondKey"],
+            timeout=5.0,
+        )
+        self.assertEqual(client.provider, "gemini")
+        self.assertEqual(client.model, "gemini-3.5-flash-lite")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = client.generate_json("sys", "user")
+
+        self.assertIsNotNone(out)
+        self.assertEqual(out["citations"], ["KB-1"])
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("key=AQ.firstKey", seen_urls[0])
+        self.assertIn("key=AIzaSecondKey", seen_urls[1])
+        self.assertEqual(client.last_provider, "gemini")
+        self.assertIsNone(client.status()["last_error"])
+
+    def test_gemini_exhausted_falls_back_to_local_ollama(self) -> None:
+        ollama_calls: list[str] = []
+
+        def fake_urlopen(req, timeout=0):  # noqa: ARG001
+            if "generativelanguage.googleapis.com" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 429, "Quota Exceeded", {}, None)
+            ollama_calls.append(req.full_url)
+            payload = json.dumps({
+                "message": {
+                    "role": "assistant",
+                    "content": '{"answer": "Gói LumaPlay VIP hiện có giá 99.000đ/tháng.", "citations": ["KB-PRICE-VIP-2026"], "confidence": 0.95, "recommended_action": "auto_reply"}',
+                }
+            }).encode("utf-8")
+            return io.BytesIO(payload)
+
+        client = RotatingLLMClient(
+            provider="gemini",
+            api_keys=["AQ.k1", "AIzaK2"],
+            fallback_base_url="http://127.0.0.1:11434",
+            fallback_model="qwen2.5:7b",
+            timeout=5.0,
+        )
+        engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = engine.process_envelope({
+                "content": "Gói LumaPlay VIP giá bao nhiêu?",
+                "event_time": "2026-12-06T11:00:00+07:00",
+            })
+
+        self.assertEqual(len(ollama_calls), 1)
+        self.assertTrue(ollama_calls[0].endswith("/api/chat"))
+        self.assertEqual(out["trace"]["generation_mode"], "llm:ollama")
+        self.assertEqual(out["citations"], ["KB-PRICE-VIP-2026"])
+        self.assertTrue(out["verification"]["passed"])
 
 
 class OfficialWorkbookAndPolicyTests(unittest.TestCase):

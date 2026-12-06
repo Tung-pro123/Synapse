@@ -1,6 +1,6 @@
 export type ActionType = 'reply' | 'ignore' | 'escalate';
 export type DeliveryStatus = 'sent' | 'retrying' | 'dlq';
-export type AIProvider = 'openai' | 'deepseek' | 'openrouter' | 'ollama_local';
+export type AIProvider = 'gemini' | 'openai' | 'deepseek' | 'openrouter' | 'ollama_local';
 
 export interface UserProfile {
   id: number;

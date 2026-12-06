@@ -51,6 +51,7 @@ interface SessionItem {
 }
 
 const PROVIDERS: { value: AIProvider; label: string; defaultModel: string }[] = [
+  { value: 'gemini', label: 'Google Gemini (Xoay Key Pool)', defaultModel: 'gemini-3.5-flash-lite' },
   { value: 'openai', label: 'OpenAI (GPT-4o-mini)', defaultModel: 'gpt-4o-mini' },
   { value: 'deepseek', label: 'DeepSeek API', defaultModel: 'deepseek-chat' },
   { value: 'openrouter', label: 'OpenRouter (Jev / Multi-model)', defaultModel: 'openai/gpt-4o-mini' },

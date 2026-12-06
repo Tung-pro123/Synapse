@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_GEMINI_KEY_PREFIXES = ("AIza", "AQ.")
+_ROTATABLE_HTTP_CODES = {400, 401, 403, 404, 429, 500, 502, 503}
 
 
 class RotatingLLMClient:
@@ -27,17 +29,27 @@ class RotatingLLMClient:
         base_url: str | None = None,
         dashboard_db: Path | str | None = None,
         timeout: float | None = None,
+        fallback_base_url: str | None = None,
+        fallback_model: str | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.provider = (provider or os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+        if self.provider == "ollama_local":
+            self.provider = "ollama"
         self.model = (model or os.getenv("LLM_MODEL") or "").strip()
         self.base_url = (base_url or os.getenv("LLM_BASE_URL") or "").strip().rstrip("/")
+        raw_fb_url = (fallback_base_url if fallback_base_url is not None else os.getenv("LLM_LOCAL_FALLBACK_URL", "")).strip().rstrip("/")
+        if raw_fb_url.endswith("/v1"):
+            raw_fb_url = raw_fb_url[:-3].rstrip("/")
+        self.fallback_base_url = raw_fb_url
+        self.fallback_model = (fallback_model or os.getenv("LLM_LOCAL_FALLBACK_MODEL") or "qwen2.5:7b").strip()
         self._key_index = 0
         self.last_error: str | None = None
+        self.last_provider: str | None = None
         self.api_keys = list(api_keys) if api_keys is not None else self._discover_keys(dashboard_db)
 
         if self.provider == "auto":
-            if self.api_keys and self.api_keys[0].startswith("AIza"):
+            if self.api_keys and self.api_keys[0].startswith(_GEMINI_KEY_PREFIXES):
                 self.provider = "gemini"
             elif self.api_keys:
                 self.provider = "openai"
@@ -56,13 +68,13 @@ class RotatingLLMClient:
 
         if not self.model:
             if self.provider == "gemini":
-                self.model = "gemini-2.5-flash"
+                self.model = "gemini-3.5-flash-lite"
             elif self.provider in {"local", "ollama"}:
                 self.model = "qwen3:8b"
             else:
                 self.model = "gpt-4o-mini"
 
-        default_timeout = 45.0 if self.provider in {"local", "ollama"} else 12.0
+        default_timeout = 45.0 if self.provider in {"local", "ollama"} else 15.0
         env_timeout = os.getenv("LLM_TIMEOUT", "").strip()
         self.timeout = float(timeout if timeout is not None else (env_timeout or default_timeout))
 
@@ -107,6 +119,8 @@ class RotatingLLMClient:
                     db_provider, db_model, keys_json, active_idx, local_ep = row
                     parsed = json.loads(keys_json or "[]")
                     db_prov_norm = str(db_provider or "").strip().lower()
+                    if db_prov_norm == "ollama_local":
+                        db_prov_norm = "ollama"
                     if isinstance(parsed, list) and parsed:
                         keys = [str(k).strip() for k in parsed if str(k).strip()]
                     if keys or db_prov_norm in {"local", "ollama"}:
@@ -135,8 +149,10 @@ class RotatingLLMClient:
             return {
                 "enabled": self.is_enabled,
                 "provider": self.provider,
+                "last_provider": self.last_provider,
                 "model": self.model,
                 "base_url": self.base_url or None,
+                "fallback_base_url": self.fallback_base_url or None,
                 "timeout": self.timeout,
                 "key_count": len(self.api_keys),
                 "active_key_index": self._key_index if self.api_keys else 0,
@@ -154,8 +170,34 @@ class RotatingLLMClient:
             if len(self.api_keys) > 1:
                 self._key_index = (self._key_index + 1) % len(self.api_keys)
 
+    def _call_ollama_native(
+        self, base_url: str, model: str, system_prompt: str, user_prompt: str, timeout: float
+    ) -> str | None:
+        native_url = f"{base_url}/api/chat"
+        native_body = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"temperature": 0.2, "repeat_penalty": 1.15, "num_predict": 240},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        req = urllib.request.Request(
+            native_url,
+            data=json.dumps(native_body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+        msg = data.get("message")
+        return msg.get("content") if isinstance(msg, dict) else None
+
     def generate_json(self, system_prompt: str, user_prompt: str, timeout: float | None = None) -> dict[str, Any] | None:
-        """Invoke configured LLM provider expecting a JSON object response; returns None on fallback."""
+        """Invoke configured LLM provider expecting a JSON object response, with key rotation and local fallback."""
         if not self.is_enabled:
             return None
 
@@ -167,22 +209,43 @@ class RotatingLLMClient:
                 raw_text = self._call_provider(system_prompt, user_prompt, api_key, effective_timeout)
                 if not raw_text:
                     self.last_error = "LLM returned empty response"
-                    return None
+                    break
                 parsed = _extract_json_object(raw_text)
                 if parsed is None:
                     self.last_error = "LLM output is not valid JSON"
-                    return None
+                    break
                 self.last_error = None
+                self.last_provider = self.provider
+                if len(self.api_keys) > 1:
+                    self._rotate_key()
                 return parsed
             except urllib.error.HTTPError as err:
                 self.last_error = f"HTTP {err.code}"
-                if err.code in (401, 403, 429) and len(self.api_keys) > 1:
+                if err.code in _ROTATABLE_HTTP_CODES and len(self.api_keys) > 1:
                     self._rotate_key()
                     continue
-                return None
+                break
             except Exception as err:
                 self.last_error = f"{type(err).__name__}: {err}"[:160]
-                return None
+                if len(self.api_keys) > 1:
+                    self._rotate_key()
+                    continue
+                break
+
+        if self.fallback_base_url and self.provider not in {"none", "local", "ollama"}:
+            fb_timeout = float(os.getenv("LLM_LOCAL_FALLBACK_TIMEOUT", "45.0"))
+            try:
+                fb_raw = self._call_ollama_native(
+                    self.fallback_base_url, self.fallback_model, system_prompt, user_prompt, fb_timeout
+                )
+                if fb_raw:
+                    parsed = _extract_json_object(fb_raw)
+                    if parsed is not None:
+                        self.last_error = None
+                        self.last_provider = "ollama"
+                        return parsed
+            except Exception as err:
+                self.last_error = f"fallback {type(err).__name__}: {err}"[:160]
         return None
 
     def _call_provider(self, system_prompt: str, user_prompt: str, api_key: str | None, timeout: float) -> str | None:
@@ -214,30 +277,8 @@ class RotatingLLMClient:
             return parts[0].get("text") if parts else None
 
         if self.provider in {"local", "ollama"}:
-            native_url = f"{self.base_url}/api/chat"
-            native_body = {
-                "model": self.model,
-                "stream": False,
-                "think": False,
-                "format": "json",
-                "options": {"temperature": 0.2, "repeat_penalty": 1.15, "num_predict": 240},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            }
-            req = urllib.request.Request(
-                native_url,
-                data=json.dumps(native_body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.load(resp)
-                msg = data.get("message")
-                if isinstance(msg, dict):
-                    return msg.get("content")
+                return self._call_ollama_native(self.base_url, self.model, system_prompt, user_prompt, timeout)
             except urllib.error.HTTPError as err:
                 if err.code not in (404, 405):
                     raise

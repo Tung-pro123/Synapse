@@ -256,12 +256,13 @@ def generate_draft(
             except (TypeError, ValueError):
                 conf = 0.92
             conf = max(0.0, min(1.0, conf))
+            active_provider = getattr(llm_client, "last_provider", None) or llm_client.provider
             return DraftResponse(
                 answer=llm_out["answer"].strip(),
                 citations=citations,
                 confidence=conf,
                 recommended_action=action,
-                generation_mode=f"llm:{llm_client.provider}",
+                generation_mode=f"llm:{active_provider}",
                 escalation_reason="llm_handoff" if action == "handoff" else None,
             )
 
