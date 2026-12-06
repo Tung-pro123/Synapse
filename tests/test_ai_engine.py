@@ -752,6 +752,18 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
         self.assertEqual(r_run2["rag_sources"], ["SCH0004"])
         self.assertFalse(r_run2["idempotent_hit"])
 
+    def test_out_of_scope_trending_ranking_abstains(self) -> None:
+        for query in ("phim gì đang hot", "phim nào nhiều người xem nhất hiện nay?"):
+            with self.subTest(query=query):
+                res = self.engine.process_envelope({
+                    "content": query,
+                    "created_at": "2026-10-06T10:00:00+07:00",
+                })
+                self.assertEqual(res["action"], "escalate")
+                self.assertEqual(res["rag_sources"], [])
+                self.assertEqual(res["escalation_reason"], "no_valid_source")
+                self.assertLess(res["confidence"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

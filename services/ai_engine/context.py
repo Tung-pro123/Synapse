@@ -264,6 +264,11 @@ def _detect_intent(text: str, has_film: bool, has_episode: bool, source_topic: o
         "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
     )):
         return "qa"
+    if any(kw in ascii_text for kw in (
+        "dang hot", "phim hot", "top phim", "nhieu nguoi xem nhat", "xem nhieu nhat",
+        "pho bien nhat", "xep hang", "bang xep hang", "trending", "quan tam nhat", "noi bat nhat",
+    )):
+        return "out_of_scope_ranking"
     return "general"
 
 
@@ -408,6 +413,14 @@ def resolve_context(
     explicit_film_id = _field("film_id")
     current_film = kb.find_film(film_id=explicit_film_id, text=content)
     current_ep = _extract_episode_number(content)
+    unregistered_film_code = None
+    if current_film is None:
+        if explicit_film_id and str(explicit_film_id).strip():
+            unregistered_film_code = str(explicit_film_id).strip().upper()
+        else:
+            m_code = re.search(r"\b(FILM\d+)\b", content, re.IGNORECASE)
+            if m_code:
+                unregistered_film_code = m_code.group(1).upper()
 
     ascii_content = strip_accents(content)
     has_coref = any(cue in ascii_content for cue in COREFERENCE_TOKENS)
@@ -415,7 +428,7 @@ def resolve_context(
     is_prev_ep = any(cue in ascii_content for cue in PREV_EP_TOKENS)
 
     used_history = False
-    film_id = current_film["film_id"] if current_film else None
+    film_id = current_film["film_id"] if current_film else unregistered_film_code
     film_title = current_film["title"] if current_film else None
     episode_number = current_ep
 
@@ -494,7 +507,9 @@ def resolve_context(
     ambiguity_reason = None
     candidate_films: list[dict[str, Any]] = []
 
-    if conflicting_history:
+    if unregistered_film_code is not None:
+        needs_clarification = False
+    elif conflicting_history:
         needs_clarification = True
         ambiguity_reason = "ambiguous_episode_reference"
     elif (has_coref or is_next_ep or is_prev_ep) and episode_number is None and intent == "schedule":

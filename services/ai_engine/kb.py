@@ -617,6 +617,10 @@ def bm25_rank_cached(
         return []
     n_docs = len(rows)
     ascii_query = strip_accents(query_text)
+    requested_tiers = [
+        t for t in ("free", "cine", "plus", "premium", "vip", "tieu chuan")
+        if re.search(rf"(?<!\w){t}(?!\w)", ascii_query)
+    ]
     scored: list[tuple[float, dict[str, Any]]] = []
 
     for row, counts, length in zip(rows, doc_tokens, doc_lengths):
@@ -639,10 +643,9 @@ def bm25_rank_cached(
         if (intent == topic) or (intent == "promo" and topic == "promotion") or (intent == "pricing" and topic == "subscription"):
             score += 1.5
         if row.get("source_table") == "knowledge":
-            score += 0.8
+            score += 15.0 if requested_tiers else 8.0
 
         title_ascii = strip_accents(row.get("title") or row.get("question") or "")
-        requested_tiers = [t for t in ("free", "cine", "plus", "premium", "vip", "tieu chuan") if re.search(rf"(?<!\w){t}(?!\w)", ascii_query)]
         if requested_tiers:
             if any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in requested_tiers):
                 score += 6.0

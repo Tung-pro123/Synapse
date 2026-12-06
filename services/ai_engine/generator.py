@@ -190,6 +190,20 @@ def generate_draft(
             escalation_reason="payment_or_refund_review",
         )
 
+    # 4b. Out-of-KB ranking/trending questions -> abstain cleanly instead of guessing a single catalog film
+    if ctx.intent == "out_of_scope_ranking":
+        return DraftResponse(
+            answer=(
+                "Hiện kho tri thức LumaPlay chưa có bảng xếp hạng hay thống kê phim hot/nhiều người xem nhất. "
+                "Mình xin phép chuyển nhân viên hỗ trợ gợi ý thêm cho bạn nhé."
+            ),
+            citations=[],
+            confidence=0.25,
+            recommended_action="handoff",
+            generation_mode="abstain_out_of_scope",
+            escalation_reason="no_valid_source",
+        )
+
     # 5. Missing/ambiguous entity reference -> CLARIFY (POL010)
     if ctx.needs_clarification:
         if ctx.ambiguity_reason == "ambiguous_film_for_episode" and ctx.candidate_films:

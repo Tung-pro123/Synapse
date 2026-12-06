@@ -11,7 +11,7 @@ from .kb import KnowledgeBase, bm25_rank_cached
 from .text_utils import format_vn_datetime, parse_iso_datetime
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
-SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint"}
+SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint", "out_of_scope_ranking"}
 
 
 @dataclass

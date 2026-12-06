@@ -144,7 +144,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertEqual(q1.status_code, 200)
                 d1 = q1.json()
                 self.assertEqual(d1["action"], "reply")
-                self.assertIn("QA-7", d1["rag_sources"])
+                self.assertEqual(d1["rag_sources"], ["KB0003"])
 
                 q2_t1 = client.post(
                     "/api/demo/query",
@@ -178,6 +178,33 @@ class DashboardIntegrationTests(unittest.TestCase):
                 detail = client.get("/api/conversations/conv-m3-test")
                 self.assertEqual(detail.status_code, 200)
                 self.assertEqual(len(detail.json()["messages"]), 2)
+
+                # Module 03: Data Validation + Automated Eval Runner + Admin KB Update
+                val = client.get("/api/dataset/validate").json()
+                self.assertEqual(val["total_issues"], 0)
+                self.assertEqual(len(val["checks"]), 4)
+
+                ev_cases = client.get("/api/eval/cases").json()
+                self.assertGreaterEqual(len(ev_cases["cases"]), 10)
+
+                ev_run = client.post("/api/eval/run", json={}).json()
+                self.assertEqual(ev_run["passed"], ev_run["total"])
+                self.assertEqual(ev_run["pass_rate"], 100.0)
+                self.assertEqual(ev_run["f1_score"], 1.0)
+
+                upd = client.post(
+                    "/api/kb/update",
+                    json={
+                        "source_id": "KB_TEST_ADMIN",
+                        "topic": "promotion",
+                        "title": "Ưu đãi sinh viên LumaPlay",
+                        "content": "Giảm 30% gói PLUS cho sinh viên FPT trong tháng 12/2026.",
+                        "valid_from": "2026-12-01 00:00:00",
+                        "valid_to": "2026-12-31 23:59:59",
+                    },
+                )
+                self.assertEqual(upd.status_code, 200)
+                self.assertEqual(upd.json()["source_id"], "KB_TEST_ADMIN")
 
 
 if __name__ == "__main__":
