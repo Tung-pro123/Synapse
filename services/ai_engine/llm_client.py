@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -44,6 +45,7 @@ class RotatingLLMClient:
         self.fallback_base_url = raw_fb_url
         self.fallback_model = (fallback_model or os.getenv("LLM_LOCAL_FALLBACK_MODEL") or "qwen2.5:7b").strip()
         self._key_index = 0
+        self._cooldown_until: dict[str, float] = {}
         self.last_error: str | None = None
         self.last_provider: str | None = None
         self.api_keys = list(api_keys) if api_keys is not None else self._discover_keys(dashboard_db)
@@ -159,16 +161,26 @@ class RotatingLLMClient:
                 "last_error": self.last_error,
             }
 
-    def _current_key(self) -> str | None:
+    def _acquire_ready_key(self) -> tuple[str | None, bool]:
+        """Return (key, has_key_slot) using round-robin while skipping keys in temporary cooldown."""
         with self._lock:
             if not self.api_keys:
-                return None
-            return self.api_keys[self._key_index % len(self.api_keys)]
+                return None, True
+            now = time.monotonic()
+            total = len(self.api_keys)
+            for offset in range(total):
+                idx = (self._key_index + offset) % total
+                candidate = self.api_keys[idx]
+                if self._cooldown_until.get(candidate, 0.0) <= now:
+                    self._key_index = (idx + 1) % total
+                    return candidate, True
+            return None, False
 
-    def _rotate_key(self) -> None:
+    def _mark_cooldown(self, api_key: str | None, seconds: float) -> None:
+        if not api_key:
+            return
         with self._lock:
-            if len(self.api_keys) > 1:
-                self._key_index = (self._key_index + 1) % len(self.api_keys)
+            self._cooldown_until[api_key] = time.monotonic() + seconds
 
     def _call_ollama_native(
         self, base_url: str, model: str, system_prompt: str, user_prompt: str, timeout: float
@@ -202,9 +214,11 @@ class RotatingLLMClient:
             return None
 
         effective_timeout = float(timeout if timeout is not None else self.timeout)
-        attempts = max(len(self.api_keys), 1)
-        for _ in range(attempts):
-            api_key = self._current_key()
+        max_attempts = min(len(self.api_keys), 3) if self.api_keys else 1
+        for _ in range(max_attempts):
+            api_key, ready = self._acquire_ready_key()
+            if not ready:
+                break
             try:
                 raw_text = self._call_provider(system_prompt, user_prompt, api_key, effective_timeout)
                 if not raw_text:
@@ -216,19 +230,18 @@ class RotatingLLMClient:
                     break
                 self.last_error = None
                 self.last_provider = self.provider
-                if len(self.api_keys) > 1:
-                    self._rotate_key()
                 return parsed
             except urllib.error.HTTPError as err:
                 self.last_error = f"HTTP {err.code}"
+                cooldown = 300.0 if err.code in (400, 401, 403, 404) else 20.0
+                self._mark_cooldown(api_key, cooldown)
                 if err.code in _ROTATABLE_HTTP_CODES and len(self.api_keys) > 1:
-                    self._rotate_key()
                     continue
                 break
             except Exception as err:
                 self.last_error = f"{type(err).__name__}: {err}"[:160]
+                self._mark_cooldown(api_key, 10.0)
                 if len(self.api_keys) > 1:
-                    self._rotate_key()
                     continue
                 break
 
