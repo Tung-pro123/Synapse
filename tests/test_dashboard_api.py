@@ -169,6 +169,16 @@ class DashboardIntegrationTests(unittest.TestCase):
                 self.assertTrue(q2_t2["context_applied"])
                 self.assertIn("SCH0001", q2_t2["rag_sources"])
 
+                # Server-side conversation filtering & detail endpoint
+                multi = client.get("/api/conversations?multi_turn_only=true").json()
+                self.assertEqual(len(multi), 1)
+                self.assertEqual(multi[0]["conversation_id"], "conv-m3-test")
+                self.assertEqual(multi[0]["message_count"], 2)
+
+                detail = client.get("/api/conversations/conv-m3-test")
+                self.assertEqual(detail.status_code, 200)
+                self.assertEqual(len(detail.json()["messages"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

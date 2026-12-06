@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { CheckCheck, Clock, Plus, Search, Send } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { CheckCheck, Clock, CornerDownRight, Plus, Search, Send, Users } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -10,12 +10,14 @@ import {
   formatPlatformName,
   formatViewerName,
 } from '@/lib/formatters';
-import { API_BASE_URL, type ConversationThread, type WSMessage } from '../types';
+import { API_BASE_URL, type ActionType, type ConversationThread, type MessageItem, type WSMessage } from '../types';
 import PlatformLogo from './PlatformLogo';
 
 interface ConversationsViewProps {
   lastMessage: WSMessage | null;
 }
+
+type ThreadScopeFilter = 'all' | 'multi' | 'escalate' | 'post';
 
 function formatTimeShort(ts?: string | null): string {
   if (!ts) return '';
@@ -23,64 +25,178 @@ function formatTimeShort(ts?: string | null): string {
   return match ? match[1] : ts.slice(0, 10);
 }
 
+function getMessageTimeKey(m: MessageItem): string {
+  return String(m.metadata?.created_at || m.created_at || m.timestamp || m.received_at || '');
+}
+
+function mergeEventIntoThread(thread: ConversationThread, evt: MessageItem): ConversationThread {
+  const normalized: MessageItem = {
+    ...evt,
+    raw_text: evt.raw_text ?? evt.text ?? '',
+  };
+  const nextMessages = [
+    ...thread.messages.filter((m) => m.message_id !== normalized.message_id),
+    normalized,
+  ].sort((a, b) => getMessageTimeKey(a).localeCompare(getMessageTimeKey(b)));
+
+  const distinctUsers = new Set(
+    nextMessages
+      .filter((m) => m.intent !== 'human_support_reply' && m.user_id)
+      .map((m) => m.user_id as string),
+  );
+
+  return {
+    ...thread,
+    film_id: thread.film_id || normalized.metadata?.film_id || null,
+    user_count: distinctUsers.size,
+    message_count: nextMessages.length,
+    reply_count: nextMessages.filter((m) => m.action === 'reply').length,
+    escalate_count: nextMessages.filter((m) => m.action === 'escalate').length,
+    ignore_count: nextMessages.filter((m) => m.action === 'ignore').length,
+    messages: nextMessages,
+  };
+}
+
+function getThreadTitle(thread: ConversationThread): string {
+  const isPostThread = thread.conversation_id.toUpperCase().startsWith('POST') || (thread.user_count ?? 1) > 1;
+  return isPostThread
+    ? formatConversationLabel(thread.conversation_id)
+    : formatViewerName(thread.user_id);
+}
+
 export default function ConversationsView({ lastMessage }: ConversationsViewProps) {
   const [threads, setThreads] = useState<ConversationThread[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<ThreadScopeFilter>('all');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'facebook' | 'youtube' | 'tiktok'>('all');
+  const [caseActionFilter, setCaseActionFilter] = useState<'all' | ActionType>('all');
   const [chatInput, setChatInput] = useState('');
   const [sendMode, setSendMode] = useState<'viewer' | 'admin'>('viewer');
   const [sending, setSending] = useState(false);
+  const [liveHits, setLiveHits] = useState<Record<string, number>>({});
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
-  const fetchThreads = async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const fetchThreads = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/conversations?limit=60`);
+      const params = new URLSearchParams({ limit: '100' });
+      if (debouncedSearch) params.set('q', debouncedSearch);
+      if (channelFilter !== 'all') params.set('channel', channelFilter);
+      if (scopeFilter === 'multi') params.set('multi_turn_only', 'true');
+      if (scopeFilter === 'post') params.set('post_only', 'true');
+      if (scopeFilter === 'escalate') params.set('action', 'escalate');
+
+      const res = await fetch(`${API_BASE_URL}/api/conversations?${params.toString()}`);
       if (res.ok) {
         const data: ConversationThread[] = await res.json();
         setThreads(data);
-        if (!selectedId && data.length > 0) {
-          setSelectedId(data[0].conversation_id);
-        }
+        setSelectedId((prev) => {
+          if (prev && data.some((t) => t.conversation_id === prev)) return prev;
+          return data[0]?.conversation_id ?? null;
+        });
       }
     } catch (err) {
       console.error('Failed to fetch conversations:', err);
     }
+  }, [debouncedSearch, channelFilter, scopeFilter]);
+
+  useEffect(() => {
+    void fetchThreads();
+  }, [fetchThreads]);
+
+  useEffect(() => {
+    if (lastMessage?.type !== 'new_event' || !lastMessage.data) return;
+    const evt = lastMessage.data as MessageItem;
+    const convId = evt.conversation_id || evt.message_id;
+
+    if (channelFilter !== 'all' && !(evt.channel || '').toLowerCase().includes(channelFilter)) {
+      return;
+    }
+    if (scopeFilter === 'post' && !convId.toUpperCase().startsWith('POST')) {
+      return;
+    }
+
+    let existed = false;
+    setThreads((prev) => {
+      const idx = prev.findIndex((t) => t.conversation_id === convId);
+      if (idx >= 0) {
+        existed = true;
+        const updated = mergeEventIntoThread(prev[idx], evt);
+        const rest = prev.filter((t) => t.conversation_id !== convId);
+        return [updated, ...rest];
+      }
+      if (debouncedSearch || scopeFilter === 'multi' || (scopeFilter === 'escalate' && evt.action !== 'escalate')) {
+        return prev;
+      }
+      const created = mergeEventIntoThread(
+        {
+          conversation_id: convId,
+          user_id: evt.user_id,
+          channel: evt.channel,
+          film_id: evt.metadata?.film_id ?? null,
+          messages: [],
+        },
+        evt,
+      );
+      return [created, ...prev].slice(0, 120);
+    });
+
+    if (!existed && !debouncedSearch) {
+      void fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((fullThread: ConversationThread | null) => {
+          if (!fullThread) return;
+          setThreads((prev) => {
+            const idx = prev.findIndex((t) => t.conversation_id === convId);
+            if (idx < 0) return prev;
+            const copy = [...prev];
+            copy[idx] = fullThread;
+            return copy;
+          });
+        })
+        .catch(() => {});
+    }
+
+    setLiveHits((prev) => (
+      convId === selectedId ? prev : { ...prev, [convId]: (prev[convId] || 0) + 1 }
+    ));
+  }, [lastMessage, channelFilter, scopeFilter, debouncedSearch, selectedId]);
+
+  const activeThread = threads.find((t) => t.conversation_id === selectedId) ?? threads[0] ?? null;
+
+  const handleSelectThread = (convId: string) => {
+    setSelectedId(convId);
+    setCaseActionFilter('all');
+    setLiveHits((prev) => {
+      if (!prev[convId]) return prev;
+      const next = { ...prev };
+      delete next[convId];
+      return next;
+    });
   };
-
-  useEffect(() => {
-    fetchThreads();
-  }, []);
-
-  useEffect(() => {
-    if (lastMessage?.type !== 'new_event') return;
-    const timer = window.setTimeout(() => {
-      void fetchThreads();
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [lastMessage]);
-
-  const filtered = threads.filter((t) => {
-    if (!search) return true;
-    const q = search.toLowerCase();
-    return (
-      formatViewerName(t.user_id).toLowerCase().includes(q) ||
-      formatConversationLabel(t.conversation_id).toLowerCase().includes(q) ||
-      (t.film_id || '').toLowerCase().includes(q) ||
-      t.messages.some((m) => (m.raw_text || m.text || '').toLowerCase().includes(q))
-    );
-  });
-
-  const activeThread =
-    filtered.find((t) => t.conversation_id === selectedId) ?? filtered[0] ?? null;
 
   const handleNewThread = () => {
     const newConvId = `CONV_LIVE_${Date.now().toString().slice(-4)}`;
     setSelectedId(newConvId);
+    setCaseActionFilter('all');
     setThreads((prev) => [
       {
         conversation_id: newConvId,
         user_id: `SOC${Math.floor(1000 + Math.random() * 9000)}`,
         channel: 'youtube',
         film_id: 'FILM001',
+        user_count: 1,
+        message_count: 0,
+        reply_count: 0,
+        escalate_count: 0,
+        ignore_count: 0,
         messages: [],
       },
       ...prev,
@@ -126,6 +242,21 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
     }
   };
 
+  const scrollToMessage = (targetId: string) => {
+    const el = messageRefs.current[targetId];
+    if (!el) {
+      toast.info(`Tin gốc ${targetId} nằm ở lượt trước đó ngoài phạm vi hiển thị`);
+      return;
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(targetId);
+    window.setTimeout(() => setHighlightedMsgId((cur) => (cur === targetId ? null : cur)), 1800);
+  };
+
+  const visibleMessages = activeThread
+    ? activeThread.messages.filter((m) => caseActionFilter === 'all' || m.action === caseActionFilter)
+    : [];
+
   const threadHasContext = Boolean(
     activeThread &&
       (activeThread.messages.length > 1 ||
@@ -134,11 +265,14 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
 
   return (
     <Card className="border-border shadow-sm overflow-hidden h-[calc(100vh-11rem)] min-h-[560px] flex flex-col lg:flex-row">
-      {/* Column 2: Chats List */}
-      <div className="w-full lg:w-80 border-b lg:border-b-0 lg:border-r border-border flex flex-col bg-card shrink-0">
-        <div className="p-4 space-y-3 border-b border-border">
+      {/* Column 1: Conversations List + Filters */}
+      <div className="w-full lg:w-[22rem] border-b lg:border-b-0 lg:border-r border-border flex flex-col bg-card shrink-0">
+        <div className="p-3.5 space-y-2.5 border-b border-border">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold tracking-tight">Hội thoại</h2>
+            <div>
+              <h2 className="text-base font-semibold tracking-tight">Hội thoại ({threads.length})</h2>
+              <p className="text-[11px] text-muted-foreground">Tự động gom &amp; cập nhật theo mã hội thoại</p>
+            </div>
             <Button
               type="button"
               size="icon-sm"
@@ -149,29 +283,82 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
               <Plus size={14} />
             </Button>
           </div>
+
           <div className="relative">
             <Search className="absolute left-2.5 top-2.5 text-muted-foreground" size={14} />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Tìm kiếm hội thoại..."
+              placeholder="Tìm mã bài viết, khán giả, nội dung..."
               className="h-8 pl-8 text-xs"
             />
+          </div>
+
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                { id: 'all', label: 'Tất cả' },
+                { id: 'multi', label: 'Nhiều lượt (≥2)' },
+                { id: 'escalate', label: 'Có hỗ trợ' },
+                { id: 'post', label: 'Bài viết' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setScopeFilter(opt.id)}
+                className={`px-2 py-1 rounded text-[11px] font-medium border transition ${
+                  scopeFilter === opt.id
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'bg-muted/40 text-muted-foreground border-border hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { id: 'all', label: 'Mọi kênh' },
+                { id: 'facebook', label: 'Facebook' },
+                { id: 'youtube', label: 'YouTube' },
+                { id: 'tiktok', label: 'TikTok' },
+              ] as const
+            ).map((ch) => (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => setChannelFilter(ch.id)}
+                className={`px-2 py-0.5 rounded text-[10px] font-medium transition ${
+                  channelFilter === ch.id
+                    ? 'bg-background text-foreground shadow-sm border border-border'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {ch.label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-border/60">
-          {filtered.map((thread) => {
+          {threads.map((thread) => {
             const latest = thread.messages[thread.messages.length - 1];
             const isSelected = activeThread?.conversation_id === thread.conversation_id;
             const timeStr = formatTimeShort(latest?.metadata?.created_at || latest?.created_at);
+            const msgCount = thread.message_count ?? thread.messages.length;
+            const userCount = thread.user_count ?? 1;
+            const escCount = thread.escalate_count ?? thread.messages.filter((m) => m.action === 'escalate').length;
+            const liveHit = liveHits[thread.conversation_id] || 0;
 
             return (
               <button
                 key={thread.conversation_id}
                 type="button"
-                onClick={() => setSelectedId(thread.conversation_id)}
-                className={`w-full text-left px-4 py-3 flex items-start gap-3 transition-colors ${
+                onClick={() => handleSelectThread(thread.conversation_id)}
+                className={`w-full text-left px-3.5 py-3 flex items-start gap-3 transition-colors ${
                   isSelected ? 'bg-muted/80' : 'hover:bg-muted/40'
                 }`}
               >
@@ -180,12 +367,18 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-medium truncate">
-                      {formatViewerName(thread.user_id)}
+                      {getThreadTitle(thread)}
                     </span>
-                    <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                      {timeStr}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {liveHit > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-mono text-[10px] font-semibold">
+                          +{liveHit}
+                        </span>
+                      )}
+                      <span className="text-[11px] font-mono text-muted-foreground">{timeStr}</span>
+                    </div>
                   </div>
+
                   <div className="flex items-center gap-1 text-xs text-muted-foreground mt-0.5">
                     {latest?.action === 'reply' && (
                       <CheckCheck size={13} className="text-blue-500 shrink-0" />
@@ -194,50 +387,88 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                       {latest?.raw_text || latest?.text || latest?.reply_text || 'Hội thoại mới'}
                     </p>
                   </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px] font-mono text-muted-foreground">
+                    <span>{msgCount} case</span>
+                    {userCount > 1 && <span>• {userCount} khán giả</span>}
+                    {thread.film_id && <span>• {thread.film_id}</span>}
+                    {escCount > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                        • {escCount} chờ hỗ trợ
+                      </span>
+                    )}
+                  </div>
                 </div>
               </button>
             );
           })}
-          {filtered.length === 0 && (
+          {threads.length === 0 && (
             <p className="text-xs text-muted-foreground text-center py-10">
-              Chưa có hội thoại nào.
+              Không có hội thoại nào khớp bộ lọc.
             </p>
           )}
         </div>
       </div>
 
-      {/* Column 3: Active Chat Thread */}
+      {/* Column 2: Active Conversation Thread (each case paired with its AI decision) */}
       <div className="flex-1 flex flex-col min-w-0 bg-background">
         {activeThread ? (
           <>
-            <div className="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3 bg-card">
+            <div className="px-5 py-3 border-b border-border flex flex-wrap items-center justify-between gap-3 bg-card">
               <div className="flex items-center gap-3">
                 <PlatformLogo channel={activeThread.channel} />
                 <div>
-                  <p className="text-sm font-semibold">
-                    {formatViewerName(activeThread.user_id)}{' '}
+                  <p className="text-sm font-semibold flex flex-wrap items-center gap-2">
+                    <span>{getThreadTitle(activeThread)}</span>
                     <span className="text-xs font-normal text-muted-foreground">
-                      • Ẩn danh ({formatPlatformName(activeThread.channel)})
+                      • {formatPlatformName(activeThread.channel)}
                     </span>
+                    {(activeThread.user_count ?? 1) > 1 && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted-foreground">
+                        <Users size={12} /> {activeThread.user_count} khán giả
+                      </span>
+                    )}
                   </p>
-                  <p className="text-xs text-muted-foreground">
-                    {formatConversationLabel(activeThread.conversation_id)}
+                  <p className="text-xs text-muted-foreground font-mono">
+                    {activeThread.conversation_id}
                     {activeThread.film_id ? ` • Phim ${activeThread.film_id}` : ''}
+                    {` • ${activeThread.messages.length} case trong luồng`}
+                    {threadHasContext ? ' • Có ngữ cảnh nối tiếp M3' : ''}
                   </p>
                 </div>
               </div>
 
-              {threadHasContext && (
-                <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
-                  ● Đã áp dụng ngữ cảnh hội thoại
-                </span>
-              )}
+              <div className="flex rounded-md border border-border bg-muted/40 p-0.5">
+                {(
+                  [
+                    { id: 'all', label: `Tất cả (${activeThread.messages.length})` },
+                    { id: 'reply', label: 'Tự trả lời' },
+                    { id: 'escalate', label: 'Chờ hỗ trợ' },
+                    { id: 'ignore', label: 'Bỏ qua' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setCaseActionFilter(item.id)}
+                    className={`px-2 py-1 rounded text-[11px] font-medium transition ${
+                      caseActionFilter === item.id
+                        ? 'bg-background text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {activeThread.messages.map((m) => {
+              {visibleMessages.map((m) => {
                 const isAdminMsg = m.intent === 'human_support_reply';
                 const confPct = Math.round((m.confidence || 0) * 100);
+                const parentId = m.metadata?.parent_message_id;
+                const isHighlighted = highlightedMsgId === m.message_id;
                 const sourcesText =
                   m.rag_sources.length > 0
                     ? m.rag_sources
@@ -246,9 +477,32 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                     : 'Chưa có nguồn';
 
                 return (
-                  <div key={m.message_id} className="space-y-3">
+                  <div
+                    key={m.message_id}
+                    ref={(el) => {
+                      messageRefs.current[m.message_id] = el;
+                    }}
+                    className={`space-y-2.5 rounded-xl p-2 -mx-2 transition-colors ${
+                      isHighlighted ? 'bg-blue-500/10 ring-1 ring-blue-500/40' : ''
+                    }`}
+                  >
                     {!isAdminMsg && (m.raw_text || m.text) && (
                       <div className="flex flex-col items-start gap-1">
+                        <div className="flex flex-wrap items-center gap-2 px-1 text-[11px]">
+                          <span className="font-semibold text-foreground">
+                            {formatViewerName(m.user_id)}
+                          </span>
+                          <span className="font-mono text-muted-foreground">#{m.message_id}</span>
+                          {parentId && (
+                            <button
+                              type="button"
+                              onClick={() => scrollToMessage(parentId)}
+                              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-mono"
+                            >
+                              <CornerDownRight size={11} /> Trả lời #{parentId}
+                            </button>
+                          )}
+                        </div>
                         <div className="max-w-[78%] rounded-2xl rounded-tl-sm bg-muted px-4 py-2.5 text-sm text-foreground">
                           {m.raw_text || m.text}
                         </div>
@@ -259,9 +513,19 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                     )}
 
                     <div className="flex flex-col items-end gap-1.5">
-                      <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-primary px-4 py-2.5 text-sm text-primary-foreground">
-                        {m.reply_text || 'Thiếu bằng chứng còn hiệu lực — Đã chuyển nhân viên hỗ trợ'}
-                      </div>
+                      {m.action === 'ignore' ? (
+                        <div className="max-w-[78%] rounded-2xl rounded-tr-sm border border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground italic">
+                          Đã bỏ qua tự động (spam / cảm thán không cần phản hồi)
+                        </div>
+                      ) : m.action === 'escalate' ? (
+                        <div className="max-w-[78%] rounded-2xl rounded-tr-sm border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-foreground">
+                          {m.reply_text || 'Thiếu bằng chứng còn hiệu lực — Đã chuyển nhân viên hỗ trợ'}
+                        </div>
+                      ) : (
+                        <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-primary px-4 py-2.5 text-sm text-primary-foreground">
+                          {m.reply_text || 'Đang soạn phản hồi...'}
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap justify-end items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground max-w-[85%]">
                         {isAdminMsg ? (
@@ -280,12 +544,20 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                             >
                               Độ tin cậy: {confPct}%
                             </span>
-                            {m.metadata?.parent_message_id && (
+                            {parentId && (
                               <span className="text-blue-600 dark:text-blue-400">
                                 Có ngữ cảnh nối tiếp
                               </span>
                             )}
-                            <span>
+                            <span
+                              className={`font-medium ${
+                                m.action === 'escalate'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : m.action === 'reply'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : ''
+                              }`}
+                            >
                               {m.intent === 'clarification'
                                 ? 'Hỏi lại làm rõ'
                                 : formatAction(m.action)}
@@ -297,9 +569,11 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                   </div>
                 );
               })}
-              {activeThread.messages.length === 0 && (
+              {visibleMessages.length === 0 && (
                 <p className="text-xs text-muted-foreground text-center py-12">
-                  Nhập câu hỏi bên dưới để bắt đầu hội thoại LumaPlay mới.
+                  {activeThread.messages.length === 0
+                    ? 'Nhập câu hỏi bên dưới để bắt đầu hội thoại LumaPlay mới.'
+                    : 'Không có case nào khớp bộ lọc trạng thái trong hội thoại này.'}
                 </p>
               )}
             </div>

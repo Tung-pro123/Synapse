@@ -1001,9 +1001,77 @@ async def list_recent_messages(
     return results
 
 
+def _build_conversation_threads(rows: list[Any]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Group message+AI rows by conversation_id and compute thread stats."""
+    grouped: dict[str, dict[str, Any]] = {}
+    latest_seq: dict[str, int] = {}
+    users_by_conv: dict[str, set[str]] = {}
+    for row in rows:
+        item = dict(row)
+        seq = item.pop("result_seq")
+        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+        item["guardrail_passed"] = bool(item["guardrail_passed"])
+        conv_id = item["conversation_id"]
+        if conv_id not in grouped:
+            grouped[conv_id] = {
+                "conversation_id": conv_id,
+                "user_id": item["user_id"],
+                "channel": item["channel"],
+                "film_id": item["metadata"].get("film_id"),
+                "user_count": 0,
+                "message_count": 0,
+                "reply_count": 0,
+                "escalate_count": 0,
+                "ignore_count": 0,
+                "messages": [],
+            }
+            users_by_conv[conv_id] = set()
+        elif not grouped[conv_id]["film_id"] and item["metadata"].get("film_id"):
+            grouped[conv_id]["film_id"] = item["metadata"].get("film_id")
+
+        if item["intent"] != "human_support_reply" and item["user_id"]:
+            users_by_conv[conv_id].add(item["user_id"])
+
+        action = item.get("action")
+        grouped[conv_id]["message_count"] += 1
+        if action == "reply":
+            grouped[conv_id]["reply_count"] += 1
+        elif action == "escalate":
+            grouped[conv_id]["escalate_count"] += 1
+        elif action == "ignore":
+            grouped[conv_id]["ignore_count"] += 1
+
+        grouped[conv_id]["messages"].append((seq, item))
+        latest_seq[conv_id] = max(latest_seq.get(conv_id, 0), seq)
+
+    threads: list[dict[str, Any]] = []
+    for conv_id, thread in grouped.items():
+        ordered = sorted(
+            thread["messages"],
+            key=lambda pair: (
+                str(pair[1]["metadata"].get("created_at") or pair[1].get("created_at") or ""),
+                pair[0],
+            ),
+        )
+        thread["messages"] = [pair[1] for pair in ordered]
+        thread["user_count"] = len(users_by_conv[conv_id])
+        threads.append(thread)
+
+    threads.sort(key=lambda t: latest_seq[t["conversation_id"]], reverse=True)
+    return threads, latest_seq
+
+
 @app.get("/api/conversations")
-async def list_conversations(limit: int = Query(default=30, ge=1, le=200)) -> list[dict[str, Any]]:
-    """Return messages grouped by conversation_id ordered by most recently active thread."""
+async def list_conversations(
+    limit: int = Query(default=60, ge=1, le=200),
+    q: str | None = Query(default=None),
+    channel: str | None = Query(default=None),
+    action: str | None = Query(default=None),
+    multi_turn_only: bool = Query(default=False),
+    post_only: bool = Query(default=False),
+) -> list[dict[str, Any]]:
+    """Return messages grouped by conversation_id with server-side filtering across all threads."""
     async with get_db() as db:
         rows = await (
             await db.execute(
@@ -1020,30 +1088,64 @@ async def list_conversations(limit: int = Query(default=30, ge=1, le=200)) -> li
             )
         ).fetchall()
 
-    grouped: dict[str, dict[str, Any]] = {}
-    latest_seq: dict[str, int] = {}
-    for row in rows:
-        item = dict(row)
-        seq = item.pop("result_seq")
-        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
-        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
-        item["guardrail_passed"] = bool(item["guardrail_passed"])
-        conv_id = item["conversation_id"]
-        if conv_id not in grouped:
-            grouped[conv_id] = {
-                "conversation_id": conv_id,
-                "user_id": item["user_id"],
-                "channel": item["channel"],
-                "film_id": item["metadata"].get("film_id"),
-                "messages": [],
-            }
-        elif not grouped[conv_id]["film_id"] and item["metadata"].get("film_id"):
-            grouped[conv_id]["film_id"] = item["metadata"].get("film_id")
-        grouped[conv_id]["messages"].append(item)
-        latest_seq[conv_id] = seq
+    threads, _ = _build_conversation_threads(rows)
+    needle = q.strip().lower() if q else ""
+    channel_filter = channel.strip().lower() if channel and channel != "all" else ""
+    action_filter = action.strip().lower() if action and action != "all" else ""
 
-    threads = sorted(grouped.values(), key=lambda t: latest_seq[t["conversation_id"]], reverse=True)
-    return threads[:limit]
+    filtered: list[dict[str, Any]] = []
+    for thread in threads:
+        if channel_filter and channel_filter not in (thread.get("channel") or "").lower():
+            continue
+        if multi_turn_only and thread["message_count"] < 2:
+            continue
+        if post_only and not thread["conversation_id"].upper().startswith("POST"):
+            continue
+        if action_filter and not any(m.get("action") == action_filter for m in thread["messages"]):
+            continue
+        if needle:
+            hay_parts = [
+                thread["conversation_id"],
+                thread.get("user_id") or "",
+                thread.get("film_id") or "",
+                *(m.get("raw_text") or "" for m in thread["messages"]),
+                *(m.get("reply_text") or "" for m in thread["messages"]),
+                *(m.get("user_id") or "" for m in thread["messages"]),
+                *(m.get("message_id") or "" for m in thread["messages"]),
+            ]
+            if not any(needle in part.lower() for part in hay_parts):
+                continue
+        filtered.append(thread)
+        if len(filtered) >= limit:
+            break
+    return filtered
+
+
+@app.get("/api/conversations/{conversation_id}")
+async def get_conversation_detail(conversation_id: str) -> dict[str, Any]:
+    """Return a single conversation thread with all of its messages in chronological order."""
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT
+                    a.id AS result_seq,
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                WHERE m.conversation_id = ?
+                ORDER BY a.id ASC
+                """,
+                (conversation_id,),
+            )
+        ).fetchall()
+
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Conversation {conversation_id} not found")
+    threads, _ = _build_conversation_threads(rows)
+    return threads[0]
 
 
 @app.get("/api/escalations")

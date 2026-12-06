@@ -99,6 +99,11 @@ export interface ConversationThread {
   user_id?: string;
   channel: string;
   film_id?: string | null;
+  user_count?: number;
+  message_count?: number;
+  reply_count?: number;
+  escalate_count?: number;
+  ignore_count?: number;
   messages: MessageItem[];
 }
 
