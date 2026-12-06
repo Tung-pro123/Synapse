@@ -1,0 +1,5 @@
+{"message_id":"demo:1","action":"reply"}
+{"message_id":"demo:2","action":"escalate"}
+{"message_id":"demo:3","action":"ignore"}
+{"message_id":"demo:4","action":"reply"}
+{"message_id":"demo:6","action":"escalate"}
