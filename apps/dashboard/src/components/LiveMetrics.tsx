@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   Bar,
   BarChart,
+  CartesianGrid,
   Cell,
   Pie,
   PieChart,
@@ -92,6 +93,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'facebook'>('all');
   const [sentimentFilter, setSentimentFilter] = useState<'all' | 'positive' | 'neutral' | 'negative'>('all');
   const [filmFilter, setFilmFilter] = useState('');
+  const [timelineMode, setTimelineMode] = useState<'hour' | 'day'>('hour');
 
   const buildDateQs = () => {
     const params = new URLSearchParams();
@@ -302,7 +304,14 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const timelineMap = filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number }>>(
     (acc, m) => {
       const ts = String(m.metadata?.created_at || m.created_at || m.timestamp || '');
-      const bucket = ts.length >= 13 ? ts.slice(5, 13).replace('T', ' ') + 'h' : 'Hiện tại';
+      const bucket =
+        timelineMode === 'day'
+          ? ts.length >= 10
+            ? ts.slice(5, 10)
+            : 'Hôm nay'
+          : ts.length >= 13
+            ? ts.slice(5, 13).replace('T', ' ') + 'h'
+            : 'Hiện tại';
       if (!acc[bucket]) acc[bucket] = { bucket, total: 0, replied: 0 };
       acc[bucket].total += 1;
       if (m.action === 'reply') acc[bucket].replied += 1;
@@ -310,7 +319,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     },
     {},
   );
-  const timelineData = Object.values(timelineMap).reverse().slice(-14);
+  const timelineData = Object.values(timelineMap).reverse().slice(-24);
 
   const filteredMessages = filteredBase.slice(0, 15);
 
@@ -483,44 +492,98 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         </div>
       </div>
 
-      {/* Time-Series Chart (AI Analytics Style) */}
-      <Card className="border-border shadow-sm">
-        <CardHeader className="pb-2 flex flex-row items-center justify-between">
+      {/* Time-Series Chart (AI Analytics Tall Capsule Style) */}
+      <Card className="border-border shadow-none rounded-xl">
+        <CardHeader className="pb-4 flex flex-wrap flex-row items-center justify-between gap-3">
           <div>
             <CardTitle className="text-base font-semibold">Lưu lượng tương tác theo thời gian</CardTitle>
-            <CardDescription className="text-xs">
-              Tổng số bình luận tiếp nhận so với lượt AI tự động trả lời theo mốc giờ
+            <CardDescription className="text-xs mt-0.5">
+              Tổng số bình luận tiếp nhận so với lượt AI tự động trả lời
             </CardDescription>
           </div>
-          <div className="flex items-center gap-4 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-zinc-300 dark:bg-zinc-600" /> Tổng tương tác
+              <span className="w-2 h-2 rounded-full bg-zinc-300 dark:bg-zinc-600" /> Tổng tương tác
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-zinc-900 dark:bg-zinc-100" /> Tự trả lời
+              <span className="w-2 h-2 rounded-full bg-zinc-800 dark:bg-zinc-200" /> Tự trả lời
             </span>
+            <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setTimelineMode('hour')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  timelineMode === 'hour'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Theo giờ
+              </button>
+              <button
+                type="button"
+                onClick={() => setTimelineMode('day')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  timelineMode === 'day'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Theo ngày
+              </button>
+            </div>
           </div>
         </CardHeader>
         <CardContent>
           {timelineData.length === 0 ? (
-            <div className="h-[180px] flex items-center justify-center text-xs text-muted-foreground">
+            <div className="h-[340px] flex items-center justify-center text-xs text-muted-foreground">
               Chưa có dữ liệu theo mốc thời gian
             </div>
           ) : (
-            <ResponsiveContainer width="100%" height={190}>
-              <BarChart data={timelineData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
-                <XAxis dataKey="bucket" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+            <ResponsiveContainer width="100%" height={340}>
+              <BarChart
+                data={timelineData}
+                margin={{ top: 10, right: 12, left: -16, bottom: 4 }}
+                barGap={4}
+                barCategoryGap="24%"
+              >
+                <CartesianGrid vertical={false} stroke="var(--border)" strokeOpacity={0.55} />
+                <XAxis
+                  dataKey="bucket"
+                  tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+                  axisLine={false}
+                  tickLine={false}
+                  dy={6}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+                  axisLine={false}
+                  tickLine={false}
+                  allowDecimals={false}
+                />
                 <RechartsTooltip
+                  cursor={{ fill: 'var(--muted)', opacity: 0.3 }}
                   contentStyle={{
-                    backgroundColor: 'hsl(var(--card))',
-                    borderColor: 'hsl(var(--border))',
+                    backgroundColor: 'var(--card)',
+                    borderColor: 'var(--border)',
                     fontSize: '12px',
                     borderRadius: '8px',
                   }}
                 />
-                <Bar dataKey="total" name="Tổng tương tác" fill="#d4d4d8" radius={[4, 4, 0, 0]} maxBarSize={22} />
-                <Bar dataKey="replied" name="Tự trả lời" fill="#18181b" radius={[4, 4, 0, 0]} maxBarSize={22} />
+                <Bar
+                  dataKey="total"
+                  name="Tổng tương tác"
+                  fill="#d4d4d8"
+                  radius={[999, 999, 0, 0]}
+                  barSize={7}
+                />
+                <Bar
+                  dataKey="replied"
+                  name="Tự trả lời"
+                  fill="#27272a"
+                  radius={[999, 999, 0, 0]}
+                  barSize={7}
+                />
               </BarChart>
             </ResponsiveContainer>
           )}
