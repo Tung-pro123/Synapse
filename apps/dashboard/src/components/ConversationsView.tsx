@@ -67,6 +67,7 @@ function getThreadTitle(thread: ConversationThread): string {
 export default function ConversationsView({ lastMessage }: ConversationsViewProps) {
   const [threads, setThreads] = useState<ConversationThread[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [activeThread, setActiveThread] = useState<ConversationThread | null>(null);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<ThreadScopeFilter>('all');
@@ -78,6 +79,13 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
   const [liveHits, setLiveHits] = useState<Record<string, number>>({});
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Keep latest selection & filters in refs so incoming WS events never jump or replay on selection change
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const filtersRef = useRef({ debouncedSearch, scopeFilter, channelFilter });
+  filtersRef.current = { debouncedSearch, scopeFilter, channelFilter };
+  const lastHandledWsRef = useRef<WSMessage | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
@@ -97,10 +105,16 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
       if (res.ok) {
         const data: ConversationThread[] = await res.json();
         setThreads(data);
-        setSelectedId((prev) => {
-          if (prev && data.some((t) => t.conversation_id === prev)) return prev;
-          return data[0]?.conversation_id ?? null;
-        });
+        const currentSelected = selectedIdRef.current;
+        if (!currentSelected && data.length > 0) {
+          setSelectedId(data[0].conversation_id);
+          setActiveThread(data[0]);
+        } else if (currentSelected) {
+          const matched = data.find((t) => t.conversation_id === currentSelected);
+          if (matched) {
+            setActiveThread(matched);
+          }
+        }
       }
     } catch (err) {
       console.error('Failed to fetch conversations:', err);
@@ -112,43 +126,68 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
   }, [fetchThreads]);
 
   useEffect(() => {
-    if (lastMessage?.type !== 'new_event' || !lastMessage.data) return;
+    if (!lastMessage || lastMessage === lastHandledWsRef.current) return;
+    lastHandledWsRef.current = lastMessage;
+    if (lastMessage.type !== 'new_event' || !lastMessage.data) return;
+
     const evt = lastMessage.data as MessageItem;
     const convId = evt.conversation_id || evt.message_id;
+    const currentSelected = selectedIdRef.current;
+    const { debouncedSearch: qFilter, scopeFilter: sFilter, channelFilter: cFilter } = filtersRef.current;
 
-    if (channelFilter !== 'all' && !(evt.channel || '').toLowerCase().includes(channelFilter)) {
+    // If the incoming event belongs to the thread the user is currently reading, append in place
+    if (currentSelected && convId === currentSelected) {
+      setActiveThread((prev) => (prev && prev.conversation_id === convId ? mergeEventIntoThread(prev, evt) : prev));
+    }
+
+    if (cFilter !== 'all' && !(evt.channel || '').toLowerCase().includes(cFilter)) {
       return;
     }
-    if (scopeFilter === 'post' && !convId.toUpperCase().startsWith('POST')) {
+    if (sFilter === 'post' && !convId.toUpperCase().startsWith('POST')) {
       return;
     }
 
     let existed = false;
     setThreads((prev) => {
       const idx = prev.findIndex((t) => t.conversation_id === convId);
+      let nextList: ConversationThread[];
       if (idx >= 0) {
         existed = true;
         const updated = mergeEventIntoThread(prev[idx], evt);
         const rest = prev.filter((t) => t.conversation_id !== convId);
-        return [updated, ...rest];
+        nextList = [updated, ...rest];
+      } else {
+        if (qFilter || sFilter === 'multi' || (sFilter === 'escalate' && evt.action !== 'escalate')) {
+          return prev;
+        }
+        const created = mergeEventIntoThread(
+          {
+            conversation_id: convId,
+            user_id: evt.user_id,
+            channel: evt.channel,
+            film_id: evt.metadata?.film_id ?? null,
+            messages: [],
+          },
+          evt,
+        );
+        nextList = [created, ...prev];
       }
-      if (debouncedSearch || scopeFilter === 'multi' || (scopeFilter === 'escalate' && evt.action !== 'escalate')) {
-        return prev;
+
+      if (nextList.length <= 120) {
+        return nextList;
       }
-      const created = mergeEventIntoThread(
-        {
-          conversation_id: convId,
-          user_id: evt.user_id,
-          channel: evt.channel,
-          film_id: evt.metadata?.film_id ?? null,
-          messages: [],
-        },
-        evt,
-      );
-      return [created, ...prev].slice(0, 120);
+      // Never evict the currently selected thread from the sidebar list
+      const capped = nextList.slice(0, 120);
+      if (currentSelected && !capped.some((t) => t.conversation_id === currentSelected)) {
+        const pinned = nextList.find((t) => t.conversation_id === currentSelected);
+        if (pinned) {
+          return [...capped.slice(0, 119), pinned];
+        }
+      }
+      return capped;
     });
 
-    if (!existed && !debouncedSearch) {
+    if (!existed && !qFilter) {
       void fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((fullThread: ConversationThread | null) => {
@@ -160,19 +199,22 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
             copy[idx] = fullThread;
             return copy;
           });
+          if (selectedIdRef.current === convId) {
+            setActiveThread(fullThread);
+          }
         })
         .catch(() => {});
     }
 
-    setLiveHits((prev) => (
-      convId === selectedId ? prev : { ...prev, [convId]: (prev[convId] || 0) + 1 }
-    ));
-  }, [lastMessage, channelFilter, scopeFilter, debouncedSearch, selectedId]);
+    if (convId !== currentSelected) {
+      setLiveHits((prev) => ({ ...prev, [convId]: (prev[convId] || 0) + 1 }));
+    }
+  }, [lastMessage]);
 
-  const activeThread = threads.find((t) => t.conversation_id === selectedId) ?? threads[0] ?? null;
-
-  const handleSelectThread = (convId: string) => {
+  const handleSelectThread = (thread: ConversationThread) => {
+    const convId = thread.conversation_id;
     setSelectedId(convId);
+    setActiveThread(thread);
     setCaseActionFilter('all');
     setLiveHits((prev) => {
       if (!prev[convId]) return prev;
@@ -180,33 +222,43 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
       delete next[convId];
       return next;
     });
+    if (thread.messages.length > 0) {
+      void fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((fullThread: ConversationThread | null) => {
+          if (fullThread && selectedIdRef.current === convId) {
+            setActiveThread(fullThread);
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const handleNewThread = () => {
     const newConvId = `CONV_LIVE_${Date.now().toString().slice(-4)}`;
+    const draftThread: ConversationThread = {
+      conversation_id: newConvId,
+      user_id: `SOC${Math.floor(1000 + Math.random() * 9000)}`,
+      channel: 'youtube',
+      film_id: 'FILM001',
+      user_count: 1,
+      message_count: 0,
+      reply_count: 0,
+      escalate_count: 0,
+      ignore_count: 0,
+      messages: [],
+    };
     setSelectedId(newConvId);
+    setActiveThread(draftThread);
     setCaseActionFilter('all');
-    setThreads((prev) => [
-      {
-        conversation_id: newConvId,
-        user_id: `SOC${Math.floor(1000 + Math.random() * 9000)}`,
-        channel: 'youtube',
-        film_id: 'FILM001',
-        user_count: 1,
-        message_count: 0,
-        reply_count: 0,
-        escalate_count: 0,
-        ignore_count: 0,
-        messages: [],
-      },
-      ...prev,
-    ]);
+    setThreads((prev) => [draftThread, ...prev]);
   };
 
   const handleSendMessage = async (e: FormEvent) => {
     e.preventDefault();
     if (!chatInput.trim() || !activeThread) return;
     setSending(true);
+    const targetConvId = activeThread.conversation_id;
     const latestTurn = activeThread.messages[activeThread.messages.length - 1];
     const threadTime =
       latestTurn?.metadata?.created_at ||
@@ -218,7 +270,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          conversation_id: activeThread.conversation_id,
+          conversation_id: targetConvId,
           text: chatInput.trim(),
           mode: sendMode,
           film_id: activeThread.film_id || '',
@@ -228,6 +280,10 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
       });
       if (res.ok) {
         setChatInput('');
+        const detailRes = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(targetConvId)}`);
+        if (detailRes.ok && selectedIdRef.current === targetConvId) {
+          setActiveThread(await detailRes.json());
+        }
         await fetchThreads();
         toast.success(
           sendMode === 'admin'
@@ -357,7 +413,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
               <button
                 key={thread.conversation_id}
                 type="button"
-                onClick={() => handleSelectThread(thread.conversation_id)}
+                onClick={() => handleSelectThread(thread)}
                 className={`w-full text-left px-3.5 py-3 flex items-start gap-3 transition-colors ${
                   isSelected ? 'bg-muted/80' : 'hover:bg-muted/40'
                 }`}
@@ -410,7 +466,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
         </div>
       </div>
 
-      {/* Column 2: Active Conversation Thread (each case paired with its AI decision) */}
+      {/* Column 2: Active Conversation Thread (pinned independently so incoming events never switch threads) */}
       <div className="flex-1 flex flex-col min-w-0 bg-background">
         {activeThread ? (
           <>

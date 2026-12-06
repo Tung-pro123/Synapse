@@ -24,7 +24,7 @@ from services.ai_engine import LumaResponseEngine
 from services.ai_engine.llm_client import RotatingLLMClient
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
 from services.sync_and_eval.live_track import archive_logs, pending_results, to_dashboard_result
-from services.sync_and_eval.load_official_data import OFFICIAL_DIR, load_all as load_official_kb
+from services.sync_and_eval.load_official_data import OFFICIAL_DIR, load_all as load_official_kb, sync_if_excel_changed
 from services.sync_and_eval.wss_ingestor import WssStreamManager
 
 LOG = logging.getLogger(__name__)
@@ -36,6 +36,18 @@ def _get_fallback_engine() -> LumaResponseEngine:
     if _fallback_engine is None:
         _fallback_engine = LumaResponseEngine(llm_client=RotatingLLMClient(provider="none", api_keys=[]))
     return _fallback_engine
+
+
+async def _sync_excel_and_reload_engines(force: bool = False) -> dict[str, int] | None:
+    """Sync modified Excel workbooks into SQLite/JSON and notify live AI engines to reload."""
+    global _fallback_engine
+    counts = await sync_if_excel_changed(force=force, db_path=DB_PATH)
+    if counts is not None:
+        _fallback_engine = None
+        if _track_archive_path() is not None or os.getenv("SYNAPSE_TRACK_URL"):
+            with suppress(HTTPException):
+                await request_collector("POST", "demo/reset", {"reload_kb": True})
+    return counts
 
 
 async def _ensure_official_kb_loaded() -> None:
@@ -271,7 +283,31 @@ manager = ConnectionManager()
 
 
 async def _handle_live_wss_event(mapped: dict[str, Any], _fields: dict[str, Any]) -> None:
-    """Ingest a mapped standalone WSS event and broadcast updated stream metrics."""
+    """Ingest a mapped standalone WSS event, enrich via live Excel KB if needed, and broadcast."""
+    await _sync_excel_and_reload_engines()
+    if mapped.get("action") != "ignore" and not mapped.get("reply_text"):
+        meta = mapped.get("metadata") or {}
+        q_time = str(meta.get("created_at") or mapped.get("timestamp") or utc_now_iso())
+        film_id = str(meta.get("film_id") or "").strip().upper()
+        async with get_db() as db:
+            evidence = await _lookup_lumaplay_evidence(
+                db,
+                str(mapped.get("text") or ""),
+                film_id,
+                q_time,
+                str(mapped.get("conversation_id") or ""),
+            )
+        if evidence["source_codes"]:
+            mapped["reply_text"] = evidence["answer"]
+            mapped["rag_sources"] = evidence["source_codes"]
+            mapped["confidence"] = evidence["confidence"]
+            mapped["action"] = "reply"
+            mapped["guardrail_passed"] = True
+        elif mapped.get("action") == "reply":
+            mapped["action"] = "escalate"
+            mapped["confidence"] = 0.45
+            mapped["guardrail_passed"] = False
+            mapped["escalation_reason"] = evidence["reason"]
     await ingest_event(MockEventPayload(**mapped), infer_delivery=False)
     status_payload = await build_wss_status_payload()
     await manager.broadcast({"type": "wss_status", "data": status_payload})
@@ -295,6 +331,7 @@ async def lifespan(_: FastAPI):
     await init_db()
     try:
         await _ensure_official_kb_loaded()
+        await _sync_excel_and_reload_engines()
     except Exception:
         LOG.exception("Failed to preload official KB tables into dashboard DB")
     archive = os.getenv("SYNAPSE_TRACK_DB")
@@ -686,7 +723,8 @@ async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str
 
 @app.get("/api/dataset/stats")
 async def get_dataset_stats() -> dict[str, Any]:
-    """Return row counts of loaded official BTC LumaPlay tables (Privacy-by-Design isolated)."""
+    """Return row counts of loaded official BTC LumaPlay tables (auto-syncing Excel edits)."""
+    await _sync_excel_and_reload_engines()
     tables = {
         "Knowledge": "kb_knowledge",
         "Schedule_History": "kb_schedule_history",
@@ -705,6 +743,172 @@ async def get_dataset_stats() -> dict[str, Any]:
     return {"tables": counts, "privacy_isolated": True}
 
 
+@app.post("/api/dataset/reload")
+async def reload_dataset_from_excel() -> dict[str, Any]:
+    """Force reload of official Excel workbooks into SQLite and live AI engines."""
+    reloaded = await _sync_excel_and_reload_engines(force=True)
+    stats = await get_dataset_stats()
+    return {"reloaded": reloaded is not None, **stats}
+
+
+async def _lookup_lumaplay_evidence(
+    db: Any,
+    q_text: str,
+    film_id: str,
+    q_time: str,
+    conv_id: str,
+) -> dict[str, Any]:
+    """Fallback SQLite time-filtered lookup for standalone WSS mode when collector is absent."""
+    q_lower = q_text.strip().lower()
+    resolved_film_id = film_id.strip().upper()
+    context_applied = False
+    parent_msg_id = None
+
+    if conv_id and any(kw in q_lower for kw in ("tập đó", "tap do", "phim đó", "phim do", "nó", "kênh nào", "kenh nao", "tốn phí", "ton phi")):
+        prev = await (
+            await db.execute(
+                "SELECT message_id, raw_text, metadata_json FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1",
+                (conv_id,),
+            )
+        ).fetchone()
+        if prev:
+            context_applied = True
+            parent_msg_id = prev["message_id"]
+            prev_meta = json.loads(prev["metadata_json"] or "{}")
+            if not resolved_film_id and prev_meta.get("film_id"):
+                resolved_film_id = str(prev_meta["film_id"]).upper()
+
+    tokens = [t for t in re.findall(r"[a-zA-Z0-9À-ỹ]+", q_lower) if len(t) >= 2]
+    kb_rows = await (
+        await db.execute(
+            """
+            SELECT source_id, topic, title, content, text, film_id, valid_from, valid_to
+            FROM kb_knowledge
+            WHERE (valid_from = '' OR valid_from <= ?)
+              AND (valid_to = '' OR valid_to >= ?)
+              AND (? = '' OR film_id = '' OR upper(film_id) = ?)
+            """,
+            (q_time, q_time, resolved_film_id, resolved_film_id),
+        )
+    ).fetchall()
+
+    scored_kb: list[tuple[int, Any]] = []
+    for r in kb_rows:
+        hay = f"{r['topic']} {r['title']} {r['content']} {r['text']} {r['film_id']}".lower()
+        score = sum(1 for tok in tokens if tok in hay)
+        is_film_match = bool(resolved_film_id and (r["film_id"] or "").upper() == resolved_film_id)
+        if is_film_match:
+            score += 3
+        if resolved_film_id and not is_film_match and not any(kw in q_lower for kw in ("gói", "giá", "cine", "plus", "vip", "mã")):
+            continue
+        if score >= 2:
+            scored_kb.append((score, r))
+    scored_kb.sort(key=lambda x: x[0], reverse=True)
+
+    policy_rows = await (
+        await db.execute(
+            """
+            SELECT policy_id, policy_group, rule, example
+            FROM kb_brand_policy
+            WHERE effective_from = '' OR effective_from <= ?
+            """,
+            (q_time,),
+        )
+    ).fetchall()
+    scored_policies: list[tuple[int, Any]] = []
+    for r in policy_rows:
+        hay = f"{r['policy_group']} {r['rule']} {r['example']}".lower()
+        score = sum(1 for tok in tokens if tok in hay)
+        if score >= 2:
+            scored_policies.append((score, r))
+    scored_policies.sort(key=lambda x: x[0], reverse=True)
+
+    qa_rows = await (await db.execute("SELECT stt, question, answer FROM kb_qa")).fetchall()
+    scored_qa: list[tuple[int, Any]] = []
+    for r in qa_rows:
+        hay = f"{r['question']} {r['answer']}".lower()
+        score = sum(1 for tok in tokens if tok in hay)
+        if score >= 2:
+            scored_qa.append((score, r))
+    scored_qa.sort(key=lambda x: x[0], reverse=True)
+
+    sched_rows = []
+    if resolved_film_id:
+        sched_rows = await (
+            await db.execute(
+                """
+                SELECT s.schedule_id, s.film_id, s.episode_id, s.scheduled_release_at,
+                       s.valid_from, s.valid_to, s.channel, s.note,
+                       e.episode_number, e.episode_title
+                FROM kb_schedule_history s
+                LEFT JOIN kb_episodes e ON s.episode_id = e.episode_id
+                WHERE upper(s.film_id) = ?
+                  AND (s.valid_from = '' OR s.valid_from <= ?)
+                  AND (s.valid_to = '' OR s.valid_to >= ?)
+                ORDER BY s.scheduled_release_at ASC
+                LIMIT 3
+                """,
+                (resolved_film_id, q_time, q_time),
+            )
+        ).fetchall()
+
+    source_codes: list[str] = []
+    answer_parts: list[str] = []
+
+    if any(kw in q_lower for kw in ("lịch", "chiếu", "tập", "mấy giờ", "phát")) and sched_rows:
+        s0 = sched_rows[0]
+        source_codes.append(f"kb://lumaplay/{s0['schedule_id']}")
+        ep_label = f"Tập {s0['episode_number']}" if s0["episode_number"] else s0["episode_id"]
+        answer_parts.append(
+            f"{ep_label} ({s0['film_id']}) dự kiến phát lúc {s0['scheduled_release_at']} trên {s0['channel'] or 'LumaPlay'} (hiệu lực tại {q_time})."
+        )
+
+    for _, kb in scored_kb[:2]:
+        sid = kb["source_id"]
+        if sid:
+            uri = sid if sid.startswith("kb://") else f"kb://lumaplay/{sid}"
+            if uri not in source_codes:
+                source_codes.append(uri)
+        snippet = (kb["content"] or kb["text"] or kb["title"] or "").strip()
+        if snippet and len(answer_parts) < 2:
+            answer_parts.append(snippet[:220])
+
+    if not answer_parts and scored_policies:
+        _, pol = scored_policies[0]
+        source_codes.append(f"kb://lumaplay/{pol['policy_id']}")
+        answer_parts.append((pol["rule"] or "").strip()[:220])
+
+    if not answer_parts and scored_qa:
+        _, qa = scored_qa[0]
+        source_codes.append(f"kb://lumaplay/QA_{qa['stt']}")
+        answer_parts.append((qa["answer"] or "").strip()[:220])
+
+    if not source_codes:
+        return {
+            "action": "escalate",
+            "confidence": 0.45,
+            "answer": "",
+            "source_codes": [],
+            "reason": f"Không tìm thấy bằng chứng còn hiệu lực tại thời điểm {q_time}",
+            "film_id": resolved_film_id,
+            "context_applied": context_applied,
+            "parent_msg_id": parent_msg_id,
+            "has_schedule": bool(sched_rows),
+        }
+
+    return {
+        "action": "reply",
+        "confidence": 0.94,
+        "answer": " ".join(answer_parts),
+        "source_codes": source_codes,
+        "reason": None,
+        "film_id": resolved_film_id,
+        "context_applied": context_applied,
+        "parent_msg_id": parent_msg_id,
+        "has_schedule": bool(sched_rows),
+    }
+
+
 def _normalize_question_time(raw_time: str) -> str:
     """Convert SQL/UI timestamp strings into ISO-8601 with +07:00 default offset."""
     cleaned = raw_time.strip()
@@ -720,7 +924,8 @@ def _normalize_question_time(raw_time: str) -> str:
 
 @app.post("/api/demo/query")
 async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
-    """Run the official M1-M4 LumaResponseEngine with time-travel and conversation history."""
+    """Run the official M1-M4 LumaResponseEngine with time-travel, history, and Excel auto-sync."""
+    await _sync_excel_and_reload_engines()
     q_text = body.question.strip()
     q_time = body.question_time.strip()
     iso_time = _normalize_question_time(q_time)

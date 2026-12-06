@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -302,6 +303,42 @@ async def load_all(db_path: Path | None = None, export_json: bool = True) -> dic
             out_file.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return counts
+
+
+_sync_lock = asyncio.Lock()
+_last_excel_mtimes: tuple[float, float] | None = None
+_logger = logging.getLogger("synapse.excel_sync")
+
+
+def _get_excel_mtimes() -> tuple[float, float] | None:
+    users_xlsm = OFFICIAL_DIR / "Social_Responder_01_Users.xlsm"
+    films_xlsm = OFFICIAL_DIR / "Social_Responder_02_Films.xlsm"
+    if not users_xlsm.exists() or not films_xlsm.exists():
+        return None
+    return (users_xlsm.stat().st_mtime, films_xlsm.stat().st_mtime)
+
+
+async def sync_if_excel_changed(force: bool = False, db_path: Path | None = None) -> dict[str, int] | None:
+    """Automatically reload SQLite KB tables whenever either official .xlsm file is updated."""
+    global _last_excel_mtimes
+    current = _get_excel_mtimes()
+    if current is None:
+        return None
+    if not force and _last_excel_mtimes == current:
+        return None
+
+    async with _sync_lock:
+        current = _get_excel_mtimes()
+        if current is None or (not force and _last_excel_mtimes == current):
+            return None
+        try:
+            counts = await load_all(db_path=db_path)
+            _last_excel_mtimes = current
+            _logger.info("Auto-synced Excel workbooks into SQLite: %s", counts)
+            return counts
+        except PermissionError as exc:
+            _logger.warning("Excel file temporarily locked during save, skipping sync: %s", exc)
+            return None
 
 
 if __name__ == "__main__":
