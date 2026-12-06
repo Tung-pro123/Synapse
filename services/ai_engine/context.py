@@ -300,9 +300,17 @@ def _detect_intent(
         return "film_info"
     if topic_norm in {"pricing", "subscription"}:
         return "pricing"
-    if topic_norm in {"release_schedule", "episode_availability"} or any(kw in ascii_text for kw in (
-        "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio", "tap ", "ep ", "phan "
-    )):
+    if (
+        topic_norm in {"release_schedule", "episode_availability"}
+        or any(kw in ascii_text for kw in (
+            "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio",
+        ))
+        or re.search(r"\b(?:tap\s+\d+|ep\.?\s*\d+)\b", ascii_text)
+        or (
+            re.search(r"\b(?:tap|ep|phan)\b", ascii_text)
+            and ("?" in ascii_text or any(k in ascii_text for k in ("thu may", "may", "nao", "luc", "gio", "ngay", "dau")))
+        )
+    ):
         return "schedule"
     if has_episode:
         return "schedule"
@@ -328,8 +336,9 @@ def _detect_intent(
     if "?" not in ascii_text and not any(kw in ascii_text for kw in (
         "loi ", "lag", "giat", "khong xem duoc", "hoan tien", "tru tien",
     )) and any(kw in ascii_text for kw in (
-        "hay qua", "nghe lai may lan", "tuyet voi", "xuat sac",
+        "hay qua", "hay lam", "qua hay", "nghe lai may lan", "tuyet voi", "xuat sac",
         "rat thich", "yeu thich", "cuon qua", "dinh qua", "hay vai", "xem di xem lai",
+        "dep qua", "5 sao", "dien rat tot",
     )):
         return "feedback_positive"
     return "general"
@@ -339,11 +348,19 @@ def _infer_sentiment(raw_sentiment: object, text: str, intent: str) -> str:
     if isinstance(raw_sentiment, str) and raw_sentiment.strip().lower() in {"positive", "neutral", "negative"}:
         return raw_sentiment.strip().lower()
     ascii_text = strip_accents(text)
-    if intent in {"refund_complaint", "legal", "security"} or any(
-        kw in ascii_text for kw in ("te ", "chan ", "buc minh", "loi ", "khong duoc", "gian", "😡", "😠")
+    if intent in {"refund_complaint", "legal", "security", "complaint"} or any(
+        kw in ascii_text for kw in ("te ", "chan ", "buc minh", "that vong", "loi ", "khong duoc", "gian", "😡", "😠")
     ):
         return "negative"
-    if any(kw in ascii_text for kw in ("cam on", "tuyet voi", "hay qua", "ung ho", "tot qua", "❤️", "👍")):
+    if intent == "feedback_positive" or any(
+        kw in ascii_text
+        for kw in (
+            "cam on", "tuyet voi", "hay qua", "hay lam", "qua hay", "hay vai",
+            "xuat sac", "rat thich", "yeu thich", "cuon qua", "dinh qua",
+            "dep qua", "5 sao", "dien rat tot", "nghe lai may lan", "xem di xem lai",
+            "ung ho", "tot qua", "❤️", "👍", "😍", "🥹",
+        )
+    ):
         return "positive"
     return "neutral"
 

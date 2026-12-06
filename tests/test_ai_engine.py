@@ -1064,6 +1064,31 @@ class FeedbackAndComplaintTests(unittest.TestCase):
                 self.assertEqual(res["action"], "escalate")
                 self.assertEqual(res["rag_sources"], [])
 
+    def test_followup_praise_without_metadata_classifies_positive_sentiment_and_inherits_film(self) -> None:
+        conv_id = "POST00479-praise"
+        self.engine.process_envelope({
+            "message_id": "m-479-q1",
+            "conversation_id": conv_id,
+            "film_id": "FILM339",
+            "content": "Lịch phát tập 3 của Quán nhỏ Cồn Mận là khi nào vậy?",
+            "created_at": "2026-09-25 01:17:00",
+        })
+        for idx, praise in enumerate(("phim hay quá ta", "Phim cuốn quá!", "Nhạc phim đẹp quá 🥹")):
+            with self.subTest(praise=praise):
+                res = self.engine.process_envelope({
+                    "message_id": f"m-479-praise-{idx}",
+                    "conversation_id": conv_id,
+                    "content": praise,
+                    "created_at": "2026-09-25 01:17:35",
+                })
+                self.assertEqual(res["action"], "reply")
+                self.assertEqual(res["intent"], "feedback_positive")
+                self.assertEqual(res["sentiment"], "positive")
+                self.assertEqual(res["rag_sources"], ["KB2247"])
+                self.assertEqual(res["trace"]["resolved_context"]["film_id"], "FILM339")
+                self.assertIn("Quán nhỏ Cồn Mận", res["reply_text"])
+                self.assertNotIn("KB0012", res["rag_sources"])
+
 
 if __name__ == "__main__":
     unittest.main()
