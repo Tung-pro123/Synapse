@@ -184,9 +184,11 @@ class LumaResponseEngine:
                 normalized_input = {**payload, "message_id": generated_id}
 
         # 4. Run M3 -> M1 -> M2 -> M4
-        ctx = resolve_context(normalized_input, self.kb, self.memory)
+        ctx = resolve_context(normalized_input, self.kb, self.memory, llm_client=self.llm_client)
         retrieval = retrieve(ctx, self.kb)
-        draft = generate_draft(ctx, retrieval, self.kb, llm_client=self.llm_client)
+        draft = generate_draft(
+            ctx, retrieval, self.kb, llm_client=None if ctx.context_resolution == "llm" else self.llm_client,
+        )
         verified = verify_response(draft, ctx, retrieval, self.kb)
 
         # 5. Record turn for multi-turn follow-ups ("tập đó") unless ignored

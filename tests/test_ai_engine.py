@@ -33,6 +33,52 @@ class FakeLLMClient(RotatingLLMClient):
 
 
 class AIEngineTests(unittest.TestCase):
+    def test_refund_with_film_id_does_not_return_schedule(self) -> None:
+        kb = KnowledgeBase.load_default()
+        engine = LumaResponseEngine(kb=kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))
+        for content, topic in (("Mua nhầm gói, hoàn lại giúp mình với", None), ("Kiểm tra giao dịch giúp mình", "refund")):
+            with self.subTest(content=content):
+                result = engine.process_envelope({
+                    "type": "event",
+                    "payload": {
+                        "film_id": "FILM003", "content": content, "topic": topic,
+                        "created_at": "2026-10-30 22:10:32",
+                    },
+                })
+                self.assertEqual(result["recommended_action"], "handoff")
+                self.assertEqual(result["intent"], "refund_review")
+                self.assertEqual(result["rag_sources"], [])
+
+    def test_llm_context_selects_episode_from_history_then_looks_up_schedule(self) -> None:
+        context = [
+            {"message_id": "earlier", "film_id": "FILM-02", "content": "Đêm Không Ngủ tập 5."},
+            {"message_id": "later", "film_id": "FILM-01", "content": "Ánh Sáng Cuối Mùa tập 5."},
+        ]
+        message = {
+            "text": "Tập kia chiếu mấy giờ?",
+            "timestamp": "2026-12-06T09:30:00+07:00",
+            "conversation_history": context,
+        }
+        for selected, expected_source in (("EP-02-05", ["SCH-02-05-V1"]), ("unknown-id", [])):
+            with self.subTest(selected=selected):
+                client = FakeLLMClient({"episode_id": selected})
+                engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+                with patch.object(client, "generate_json", wraps=client.generate_json) as call:
+                    result = engine.process_envelope(message)
+                    call.assert_called_once()
+                    sent_context = json.loads(call.call_args.args[1])
+                    self.assertEqual(len(sent_context["history"]), 2)
+                self.assertEqual(result["rag_sources"], expected_source)
+                if expected_source:
+                    self.assertEqual(result["trace"]["resolved_context"]["context_resolution"], "llm")
+                    self.assertEqual(result["trace"]["resolved_context"]["episode_id"], selected)
+                else:
+                    self.assertEqual(result["recommended_action"], "clarify")
+
+        result = self.engine.process_envelope({**message, "parent_message_id": "earlier"})
+        self.assertEqual(result["rag_sources"], ["SCH-02-05-V1"])
+        self.assertEqual(result["trace"]["resolved_context"]["context_resolution"], "history_rule")
+
     def setUp(self) -> None:
         self.kb = KnowledgeBase.load_from_json(DEFAULT_MOCK_KB)
         self.engine = LumaResponseEngine(kb=self.kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))

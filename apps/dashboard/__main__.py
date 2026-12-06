@@ -25,9 +25,6 @@ def _load_local_env():
                 os.environ.setdefault(key, value)
 
 
-PAGE = Path(__file__).with_name("track2.html")
-
-
 class DashboardHandler(BaseHTTPRequestHandler):
     def local_host(self):
         port = self.server.server_port
@@ -52,7 +49,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         request = urlsplit(self.path)
         receiver = self.server.receiver
         if request.path == "/":
-            self.send_content(200, "text/html; charset=utf-8", PAGE.read_bytes())
+            self.send_response(303)
+            self.send_header("Location", os.getenv("SYNAPSE_UI_URL", "http://127.0.0.1:5173"))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif request.path == "/api/status":
             self.send_json(200, receiver.snapshot())
         elif request.path == "/api/kb/summary":

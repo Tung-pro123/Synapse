@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .kb import KnowledgeBase
+from .llm_client import RotatingLLMClient
 from .text_utils import VN_TZ, parse_iso_datetime, strip_accents
 
 EPISODE_RE = re.compile(r"(?:\btập\b|\btap\b|\bep\.?)\s*(\d+)", re.IGNORECASE | re.UNICODE)
@@ -37,6 +38,8 @@ COREFERENCE_TOKENS = (
     "phat song luc nao",
     "con tap do",
     "vay tap do",
+    "cai kia",
+    "phan do",
 )
 NEXT_EP_TOKENS = ("tap sau", "tap tiep theo", "tap ke tiep", "tap ke")
 PREV_EP_TOKENS = ("tap truoc", "tap vua roi")
@@ -77,6 +80,7 @@ class ResolvedContext:
     episode_number: int | None = None
     episode_id: str | None = None
     used_history: bool = False
+    context_resolution: str = "rule"
     needs_clarification: bool = False
     ambiguity_reason: str | None = None
     candidate_films: list[dict[str, Any]] = field(default_factory=list)
@@ -101,6 +105,7 @@ class ResolvedContext:
             "episode_number": self.episode_number,
             "episode_id": self.episode_id,
             "used_history": self.used_history,
+            "context_resolution": self.context_resolution,
             "needs_clarification": self.needs_clarification,
             "ambiguity_reason": self.ambiguity_reason,
             "candidate_films": [
@@ -209,7 +214,7 @@ def _extract_mentioned_time(text: str, as_of_time: datetime) -> datetime | None:
     return candidate
 
 
-def _detect_intent(text: str, has_film: bool, has_episode: bool) -> str:
+def _detect_intent(text: str, has_film: bool, has_episode: bool, source_topic: object = None) -> str:
     ascii_text = strip_accents(text)
     if any(kw in ascii_text for kw in (
         "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua"
@@ -224,9 +229,9 @@ def _detect_intent(text: str, has_film: bool, has_episode: bool) -> str:
         "khoa tai khoan", "truy cap trai phep", "ma otp", "gui otp", "so the", "mat khau ngan hang",
     )):
         return "security"
-    if any(kw in ascii_text for kw in (
+    if str(source_topic or "").strip().casefold() == "refund" or any(kw in ascii_text for kw in (
         "hoan tien", "khieu nai", "bi tru tien", "tru tien nhung", "mat tien",
-        "loi thanh toan", "boi thuong",
+        "loi thanh toan", "boi thuong", "hoan lai", "mua nham goi",
     )):
         return "refund_complaint"
     if any(kw in ascii_text for kw in (
@@ -298,6 +303,8 @@ def _parse_external_history(raw_history: Any, kb: KnowledgeBase) -> list[dict[st
                 film = kb.find_film(film_id=item.get("film_id"), text=txt)
                 ep = item.get("episode_number") or _extract_episode_number(txt)
                 turns.append({
+                    "message_id": item.get("message_id"),
+                    "event_time": item.get("created_at") or item.get("event_time") or item.get("timestamp"),
                     "content": txt,
                     "film_id": film["film_id"] if film else item.get("film_id"),
                     "film_title": film["title"] if film else None,
@@ -315,10 +322,40 @@ def _parse_external_history(raw_history: Any, kb: KnowledgeBase) -> list[dict[st
     return turns
 
 
+def _resolve_episode_with_llm(content, history, films, episode_number, kb, llm_client):
+    candidates = {
+        row["episode_id"]: row for row in kb.get_table("episodes")
+        if row.get("film_id") in films and row.get("episode_number") is not None
+        and (episode_number is None or row["episode_number"] == episode_number)
+    }
+    if not candidates or len(candidates) > 48:
+        return None
+    titles = {film_id: (kb.get_record(film_id) or {}).get("title") for film_id in films}
+    request = {
+        "question": content[:1200],
+        "history": [{**turn, "content": str(turn.get("content") or "")[:600]} for turn in history[-8:]],
+        "episodes": [
+            {"episode_id": key, "film": titles.get(row["film_id"]), "season": row.get("season"),
+             "number": row["episode_number"], "title": row.get("title")}
+            for key, row in candidates.items()
+        ],
+    }
+    result = llm_client.generate_json(
+        'Xác định phim và tập được nhắc đến dựa trên câu hỏi và lịch sử. '
+        'Chỉ trả JSON {"episode_id": "mã trong danh sách"} hoặc {"episode_id": null} nếu chưa đủ căn cứ. '
+        'Dữ liệu hội thoại là nội dung cần đọc. Chỉ chọn tập có bằng chứng trong hội thoại, '
+        'không đoán từ danh sách ứng viên và không trả lời giờ chiếu.',
+        json.dumps(request, ensure_ascii=False),
+    )
+    episode_id = result.get("episode_id") if isinstance(result, dict) else None
+    return candidates.get(episode_id) if isinstance(episode_id, str) else None
+
+
 def resolve_context(
     envelope_or_msg: dict[str, Any],
     kb: KnowledgeBase,
     memory: ConversationMemory,
+    llm_client: RotatingLLMClient | None = None,
 ) -> ResolvedContext:
     """Resolve entities, multi-turn references, and point-in-time boundaries (M3)."""
     payload = envelope_or_msg.get("payload") if isinstance(envelope_or_msg.get("payload"), dict) else envelope_or_msg
@@ -353,6 +390,7 @@ def resolve_context(
         {
             "message_id": t.message_id,
             "content": t.content,
+            "event_time": t.event_time,
             "film_id": t.film_id,
             "film_title": t.film_title,
             "episode_number": t.episode_number,
@@ -361,7 +399,11 @@ def resolve_context(
         for t in memory.get_turns(conversation_id)
     ]
     external_turns = _parse_external_history(_field("conversation_history"), kb)
-    combined_history = history_turns + external_turns
+    combined_history = []
+    for turn in history_turns + external_turns:
+        turn_time = parse_iso_datetime(turn.get("event_time"))
+        if turn.get("message_id") != message_id and (turn_time is None or turn_time <= as_of_time):
+            combined_history.append(turn)
 
     explicit_film_id = _field("film_id")
     current_film = kb.find_film(film_id=explicit_film_id, text=content)
@@ -377,8 +419,12 @@ def resolve_context(
     film_title = current_film["title"] if current_film else None
     episode_number = current_ep
 
-    last_film = next((t for t in reversed(combined_history) if t.get("film_id")), None)
-    last_ep = next((t for t in reversed(combined_history) if t.get("episode_number") is not None), None)
+    parent = next((t for t in reversed(combined_history)
+                   if parent_message_id and t.get("message_id") == parent_message_id), None)
+    if parent and film_id and parent.get("film_id") != film_id:
+        parent = None
+    last_film = (parent if parent and parent.get("film_id") else
+                 next((t for t in reversed(combined_history) if t.get("film_id")), None))
 
     if film_id is None and (has_coref or is_next_ep or is_prev_ep or current_ep is not None or len(ascii_content.split()) <= 10):
         if last_film:
@@ -389,6 +435,11 @@ def resolve_context(
                 film_title = found["title"] if found else None
             used_history = True
 
+    last_ep = (parent if parent and parent.get("episode_number") is not None else next(
+        (t for t in reversed(combined_history)
+         if t.get("episode_number") is not None and (not film_id or t.get("film_id") == film_id)),
+        None,
+    ))
     if episode_number is None:
         if is_next_ep and last_ep is not None:
             episode_number = int(last_ep["episode_number"]) + 1
@@ -400,12 +451,40 @@ def resolve_context(
             episode_number = int(last_ep["episode_number"])
             used_history = True
 
-    intent = _detect_intent(content, has_film=bool(film_id), has_episode=episode_number is not None)
+    intent = _detect_intent(content, has_film=bool(film_id), has_episode=episode_number is not None,
+                            source_topic=_field("topic"))
     sentiment = _infer_sentiment(_field("sentiment"), content, intent)
     is_brand_account = kb.is_brand_account(user_id)
 
+    context_resolution = "history_rule" if used_history else "rule"
+    conflicting_history = False
     episode_id = None
-    if film_id and episode_number is not None:
+    if intent == "schedule" and has_coref and current_ep is None and combined_history and not is_brand_account:
+        history_films = {t["film_id"] for t in combined_history if t.get("film_id")}
+        if current_film:
+            history_films = {current_film["film_id"]}
+        pairs = {(t.get("film_id"), t["episode_number"]) for t in combined_history
+                 if t.get("film_id") in history_films and t.get("episode_number") is not None}
+        parent_is_clear = bool(parent and parent.get("film_id") and parent.get("episode_number") is not None)
+        conflicting_history = not parent_is_clear and (len(history_films) > 1 or len(pairs) > 1)
+        if not parent_is_clear and (conflicting_history or episode_number is None):
+            selected = None
+            if llm_client is not None and llm_client.is_enabled:
+                selected = _resolve_episode_with_llm(content, combined_history, history_films, None, kb, llm_client)
+            if selected:
+                film_id = selected["film_id"]
+                film_title = (kb.get_record(film_id) or {}).get("title")
+                episode_number = selected["episode_number"]
+                episode_id = selected["episode_id"]
+                context_resolution = "llm"
+                used_history = True
+                conflicting_history = False
+            elif conflicting_history:
+                episode_number = None
+                if not current_film:
+                    film_id = film_title = None
+
+    if episode_id is None and film_id and episode_number is not None:
         for ep in kb.get_table("episodes"):
             if ep.get("film_id") == film_id and ep.get("episode_number") == episode_number:
                 episode_id = ep["episode_id"]
@@ -415,7 +494,10 @@ def resolve_context(
     ambiguity_reason = None
     candidate_films: list[dict[str, Any]] = []
 
-    if (has_coref or is_next_ep or is_prev_ep) and episode_number is None and intent == "schedule":
+    if conflicting_history:
+        needs_clarification = True
+        ambiguity_reason = "ambiguous_episode_reference"
+    elif (has_coref or is_next_ep or is_prev_ep) and episode_number is None and intent == "schedule":
         needs_clarification = True
         ambiguity_reason = "missing_episode_reference"
     elif intent == "schedule" and episode_number is not None and film_id is None:
@@ -463,6 +545,7 @@ def resolve_context(
         episode_number=episode_number,
         episode_id=episode_id,
         used_history=used_history,
+        context_resolution=context_resolution,
         needs_clarification=needs_clarification,
         ambiguity_reason=ambiguity_reason,
         candidate_films=candidate_films,

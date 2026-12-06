@@ -5,7 +5,6 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
-  Terminal,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -18,7 +17,6 @@ interface SidebarProps {
   pendingEscalations: number;
   dlqCount: number;
   isConnected: boolean;
-  onTriggerMockBurst: () => void;
   collapsed?: boolean;
   sidebarStyle?: 'inset' | 'sidebar' | 'floating';
 }
@@ -29,7 +27,6 @@ export default function Sidebar({
   pendingEscalations,
   dlqCount,
   isConnected,
-  onTriggerMockBurst,
   collapsed = false,
   sidebarStyle = 'sidebar',
 }: SidebarProps) {
@@ -139,16 +136,6 @@ export default function Sidebar({
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={onTriggerMockBurst}
-            title="Pump 5 Mock Events"
-            className={`w-full flex items-center ${collapsed ? 'justify-center px-2' : 'justify-between px-3'} py-2 rounded-lg text-sm font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition-colors`}
-          >
-            <span className="flex items-center gap-2.5">
-              <Terminal size={16} /> {!collapsed && 'Pump 5 Mock Events'}
-            </span>
-          </button>
         </div>
       </div>
     </aside>

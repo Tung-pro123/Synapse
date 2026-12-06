@@ -10,17 +10,18 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Cpu, KeyRound, Plus, Search, Send, Server } from 'lucide-react';
+import { ArrowRight, Plus, Search, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { API_BASE_URL, type ActionType, type AIProvider, type DashboardStats, type MessageItem, type WSMessage } from '../types';
+import { API_BASE_URL, type ActionType, type DashboardStats, type MessageItem, type WSMessage } from '../types';
 import type { DateRange } from './DateRangePicker';
 import ExportMenu from './ExportMenu';
+import TrackControls, { requestTrack } from './TrackControls';
 
 interface LiveMetricsProps {
   lastMessage: WSMessage | null;
@@ -55,10 +56,13 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const [filterText, setFilterText] = useState('');
   const [actionFilter, setActionFilter] = useState<'all' | ActionType>('all');
   const [chatDraft, setChatDraft] = useState('');
-  const [selectedProvider, setSelectedProvider] = useState<AIProvider>('openai');
-  const [quickModel, setQuickModel] = useState('gpt-4o-mini');
+  const [selectedMessage, setSelectedMessage] = useState<string>();
+  const [demoResult, setDemoResult] = useState<MessageItem>();
+  const [testing, setTesting] = useState(false);
+  const [rawEvent, setRawEvent] = useState<{ id: number; envelope: unknown }>();
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchInitialData = async () => {
       try {
         const params = new URLSearchParams();
@@ -72,8 +76,8 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         const msgQs = params.toString() ? `?limit=50&${params.toString()}` : '?limit=50';
 
         const [statsRes, msgRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/stats${qs}`),
-          fetch(`${API_BASE_URL}/api/messages${msgQs}`),
+          fetch(`${API_BASE_URL}/api/stats${qs}`, { signal: controller.signal }),
+          fetch(`${API_BASE_URL}/api/messages${msgQs}`, { signal: controller.signal }),
         ]);
         if (statsRes.ok) {
           const s = await statsRes.json();
@@ -82,63 +86,25 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         }
         if (msgRes.ok) setMessages(await msgRes.json());
       } catch (err) {
-        console.error('Failed to fetch initial metrics:', err);
+        if (!controller.signal.aborted) console.error('Failed to fetch metrics:', err);
       }
     };
-    fetchInitialData();
-  }, [dateRange]);
-
-  useEffect(() => {
-    if (!lastMessage) return;
-
-    if (lastMessage.type === 'new_event' && lastMessage.data) {
-      const evt: MessageItem = lastMessage.data;
-      setMessages((prev) => [evt, ...prev].slice(0, 30));
-      setStats((prev) => {
-        const next: DashboardStats = {
-          ...prev,
-          total_messages: prev.total_messages + 1,
-          reply_count: prev.reply_count + (evt.action === 'reply' ? 1 : 0),
-          ignore_count: prev.ignore_count + (evt.action === 'ignore' ? 1 : 0),
-          escalate_count: prev.escalate_count + (evt.action === 'escalate' ? 1 : 0),
-          guardrail_blocked: prev.guardrail_blocked + (!evt.guardrail_passed ? 1 : 0),
-          pending_escalations: prev.pending_escalations + (evt.action === 'escalate' ? 1 : 0),
-          dlq_count: prev.dlq_count + (evt.delivery_status === 'dlq' ? 1 : 0),
-        };
-        onStatsChange?.(next);
-        return next;
-      });
-    } else if (lastMessage.type === 'escalation_resolved') {
-      setStats((prev) => {
-        const next = { ...prev, pending_escalations: Math.max(0, prev.pending_escalations - 1) };
-        onStatsChange?.(next);
-        return next;
-      });
-    }
-  }, [lastMessage]);
+    const timer = setTimeout(fetchInitialData, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [dateRange, lastMessage]);
 
   const handleQuickSend = async () => {
-    if (!chatDraft.trim()) return;
+    if (!chatDraft.trim() || testing) return;
     const text = chatDraft.trim();
-    setChatDraft('');
-    const isAngry = /hoàn tiền|lừa đảo|tức|😡/i.test(text);
-    const res = await fetch(`${API_BASE_URL}/mock/event`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        channel: 'facebook_comment',
-        text,
-        action: isAngry ? 'escalate' : 'reply',
-        intent: isAngry ? 'complaint_refund' : 'general_inquiry',
-        sentiment: isAngry ? 'negative' : 'neutral',
-        confidence: isAngry ? 0.68 : 0.94,
-        reply_text: isAngry ? '' : `Dạ em đã tiếp nhận câu hỏi "${text.slice(0, 30)}" và phản hồi ngay ạ.`,
-        guardrail_passed: !isAngry,
-        latency_ms: 240,
-      }),
-    });
-    if (res.ok) {
-      toast.success('Đã gửi tin nhắn test qua pipeline!');
+    setTesting(true);
+    setDemoResult(undefined);
+    try {
+      const payload = text.startsWith('{') ? JSON.parse(text) : { text };
+      setDemoResult(await requestTrack<MessageItem>('respond', payload));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Không gọi được AI Engine.');
+    } finally {
+      setTesting(false);
     }
   };
 
@@ -159,24 +125,16 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           .map((m, idx) => ({
             label: `#${idx + 1}`,
             latency: m.latency_ms,
-            baseline: Math.round(stats.avg_latency_ms || 500),
+            baseline: Math.round(stats.avg_latency_ms),
           }))
-      : [
-          { label: 'Mon', latency: 240, baseline: 380 },
-          { label: 'Tue', latency: 180, baseline: 320 },
-          { label: 'Wed', latency: 410, baseline: 260 },
-          { label: 'Thu', latency: 390, baseline: 290 },
-          { label: 'Fri', latency: 480, baseline: 230 },
-          { label: 'Sat', latency: 370, baseline: 250 },
-          { label: 'Sun', latency: 400, baseline: 340 },
-        ];
+      : [];
 
-  const latestMsg = messages[0];
+  const latestMsg = messages.find((message) => message.message_id === selectedMessage) ?? messages[0];
   const filteredMessages = messages
     .filter((m) => {
       if (actionFilter !== 'all' && m.action !== actionFilter) return false;
       if (dateRange) {
-        const rawTs = m.created_at || m.timestamp;
+        const rawTs = m.received_at || m.created_at || m.timestamp;
         if (rawTs) {
           const d = new Date(rawTs);
           const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
@@ -189,6 +147,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         return (
           (m.raw_text || m.text || '').toLowerCase().includes(q) ||
           m.channel.toLowerCase().includes(q) ||
+          m.message_id.toLowerCase().includes(q) ||
           m.intent.toLowerCase().includes(q)
         );
       }
@@ -415,31 +374,39 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           </CardHeader>
 
           <CardContent className="space-y-3 flex-1 flex flex-col justify-between">
-            <div className="space-y-2.5 py-2">
-              <div className="max-w-[85%] rounded-2xl rounded-tl-sm bg-muted px-3.5 py-2 text-xs text-foreground">
-                {latestMsg?.raw_text || latestMsg?.text || 'Đơn #12345 giao chưa shop ơi, 3 ngày rồi'}
+            {latestMsg ? (
+              <div id="selected-live-message" className="space-y-2.5 py-2 text-xs">
+                <p className="rounded-xl bg-muted px-3.5 py-2">{latestMsg.raw_text || latestMsg.text}</p>
+                <p className="rounded-xl bg-primary px-3.5 py-2 text-primary-foreground">{latestMsg.reply_text || 'Chưa có nội dung phản hồi.'}</p>
+                <p>{latestMsg.intent} · {latestMsg.action} · {Math.round(latestMsg.confidence * 100)}%</p>
+                <p>Nguồn: {latestMsg.rag_sources.join(', ') || '—'}</p>
+                {latestMsg.track?.transport && <p className="font-mono">
+                  Kafka · {latestMsg.track.transport.topic} · partition {latestMsg.track.transport.partition} · offset {latestMsg.track.transport.offset}
+                </p>}
+                {latestMsg.track?.context_resolution && <p>Ngữ cảnh: {latestMsg.track.context_resolution}</p>}
+                {latestMsg.track?.archive_row_id && <Button type="button" size="sm" variant="outline" onClick={async () => {
+                  const id = latestMsg.track?.archive_row_id;
+                  if (!id) return;
+                  try {
+                    setRawEvent(await requestTrack<{ id: number; envelope: unknown }>(`events/${id}`));
+                  } catch {
+                    toast.error('Không đọc được bản tin gốc.');
+                  }
+                }}>Xem JSON gốc</Button>}
+                {rawEvent && rawEvent.id === latestMsg.track?.archive_row_id &&
+                  <pre className="max-h-52 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2">{JSON.stringify(rawEvent.envelope, null, 2)}</pre>}
               </div>
-              <div className="ml-auto max-w-[85%] rounded-2xl rounded-tr-sm bg-primary px-3.5 py-2 text-xs text-primary-foreground">
-                {latestMsg?.reply_text ||
-                  'Dạ em đang kiểm tra mã đơn #12345 và cập nhật cho anh/chị ngay ạ.'}
-              </div>
-              <div className="max-w-[85%] rounded-2xl rounded-tl-sm bg-muted px-3.5 py-2 text-xs text-muted-foreground">
-                Intent: <span className="font-mono">{latestMsg?.intent || 'order_inquiry'}</span> •{' '}
-                Action: <span className="font-mono font-semibold">{latestMsg?.action || 'reply'}</span>
-              </div>
-            </div>
+            ) : <p className="text-xs text-muted-foreground">Chưa có kết quả từ luồng.</p>}
 
-            <div className="flex items-center gap-2 pt-2">
-              <Input
-                value={chatDraft}
-                onChange={(e) => setChatDraft(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleQuickSend()}
-                placeholder="Nhập tin nhắn test nhanh (thử gõ 'hoàn tiền')..."
-                className="h-9 text-xs"
-              />
-              <Button size="icon" className="h-9 w-9 shrink-0" onClick={handleQuickSend}>
-                <Send size={14} />
+            <div className="space-y-2 pt-2">
+              <Textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} placeholder="Nhập câu hỏi hoặc dán JSON event để thử" className="text-xs" />
+              <Button size="sm" onClick={() => void handleQuickSend()} disabled={testing || !chatDraft.trim()}>
+                <Send size={14} /> {testing ? 'Đang chạy AI…' : 'Thử AI Engine'}
               </Button>
+              {demoResult && <div id="demo-engine-result" className="space-y-1 rounded-md border p-2 text-xs">
+                <p>{demoResult.reply_text || 'AI đề xuất bỏ qua hoặc chuyển hỗ trợ.'}</p>
+                <p>{demoResult.action} · Nguồn: {demoResult.rag_sources?.join(', ') || '—'}</p>
+              </div>}
             </div>
           </CardContent>
         </Card>
@@ -515,7 +482,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
             <div>
               <CardTitle className="text-base font-semibold">Latest Messages</CardTitle>
               <CardDescription className="text-xs">
-                Các tương tác gần nhất từ Simulator / Kafka
+                Bản tin đã được AI xử lý từ WebSocket Track 2
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -584,8 +551,10 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                     <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
                       {m.channel}
                     </TableCell>
-                    <TableCell className="text-xs font-medium max-w-xs truncate">
-                      {m.raw_text || m.text}
+                    <TableCell className="text-xs font-medium max-w-xs">
+                      <button type="button" className="max-w-full truncate text-left hover:underline" onClick={() => setSelectedMessage(m.message_id)}>
+                        {m.raw_text || m.text}
+                      </button>
                     </TableCell>
                     <TableCell className="font-mono text-xs">{m.latency_ms} ms</TableCell>
                     <TableCell>
@@ -612,7 +581,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                 {filteredMessages.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={4} className="py-8 text-center text-xs text-muted-foreground">
-                      Chưa có tin nhắn nào. Bấm "Bơm dữ liệu Demo" ở sidebar bên trái.
+                      Chưa có kết quả khớp bộ lọc.
                     </TableCell>
                   </TableRow>
                 )}
@@ -621,68 +590,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           </CardContent>
         </Card>
 
-        {/* Quick AI Provider / Key Switcher (Matching Payment Method card in reference) */}
-        <Card className="lg:col-span-4 border-border shadow-sm">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base font-semibold">AI Engine Mode</CardTitle>
-            <CardDescription className="text-xs">
-              Chuyển nhanh Cloud API / Key Rotation / AI Local
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-3 gap-2.5">
-              {[
-                { id: 'openai' as AIProvider, label: 'OpenAI', icon: Cpu },
-                { id: 'openrouter' as AIProvider, label: 'Jev / OR', icon: KeyRound },
-                { id: 'ollama_local' as AIProvider, label: 'AI Local', icon: Server },
-              ].map((item) => {
-                const Icon = item.icon;
-                const active = selectedProvider === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedProvider(item.id);
-                      setQuickModel(
-                        item.id === 'ollama_local'
-                          ? 'qwen2.5:7b'
-                          : item.id === 'openrouter'
-                            ? 'openai/gpt-4o-mini'
-                            : 'gpt-4o-mini',
-                      );
-                    }}
-                    className={`flex flex-col items-center justify-center gap-1.5 rounded-lg border p-3 text-xs font-medium transition ${
-                      active
-                        ? 'border-foreground bg-muted/60 text-foreground'
-                        : 'border-border text-muted-foreground hover:bg-muted/30'
-                    }`}
-                  >
-                    <Icon size={18} />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs">Active Model</Label>
-              <Input
-                value={quickModel}
-                onChange={(e) => setQuickModel(e.target.value)}
-                className="h-8 text-xs font-mono"
-              />
-            </div>
-
-            <Button
-              size="sm"
-              className="w-full text-xs"
-              onClick={() => onNavigateTab('profile')}
-            >
-              Mở Profile & Xoay Key chi tiết
-            </Button>
-          </CardContent>
-        </Card>
+        <TrackControls />
       </div>
     </div>
   );

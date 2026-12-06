@@ -125,32 +125,6 @@ export function App() {
     toast.success('Đã đăng xuất');
   };
 
-  const handlePumpMockBurst = async () => {
-    const samples = [
-      { text: 'Đơn #12345 giao chưa shop ơi?', action: 'reply', intent: 'order_inquiry', sentiment: 'neutral', reply_text: 'Dạ đơn #12345 đang trên đường giao ạ.' },
-      { text: 'TÔI RẤT TỨC GIẬN, ĐÒI HOÀN TIỀN NGAY 😡', action: 'escalate', intent: 'complaint_refund', sentiment: 'negative', reply_text: '', guardrail_passed: false },
-      { text: 'https://spam-link.xyz/promo', action: 'ignore', intent: 'spam', sentiment: 'neutral', reply_text: '' },
-      { text: 'Đơn #99881 lỗi mạng thử lại', action: 'reply', intent: 'order_inquiry', sentiment: 'neutral', reply_text: 'Đang kiểm tra đơn #99881.', retry_count: 3, delivery_status: 'dlq', last_error: 'Timeout' },
-      { text: 'Sản phẩm này bảo hành mấy tháng vậy shop?', action: 'reply', intent: 'policy_warranty', sentiment: 'neutral', reply_text: 'Dạ sản phẩm bảo hành 12 tháng chính hãng ạ.' },
-    ];
-
-    await Promise.all(
-      samples.map((s) =>
-        fetch(`${API_BASE_URL}/mock/event`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            channel: 'facebook_comment',
-            confidence: 0.91,
-            latency_ms: Math.floor(150 + Math.random() * 500),
-            ...s,
-          }),
-        }),
-      ),
-    );
-    toast.success('Đã bơm 5 sự kiện mẫu vào Dashboard!');
-  };
-
   const goToDashboard = () => {
     window.history.pushState({}, '', '/');
     setActiveTab('live');
@@ -225,7 +199,6 @@ export function App() {
             pendingEscalations={pendingEscalations}
             dlqCount={dlqCount}
             isConnected={isConnected}
-            onTriggerMockBurst={handlePumpMockBurst}
             collapsed={sidebarCollapsed && preferences.collapsedSidebar === 'icons'}
             sidebarStyle={preferences.sidebarStyle}
           />

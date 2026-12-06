@@ -58,6 +58,15 @@ export interface MessageItem {
   escalation_reason?: string | null;
   created_at?: string;
   timestamp?: string;
+  received_at?: string;
+  track?: {
+    archive_row_id?: number;
+    event_id?: string;
+    film_id?: string;
+    processed_at?: string;
+    context_resolution?: string;
+    transport?: { mode: string; topic: string; partition: number; offset: number } | null;
+  } | null;
 }
 
 export interface EscalationTicket {

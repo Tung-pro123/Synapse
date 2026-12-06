@@ -224,7 +224,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                           size="sm"
                           onClick={() => handleResolve(ticket, 'edited_sent', draftReply)}
                         >
-                          <CheckCircle2 size={15} className="mr-1.5" /> Lưu &amp; Gửi
+                          <CheckCircle2 size={15} className="mr-1.5" /> Lưu bản chỉnh sửa
                         </Button>
                         <Button size="sm" variant="outline" onClick={() => setEditingId(null)}>
                           Hủy
@@ -236,7 +236,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                           size="sm"
                           onClick={() => handleResolve(ticket, 'approved')}
                         >
-                          <CheckCircle2 size={15} className="mr-1.5" /> Duyệt &amp; Gửi
+                          <CheckCircle2 size={15} className="mr-1.5" /> Duyệt đề xuất
                         </Button>
                         <Button
                           size="sm"

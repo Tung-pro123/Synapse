@@ -1,12 +1,13 @@
 """Async SQLite database layer for the Synapse Dashboard and Evaluation service."""
 
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 from typing import AsyncIterator
 
 import aiosqlite
 
-DB_PATH = Path(__file__).resolve().parent / "synapse.db"
+DB_PATH = Path(os.getenv("SYNAPSE_DASHBOARD_DB") or Path(__file__).resolve().parent / "synapse.db")
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -96,12 +97,22 @@ CREATE TABLE IF NOT EXISTS ai_configs (
 CREATE INDEX IF NOT EXISTS idx_ai_results_action ON ai_results(action);
 CREATE INDEX IF NOT EXISTS idx_ai_results_created_at ON ai_results(created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+
+CREATE TABLE IF NOT EXISTS track_imports (
+    source TEXT NOT NULL,
+    event_row_id INTEGER NOT NULL,
+    message_id TEXT,
+    reference_json TEXT,
+    PRIMARY KEY (source, event_row_id)
+);
+CREATE INDEX IF NOT EXISTS idx_track_imports_message ON track_imports(message_id, event_row_id DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status ON escalations(status);
 CREATE INDEX IF NOT EXISTS idx_delivery_logs_status ON delivery_logs(status);
 """
 
 
 async def init_db(db_path: Path = DB_PATH) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     """Initialize SQLite tables, migrate missing columns, and enable WAL mode."""
     async with aiosqlite.connect(db_path) as db:
         await db.executescript(SCHEMA_SQL)

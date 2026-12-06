@@ -1,12 +1,17 @@
 """FastAPI backend for the Synapse Command Center Dashboard."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import logging
+import os
+from pathlib import Path
 import re
 import secrets
+import sqlite3
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -16,6 +21,9 @@ import httpx
 from pydantic import BaseModel, Field
 
 from services.sync_and_eval.db import get_db, init_db
+from services.sync_and_eval.live_track import pending_results, to_dashboard_result
+
+LOG = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -213,7 +221,15 @@ manager = ConnectionManager()
 async def lifespan(_: FastAPI):
     """Initialize SQLite schema on startup."""
     await init_db()
-    yield
+    archive = os.getenv("SYNAPSE_TRACK_DB")
+    task = asyncio.create_task(import_track_results(Path(archive).resolve())) if archive else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(title="Synapse Dashboard API", version="0.1.0", lifespan=lifespan)
@@ -239,14 +255,22 @@ async def add_owasp_security_headers(request: Request, call_next):
     return response
 
 
-async def ingest_event(event: MockEventPayload) -> dict[str, Any]:
+async def ingest_event(event: MockEventPayload, live_ref=None) -> dict[str, Any] | None:
     """Persist an incoming event to SQLite and broadcast it over WebSocket."""
-    now = utc_now_iso()
+    now = live_ref[2]["processed_at"] if live_ref else utc_now_iso()
     delivery_status = event.delivery_status
-    if delivery_status is None and event.action == "reply":
+    if live_ref is None and delivery_status is None and event.action == "reply":
         delivery_status = "dlq" if event.retry_count >= 3 else ("retrying" if event.retry_count > 0 else "sent")
 
     async with get_db() as db:
+        if live_ref:
+            source, row_id, reference = live_ref
+            marker = await db.execute("""
+                INSERT OR IGNORE INTO track_imports VALUES (?, ?, ?, ?)
+            """, (source, row_id, event.message_id, json.dumps(reference, ensure_ascii=False)))
+            if marker.rowcount == 0:
+                return None
+
         await db.execute(
             """
             INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, created_at)
@@ -280,7 +304,8 @@ async def ingest_event(event: MockEventPayload) -> dict[str, Any]:
                 reply_text = excluded.reply_text,
                 rag_sources = excluded.rag_sources,
                 guardrail_passed = excluded.guardrail_passed,
-                latency_ms = excluded.latency_ms
+                latency_ms = excluded.latency_ms,
+                created_at = excluded.created_at
             """,
             (
                 event.message_id,
@@ -334,8 +359,63 @@ async def ingest_event(event: MockEventPayload) -> dict[str, Any]:
 
     record = event.model_dump()
     record["delivery_status"] = delivery_status
+    record["received_at"] = now
+    if live_ref:
+        record["track"] = live_ref[2]
     await manager.broadcast({"type": "new_event", "data": record})
     return record
+
+
+async def import_track_results(source: Path) -> None:
+    while True:
+        try:
+            rows = await pending_results(source)
+            for row in rows:
+                converted = to_dashboard_result(row)
+                if converted:
+                    event, reference = converted
+                    await ingest_event(MockEventPayload(**event), (str(source), row["event_row_id"], reference))
+                else:
+                    async with get_db() as db:
+                        await db.execute("INSERT OR IGNORE INTO track_imports VALUES (?, ?, NULL, NULL)",
+                                         (str(source), row["event_row_id"]))
+                        await db.commit()
+            await asyncio.sleep(0.1 if len(rows) == 100 else 1)
+        except (sqlite3.Error, ValueError):
+            LOG.exception("Track 2 import will retry")
+            await asyncio.sleep(2)
+
+
+async def request_collector(method, path, payload=None):
+    base = os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=65 if path == "respond" else 4) as client:
+            response = await client.request(method, f"{base}/api/{path}", json=payload)
+    except httpx.RequestError as error:
+        raise HTTPException(503, "Bộ nhận Track 2 đang không phản hồi.") from error
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise HTTPException(502, "Bộ nhận trả về dữ liệu không hợp lệ.") from error
+    if response.is_error:
+        raise HTTPException(response.status_code, data.get("error", "Bộ nhận từ chối yêu cầu."))
+    return data
+
+
+@app.get("/api/track/status")
+async def track_status(user: dict[str, Any] = Depends(get_current_user)):
+    return await request_collector("GET", "status")
+
+
+@app.get("/api/track/events/{row_id}")
+async def track_raw_event(row_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    return await request_collector("GET", f"events/{row_id}")
+
+
+@app.post("/api/track/{command}")
+async def track_command(command: Literal["connect", "disconnect", "respond"], payload: dict[str, Any],
+                        user: dict[str, Any] = Depends(get_current_user)):
+    return await request_collector("POST", command, payload)
 
 
 @app.get("/health")
@@ -457,7 +537,9 @@ async def list_recent_messages(
             SELECT
                 m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.created_at,
                 a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
-                a.rag_sources, a.guardrail_passed, a.latency_ms,
+                a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at,
+                (SELECT reference_json FROM track_imports i WHERE i.message_id = m.message_id
+                 ORDER BY i.event_row_id DESC LIMIT 1) AS track,
                 d.status AS delivery_status, d.retry_count
             FROM messages m
             JOIN ai_results a ON m.message_id = a.message_id
@@ -475,6 +557,7 @@ async def list_recent_messages(
         item = dict(row)
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
         item["guardrail_passed"] = bool(item["guardrail_passed"])
+        item["track"] = json.loads(item["track"]) if item["track"] else None
         results.append(item)
     return results
 
