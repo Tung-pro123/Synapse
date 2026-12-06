@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from services.sync_and_eval.db import get_db, init_db
+from services.sync_and_eval.wss_ingestor import WssStreamManager
 
 
 def utc_now_iso() -> str:
@@ -118,6 +119,12 @@ class DemoQueryRequest(BaseModel):
     question_time: str = "2026-09-28 16:15:32"
     conversation_id: str | None = None
     platform: str = "youtube"
+
+
+class WssConnectRequest(BaseModel):
+    """Request payload to connect or switch the production WebSocket stream URL."""
+
+    wss_url: str = Field(min_length=6, max_length=500)
 
 
 MAX_FAILED_ATTEMPTS = 5
@@ -232,11 +239,62 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+async def build_wss_status_payload() -> dict[str, Any]:
+    """Combine SQLite ingestion counters with live WssStreamManager connection state."""
+    async with get_db() as db:
+        raw_row = await (
+            await db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_raw_events,
+                    SUM(CASE WHEN pipeline_stage = 'ANALYZED_ONLY' THEN 1 ELSE 0 END) AS analyzed_only_count,
+                    SUM(CASE WHEN status = 'DUPLICATE_IGNORED' THEN 1 ELSE 0 END) AS duplicate_ignored,
+                    MAX(sequence_number) AS latest_sequence_number,
+                    MAX(created_at) AS last_event_time
+                FROM raw_wss_events
+                """
+            )
+        ).fetchone()
+        proc_row = await (
+            await db.execute("SELECT COUNT(*) AS unique_processed FROM processed_business_events")
+        ).fetchone()
+
+    return {
+        "total_raw_events": raw_row["total_raw_events"] or 0,
+        "analyzed_only_count": raw_row["analyzed_only_count"] or 0,
+        "duplicate_ignored": raw_row["duplicate_ignored"] or 0,
+        "unique_processed": proc_row["unique_processed"] or 0,
+        "latest_sequence_number": raw_row["latest_sequence_number"] or 0,
+        "last_event_time": raw_row["last_event_time"],
+        **wss_manager.get_state(),
+    }
+
+
+async def _handle_live_wss_event(mapped: dict[str, Any], _fields: dict[str, Any]) -> None:
+    """Ingest a mapped production WSS event and broadcast updated stream metrics."""
+    await ingest_event(MockEventPayload(**mapped), infer_delivery=False)
+    status_payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": status_payload})
+
+
+async def _handle_wss_state_change(_state: dict[str, Any]) -> None:
+    """Broadcast updated WSS connection state to all connected dashboard clients."""
+    status_payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": status_payload})
+
+
+wss_manager = WssStreamManager(
+    on_event=_handle_live_wss_event,
+    on_state_change=_handle_wss_state_change,
+)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite schema on startup."""
+    """Initialize SQLite schema on startup and stop background WSS stream on shutdown."""
     await init_db()
     yield
+    await wss_manager.stop()
 
 
 app = FastAPI(title="Synapse Dashboard API", version="0.1.0", lifespan=lifespan)
@@ -372,33 +430,28 @@ async def health_check() -> dict[str, str]:
 
 @app.get("/api/wss/status")
 async def get_wss_status() -> dict[str, Any]:
-    """Return ingestion statistics from the official BTC WSS stream."""
-    async with get_db() as db:
-        raw_row = await (
-            await db.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_raw_events,
-                    SUM(CASE WHEN pipeline_stage = 'ANALYZED_ONLY' THEN 1 ELSE 0 END) AS analyzed_only_count,
-                    SUM(CASE WHEN status = 'DUPLICATE_IGNORED' THEN 1 ELSE 0 END) AS duplicate_ignored,
-                    MAX(sequence_number) AS latest_sequence_number,
-                    MAX(created_at) AS last_event_time
-                FROM raw_wss_events
-                """
-            )
-        ).fetchone()
-        proc_row = await (
-            await db.execute("SELECT COUNT(*) AS unique_processed FROM processed_business_events")
-        ).fetchone()
+    """Return ingestion statistics and live connection state from the production WSS stream."""
+    return await build_wss_status_payload()
 
-    return {
-        "total_raw_events": raw_row["total_raw_events"] or 0,
-        "analyzed_only_count": raw_row["analyzed_only_count"] or 0,
-        "duplicate_ignored": raw_row["duplicate_ignored"] or 0,
-        "unique_processed": proc_row["unique_processed"] or 0,
-        "latest_sequence_number": raw_row["latest_sequence_number"] or 0,
-        "last_event_time": raw_row["last_event_time"],
-    }
+
+@app.post("/api/wss/connect")
+async def connect_wss_stream(body: WssConnectRequest) -> dict[str, Any]:
+    """Connect or switch the background production WebSocket ingestor to a new URL."""
+    target_url = body.wss_url.strip()
+    if not target_url.startswith(("ws://", "wss://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Địa chỉ WebSocket phải bắt đầu bằng ws:// hoặc wss://",
+        )
+    await wss_manager.start(target_url)
+    return await build_wss_status_payload()
+
+
+@app.post("/api/wss/disconnect")
+async def disconnect_wss_stream() -> dict[str, Any]:
+    """Stop the background production WebSocket ingestor."""
+    await wss_manager.stop()
+    return await build_wss_status_payload()
 
 
 @app.get("/api/wss/logs")

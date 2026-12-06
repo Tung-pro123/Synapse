@@ -1,11 +1,12 @@
 """Official BTC WebSocket ingestor with raw persistence, 2-tier idempotency, and backoff."""
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timezone
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 import websockets
@@ -269,6 +270,129 @@ async def run_ingestor(duration_seconds: int | None = None) -> None:
         finally:
             for worker in workers:
                 worker.cancel()
+
+
+class WssStreamManager:
+    """Manage a dynamic, background production WebSocket ingestion task for the API."""
+
+    def __init__(
+        self,
+        default_url: str = WSS_URL,
+        on_event: Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]] | None = None,
+        on_state_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> None:
+        self.wss_url = default_url
+        self.running = False
+        self.connected = False
+        self.last_error: str | None = None
+        self.connected_at: str | None = None
+        self.reconnect_attempts = 0
+        self.events_received_session = 0
+        self._task: asyncio.Task[None] | None = None
+        self.on_event = on_event
+        self.on_state_change = on_state_change
+
+    def get_state(self) -> dict[str, Any]:
+        """Return current WebSocket ingestor runtime state."""
+        return {
+            "running": self.running,
+            "connected": self.connected,
+            "wss_url": self.wss_url,
+            "last_error": self.last_error,
+            "connected_at": self.connected_at,
+            "reconnect_attempts": self.reconnect_attempts,
+            "events_received_session": self.events_received_session,
+        }
+
+    async def _notify_state(self) -> None:
+        if self.on_state_change:
+            try:
+                await self.on_state_change(self.get_state())
+            except Exception as exc:
+                logger.warning("State change callback failed: %s", exc)
+
+    async def start(self, wss_url: str | None = None) -> dict[str, Any]:
+        """Start or restart the background WSS ingestor with a target URL."""
+        await self.stop()
+        if wss_url:
+            self.wss_url = wss_url.strip()
+        self.running = True
+        self.connected = False
+        self.last_error = None
+        self.connected_at = None
+        self.reconnect_attempts = 0
+        self.events_received_session = 0
+        self._task = asyncio.create_task(self._run_loop())
+        await self._notify_state()
+        return self.get_state()
+
+    async def stop(self) -> dict[str, Any]:
+        """Stop the background WSS ingestor cleanly."""
+        self.running = False
+        self.connected = False
+        if self._task:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        await self._notify_state()
+        return self.get_state()
+
+    async def _run_loop(self) -> None:
+        """Continuously receive BTC WSS events with exponential backoff reconnect."""
+        backoff = 1
+        while self.running:
+            try:
+                logger.info("Connecting to production WSS: %s", self.wss_url)
+                async with websockets.connect(self.wss_url, ping_interval=20, ping_timeout=20) as ws:
+                    self.connected = True
+                    self.connected_at = utc_now_iso()
+                    self.last_error = None
+                    self.reconnect_attempts = 0
+                    backoff = 1
+                    await self._notify_state()
+
+                    while self.running:
+                        raw_msg = await ws.recv()
+                        data = json.loads(raw_msg)
+                        msg_type = data.get("type")
+
+                        if msg_type == "connection_established":
+                            logger.info("CONNECTED: %s", json.dumps(data, ensure_ascii=False))
+                        elif msg_type == "event":
+                            fields = extract_event_fields(data)
+                            should_forward = await persist_and_deduplicate(fields)
+                            self.events_received_session += 1
+                            if should_forward:
+                                mapped = map_official_event_to_synapse(fields)
+                                async with get_db() as db:
+                                    await db.execute(
+                                        "UPDATE raw_wss_events SET status = 'FORWARDED' WHERE event_id = ?",
+                                        (fields["event_id"],),
+                                    )
+                                    await db.commit()
+                                if self.on_event:
+                                    await self.on_event(mapped, fields)
+                            else:
+                                await self._notify_state()
+                        elif msg_type == "error":
+                            err_msg = str(data.get("message") or data)
+                            self.last_error = err_msg
+                            logger.error("BTC WSS ERROR: %s", err_msg)
+                            await self._notify_state()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.connected = False
+                self.last_error = str(exc)
+                self.reconnect_attempts += 1
+                logger.warning("WSS disconnected (%s). Reconnecting in %ss...", exc, backoff)
+                await self._notify_state()
+
+            if not self.running:
+                break
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
 
 if __name__ == "__main__":

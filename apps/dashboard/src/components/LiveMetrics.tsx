@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Radio, Search } from 'lucide-react';
+import { ArrowRight, Plug, PlugZap, Radio, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -32,6 +32,12 @@ interface WssStatus {
   duplicate_ignored: number;
   unique_processed: number;
   latest_sequence_number: number;
+  running?: boolean;
+  connected?: boolean;
+  wss_url?: string;
+  last_error?: string | null;
+  reconnect_attempts?: number;
+  events_received_session?: number;
 }
 
 const EMPTY_STATS: DashboardStats = {
@@ -56,7 +62,16 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     duplicate_ignored: 0,
     unique_processed: 0,
     latest_sequence_number: 0,
+    running: false,
+    connected: false,
+    wss_url: 'wss://hackathon.devcare.io.vn/api/v1/ws/tracks/abb9378b-0c79-4cc0-a379-8c8ab8cf8ffe',
+    last_error: null,
   });
+  const [wssUrlInput, setWssUrlInput] = useState(
+    'wss://hackathon.devcare.io.vn/api/v1/ws/tracks/abb9378b-0c79-4cc0-a379-8c8ab8cf8ffe',
+  );
+  const [wssLoading, setWssLoading] = useState(false);
+  const [wssFeedback, setWssFeedback] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [filterText, setFilterText] = useState('');
   const [actionFilter, setActionFilter] = useState<'all' | ActionType>('all');
@@ -85,7 +100,11 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           onStatsChange?.(s);
         }
         if (msgRes.ok) setMessages(await msgRes.json());
-        if (wssRes.ok) setWssStatus(await wssRes.json());
+        if (wssRes.ok) {
+          const w = await wssRes.json();
+          setWssStatus(w);
+          if (w.wss_url) setWssUrlInput(w.wss_url);
+        }
       } catch (err) {
         console.error('Failed to fetch live monitor data:', err);
       }
@@ -118,8 +137,54 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         onStatsChange?.(next);
         return next;
       });
+    } else if (lastMessage.type === 'wss_status' && lastMessage.data) {
+      setWssStatus(lastMessage.data);
     }
   }, [lastMessage]);
+
+  const handleConnectWss = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = wssUrlInput.trim();
+    if (!cleaned.startsWith('ws://') && !cleaned.startsWith('wss://')) {
+      setWssFeedback('Địa chỉ WebSocket phải bắt đầu bằng ws:// hoặc wss://');
+      return;
+    }
+    setWssLoading(true);
+    setWssFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/wss/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wss_url: cleaned }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWssFeedback(data.detail || 'Không thể kết nối luồng WebSocket');
+      } else {
+        setWssStatus(data);
+        setWssFeedback(null);
+      }
+    } catch {
+      setWssFeedback('Lỗi kết nối tới máy chủ Backend');
+    } finally {
+      setWssLoading(false);
+    }
+  };
+
+  const handleDisconnectWss = async () => {
+    setWssLoading(true);
+    setWssFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/wss/disconnect`, { method: 'POST' });
+      if (res.ok) {
+        setWssStatus(await res.json());
+      }
+    } catch {
+      setWssFeedback('Không thể ngắt kết nối luồng WebSocket');
+    } finally {
+      setWssLoading(false);
+    }
+  };
 
   const total = Math.max(stats.total_messages, 1);
   const replyPct = Math.round((stats.reply_count / total) * 100);
@@ -168,21 +233,74 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
 
   return (
     <div className="space-y-5">
-      {/* WSS Production Status Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl border border-border bg-card">
-        <div className="flex items-center gap-2.5 text-xs">
-          <Radio size={15} className="text-emerald-500" />
-          <span className="font-semibold">Luồng WebSocket LumaPlay: Đang kết nối</span>
-          <span className="font-mono text-muted-foreground">
-            • Số thứ tự mới nhất #{wssStatus.latest_sequence_number}
-          </span>
-        </div>
-        <div className="flex items-center gap-4 text-xs text-muted-foreground font-mono">
-          <span>Bản tin gốc: {wssStatus.total_raw_events}</span>
-          <span>Đã xử lý: {wssStatus.unique_processed}</span>
-          <span>Chặn trùng lặp: {wssStatus.duplicate_ignored}</span>
-        </div>
-      </div>
+      {/* WSS Production Connection & Status Bar */}
+      <Card className="border-border shadow-sm">
+        <CardContent className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Radio
+                size={15}
+                className={
+                  wssStatus.connected
+                    ? 'text-emerald-500 animate-pulse'
+                    : wssStatus.running
+                      ? 'text-amber-500 animate-pulse'
+                      : 'text-muted-foreground'
+                }
+              />
+              <span className="font-semibold">
+                {wssStatus.connected
+                  ? 'Luồng WebSocket thực tế: Đang kết nối'
+                  : wssStatus.running
+                    ? 'Luồng WebSocket thực tế: Đang kết nối lại...'
+                    : 'Luồng WebSocket thực tế: Chưa kết nối'}
+              </span>
+              <span className="font-mono text-muted-foreground">
+                • Số thứ tự mới nhất #{wssStatus.latest_sequence_number}
+              </span>
+            </div>
+            <div className="flex items-center gap-4 text-xs text-muted-foreground font-mono">
+              <span>Bản tin gốc: {wssStatus.total_raw_events}</span>
+              <span>Đã xử lý: {wssStatus.unique_processed}</span>
+              <span>Chặn trùng lặp: {wssStatus.duplicate_ignored}</span>
+            </div>
+          </div>
+
+          <form onSubmit={handleConnectWss} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <Input
+              value={wssUrlInput}
+              onChange={(e) => setWssUrlInput(e.target.value)}
+              placeholder="wss://hackathon.devcare.io.vn/api/v1/ws/tracks/..."
+              className="h-9 text-xs font-mono flex-1"
+            />
+            <div className="flex items-center gap-2 shrink-0">
+              <Button type="submit" size="sm" disabled={wssLoading} className="h-9 gap-1.5">
+                <PlugZap size={14} />
+                {wssStatus.running ? 'Cập nhật & Kết nối lại' : 'Kết nối luồng'}
+              </Button>
+              {wssStatus.running && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={wssLoading}
+                  onClick={handleDisconnectWss}
+                  className="h-9 gap-1.5"
+                >
+                  <Plug size={14} />
+                  Ngắt kết nối
+                </Button>
+              )}
+            </div>
+          </form>
+
+          {(wssFeedback || wssStatus.last_error) && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">
+              {wssFeedback || `Lỗi luồng WebSocket: ${wssStatus.last_error}`}
+            </p>
+          )}
+        </CardContent>
+      </Card>
 
       {/* 4 LumaPlay KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

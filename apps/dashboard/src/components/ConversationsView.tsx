@@ -167,10 +167,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                   isSelected ? 'bg-muted/80' : 'hover:bg-muted/40'
                 }`}
               >
-                <div className="relative">
-                  <PlatformLogo channel={thread.channel} />
-                  <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-card" />
-                </div>
+                <PlatformLogo channel={thread.channel} />
 
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
