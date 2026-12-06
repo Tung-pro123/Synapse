@@ -12,12 +12,13 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Film, Heart, MessageCircleHeart, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
+import { MessageCircleHeart, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatPlatformName } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
 import PlatformLogo from './PlatformLogo';
+import StatCard from './StatCard';
 
 interface TrendsSummary {
   total_analyzed: number;
@@ -101,21 +102,6 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
     }
   }, [lastMessage]);
 
-  const renderSegmentedBar = (pct: number, colorClass: string) => {
-    const clamped = Math.max(0, Math.min(100, pct));
-    const filled = Math.round((clamped / 100) * 24);
-    return (
-      <div className="flex gap-1 mt-3">
-        {Array.from({ length: 24 }).map((_, idx) => (
-          <span
-            key={idx}
-            className={`h-2.5 flex-1 rounded-full ${idx < filled ? colorClass : 'bg-muted'}`}
-          />
-        ))}
-      </div>
-    );
-  };
-
   if (loading && !data) {
     return (
       <div className="py-16 text-center text-sm text-muted-foreground">
@@ -143,6 +129,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
   const topFilmShare = summary.top_film
     ? Math.round((summary.top_film.total / Math.max(summary.total_film_mentions, 1)) * 100)
     : 0;
+  const targetDiff = Number((summary.positive_rate - TARGET_POSITIVE_RATE).toFixed(1));
 
   const sentimentDonutData = [
     { name: 'Tích cực', value: summary.positive_count, color: '#10b981' },
@@ -171,81 +158,40 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
         </Button>
       </div>
 
-      {/* 4 Segmented-Dot KPI Cards (AI Analytics style) */}
+      {/* 4 KPI Cards (Clean StatCard Style) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="shadow-none">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Lượt thảo luận phim</span>
-              <Film size={14} className="text-blue-500" />
-            </div>
-            <div className="mt-1.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight tabular-nums">
-                {summary.total_film_mentions.toLocaleString('vi-VN')}
-              </span>
-              <span className="text-xs text-muted-foreground">
-                / {summary.total_analyzed.toLocaleString('vi-VN')} tin ({filmMentionShare}%)
-              </span>
-            </div>
-            {renderSegmentedBar(filmMentionShare, 'bg-blue-500')}
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-none">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Bình luận tích cực</span>
-              <Heart size={14} className="text-emerald-500" />
-            </div>
-            <div className="mt-1.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight tabular-nums">
-                {summary.positive_count.toLocaleString('vi-VN')}
-              </span>
-              <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
-                {positiveShare}% tổng phản hồi
-              </span>
-            </div>
-            {renderSegmentedBar(positiveShare, 'bg-emerald-500')}
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-none">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Phim dẫn đầu xu hướng</span>
-              <Sparkles size={14} className="text-amber-500" />
-            </div>
-            <div className="mt-1.5 flex items-baseline gap-2 min-w-0">
-              <span className="text-lg font-bold tracking-tight truncate">
-                {summary.top_film ? summary.top_film.title : 'Chưa có dữ liệu'}
-              </span>
-              {summary.top_film && (
-                <span className="text-xs text-muted-foreground shrink-0">
-                  {summary.top_film.genre}
-                </span>
-              )}
-            </div>
-            {renderSegmentedBar(topFilmShare, 'bg-amber-500')}
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-none">
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Tỷ lệ hài lòng chung</span>
-              <TrendingUp size={14} className="text-violet-500" />
-            </div>
-            <div className="mt-1.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight tabular-nums">
-                {summary.positive_rate}%
-              </span>
-              <span className="text-xs text-muted-foreground">
-                Mục tiêu {TARGET_POSITIVE_RATE}%
-              </span>
-            </div>
-            {renderSegmentedBar(summary.positive_rate, 'bg-violet-500')}
-          </CardContent>
-        </Card>
+        <StatCard
+          label="Lượt thảo luận phim"
+          value={summary.total_film_mentions.toLocaleString('vi-VN')}
+          delta={`+${filmMentionShare}% ▲`}
+          tone="positive"
+          subtext={`trên ${summary.total_analyzed.toLocaleString('vi-VN')} bình luận`}
+        />
+        <StatCard
+          label="Bình luận tích cực"
+          value={summary.positive_count.toLocaleString('vi-VN')}
+          delta={`+${positiveShare}% ▲`}
+          tone="positive"
+          subtext="tỷ lệ phản hồi tích cực"
+        />
+        <StatCard
+          label="Phim dẫn đầu xu hướng"
+          value={summary.top_film ? summary.top_film.title : 'Chưa có dữ liệu'}
+          delta={summary.top_film ? `+${topFilmShare}% ▲` : undefined}
+          tone="positive"
+          subtext={
+            summary.top_film
+              ? `${summary.top_film.genre} · ${summary.top_film.positive} tích cực`
+              : 'Chờ dữ liệu phim'
+          }
+        />
+        <StatCard
+          label="Tỷ lệ hài lòng chung"
+          value={`${summary.positive_rate}%`}
+          delta={`${targetDiff >= 0 ? `+${targetDiff}% ▲` : `${targetDiff}% ▼`}`}
+          tone={targetDiff >= 0 ? 'positive' : 'negative'}
+          subtext={`so với mục tiêu ${TARGET_POSITIVE_RATE}%`}
+        />
       </div>
 
       {/* Middle Row: Smooth Line Chart for Positive Comment Trends */}

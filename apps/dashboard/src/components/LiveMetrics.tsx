@@ -29,6 +29,7 @@ import {
 import type { DateRange } from './DateRangePicker';
 import ExportMenu from './ExportMenu';
 import PlatformLogo from './PlatformLogo';
+import StatCard from './StatCard';
 
 interface LiveMetricsProps {
   lastMessage: WSMessage | null;
@@ -232,20 +233,6 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const ignorePct = Math.round((stats.ignore_count / total) * 100);
   const escalatePct = Math.round((stats.escalate_count / total) * 100);
 
-  const renderSegmentedBar = (pct: number, colorClass: string) => {
-    const filled = Math.round((pct / 100) * 20);
-    return (
-      <div className="flex gap-1 mt-3">
-        {Array.from({ length: 20 }).map((_, idx) => (
-          <span
-            key={idx}
-            className={`h-2.5 flex-1 rounded-full ${idx < filled ? colorClass : 'bg-muted'}`}
-          />
-        ))}
-      </div>
-    );
-  };
-
   const filteredBase = messages.filter((m) => {
     if (platformFilter !== 'all' && !(m.channel || '').toLowerCase().includes(platformFilter)) return false;
     if (sentimentFilter !== 'all' && (m.sentiment || 'neutral').toLowerCase() !== sentimentFilter) return false;
@@ -412,48 +399,34 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
 
       {/* 4 LumaPlay KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="border-border shadow-sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="text-xs font-medium">Tổng tương tác</CardDescription>
-            <CardTitle className="text-2xl font-bold font-mono">{stats.total_messages}</CardTitle>
-          </CardHeader>
-          <CardContent>{renderSegmentedBar(100, 'bg-blue-500')}</CardContent>
-        </Card>
-
-        <Card className="border-border shadow-sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="text-xs font-medium">Tự động trả lời (≥80%)</CardDescription>
-            <CardTitle className="text-2xl font-bold font-mono">
-              {stats.reply_count}{' '}
-              <span className="text-xs font-normal text-muted-foreground">({replyPct}%)</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent>{renderSegmentedBar(replyPct, 'bg-emerald-500')}</CardContent>
-        </Card>
-
-        <Card className="border-border shadow-sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="text-xs font-medium">Tin rác đã bỏ qua</CardDescription>
-            <CardTitle className="text-2xl font-bold font-mono">
-              {stats.ignore_count}{' '}
-              <span className="text-xs font-normal text-muted-foreground">({ignorePct}%)</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent>{renderSegmentedBar(ignorePct, 'bg-zinc-500')}</CardContent>
-        </Card>
-
-        <Card className="border-border shadow-sm">
-          <CardHeader className="pb-1">
-            <CardDescription className="text-xs font-medium">Chuyển người hỗ trợ</CardDescription>
-            <CardTitle className="text-2xl font-bold font-mono">
-              {stats.escalate_count}{' '}
-              <span className="text-xs font-normal text-muted-foreground">
-                ({stats.pending_escalations} chờ duyệt)
-              </span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent>{renderSegmentedBar(escalatePct, 'bg-amber-500')}</CardContent>
-        </Card>
+        <StatCard
+          label="Tổng tương tác"
+          value={stats.total_messages.toLocaleString('vi-VN')}
+          delta={`+${replyPct}% ▲`}
+          tone="positive"
+          subtext={`Phản hồi TB ${stats.avg_latency_ms}ms`}
+        />
+        <StatCard
+          label="Tự động trả lời (≥80%)"
+          value={stats.reply_count.toLocaleString('vi-VN')}
+          delta={`+${replyPct}% ▲`}
+          tone="positive"
+          subtext="trên tổng tương tác"
+        />
+        <StatCard
+          label="Tin rác đã bỏ qua"
+          value={stats.ignore_count.toLocaleString('vi-VN')}
+          delta={`${ignorePct}%`}
+          tone="neutral"
+          subtext="đã lọc tự động"
+        />
+        <StatCard
+          label="Chuyển người hỗ trợ"
+          value={stats.escalate_count.toLocaleString('vi-VN')}
+          delta={`${stats.pending_escalations > 0 ? `${stats.pending_escalations} chờ ▼` : '0 chờ ▲'}`}
+          tone={stats.pending_escalations > 0 ? 'negative' : 'positive'}
+          subtext={`${escalatePct}% tổng tương tác`}
+        />
       </div>
 
       {/* Multi-Criteria Filter Bar (Module 01) */}
