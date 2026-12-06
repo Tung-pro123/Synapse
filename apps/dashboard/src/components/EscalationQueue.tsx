@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, BookPlus, CheckCircle2, Edit3, Search, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -13,8 +13,8 @@ import ExportMenu from './ExportMenu';
 import PlatformLogo from './PlatformLogo';
 
 interface EscalationQueueProps {
-  lastMessage: WSMessage | null;
-  dateRange?: DateRange;
+  inbox: WSMessage[];
+  dateRange?: DateRange | null;
   reviewerName: string;
 }
 
@@ -26,7 +26,7 @@ const STATUS_LABELS: Record<string, string> = {
   all: 'Tất cả',
 };
 
-export default function EscalationQueue({ lastMessage, dateRange, reviewerName }: EscalationQueueProps) {
+export default function EscalationQueue({ inbox, dateRange, reviewerName }: EscalationQueueProps) {
   const [tickets, setTickets] = useState<EscalationTicket[]>([]);
   const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'dismissed' | 'all'>('pending');
   const [searchText, setSearchText] = useState('');
@@ -71,7 +71,14 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
 
   const loadTickets = async (status = statusFilter) => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/escalations?status=${status}`);
+      const params = new URLSearchParams({ status });
+      if (dateRange) {
+        const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
+        const end = new Date(dateRange.to.getFullYear(), dateRange.to.getMonth(), dateRange.to.getDate(), 23, 59, 59, 999);
+        params.set('start_date', start.toISOString());
+        params.set('end_date', end.toISOString());
+      }
+      const res = await fetch(`${API_BASE_URL}/api/escalations?${params.toString()}`);
       if (res.ok) setTickets(await res.json());
     } catch (err) {
       console.error('Failed to fetch escalations:', err);
@@ -80,21 +87,33 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
 
   useEffect(() => {
     loadTickets(statusFilter);
-  }, [statusFilter]);
+  }, [statusFilter, dateRange]);
+
+  const seenSocket = useRef(0);
 
   useEffect(() => {
-    if (!lastMessage) return;
+    if (inbox.length < seenSocket.current) seenSocket.current = 0;
+    const fresh = inbox.slice(seenSocket.current);
+    seenSocket.current = inbox.length;
+    if (!fresh.length) return;
 
-    if (lastMessage.type === 'new_event' && lastMessage.data?.action === 'escalate') {
-      loadTickets(statusFilter);
-    } else if (lastMessage.type === 'escalation_resolved' && lastMessage.data?.id) {
-      if (statusFilter === 'pending') {
-        setTickets((prev) => prev.filter((t) => t.id !== lastMessage.data.id));
-      } else {
-        loadTickets(statusFilter);
+    let needsReload = false;
+    const resolvedIds = new Set<number>();
+    for (const message of fresh) {
+      if (message.type === 'new_event' && message.data?.action === 'escalate') {
+        needsReload = true;
+      } else if (message.type === 'escalation_resolved' && message.data?.id) {
+        resolvedIds.add(message.data.id as number);
       }
     }
-  }, [lastMessage, statusFilter]);
+    if (needsReload || (resolvedIds.size > 0 && statusFilter !== 'pending')) {
+      loadTickets(statusFilter);
+      return;
+    }
+    if (resolvedIds.size > 0) {
+      setTickets((prev) => prev.filter((ticket) => !resolvedIds.has(ticket.id)));
+    }
+  }, [inbox, statusFilter]);
 
   const handleResolve = async (
     ticket: EscalationTicket,
@@ -133,12 +152,6 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
   };
 
   const filteredTickets = tickets.filter((t) => {
-    if (dateRange && t.created_at) {
-      const d = new Date(t.created_at);
-      const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
-      const end = new Date(dateRange.to.getFullYear(), dateRange.to.getMonth(), dateRange.to.getDate(), 23, 59, 59, 999);
-      if (!Number.isNaN(d.getTime()) && (d < start || d > end)) return false;
-    }
     if (searchText) {
       const q = searchText.toLowerCase();
       return (

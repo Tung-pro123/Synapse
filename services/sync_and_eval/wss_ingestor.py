@@ -291,6 +291,7 @@ class WssStreamManager:
         self._task: asyncio.Task[None] | None = None
         self.on_event = on_event
         self.on_state_change = on_state_change
+        self._pending: asyncio.Queue[str] = asyncio.Queue()
 
     def get_state(self) -> dict[str, Any]:
         """Return current WebSocket ingestor runtime state."""
@@ -339,60 +340,92 @@ class WssStreamManager:
         return self.get_state()
 
     async def _run_loop(self) -> None:
-        """Continuously receive BTC WSS events with exponential backoff reconnect."""
+        """Read the track socket immediately and apply each frame on a side queue.
+
+        Persisting and enriching a comment is slower than the live stream. Doing that
+        work inside recv made this client fall behind Postman and miss frames when the
+        sender dropped a slow consumer. The reader only enqueues; nothing is discarded.
+        """
+        worker = asyncio.create_task(self._drain_pending())
         backoff = 1
-        while self.running:
-            try:
-                logger.info("Connecting to production WSS: %s", self.wss_url)
-                async with websockets.connect(self.wss_url, ping_interval=20, ping_timeout=20) as ws:
-                    self.connected = True
-                    self.connected_at = utc_now_iso()
-                    self.last_error = None
-                    self.reconnect_attempts = 0
-                    backoff = 1
+        try:
+            while self.running:
+                try:
+                    logger.info("Connecting to production WSS: %s", self.wss_url)
+                    async with websockets.connect(self.wss_url, ping_interval=20, ping_timeout=20) as ws:
+                        self.connected = True
+                        self.connected_at = utc_now_iso()
+                        self.last_error = None
+                        self.reconnect_attempts = 0
+                        backoff = 1
+                        await self._notify_state()
+
+                        while self.running:
+                            raw_msg = await ws.recv()
+                            await self._pending.put(raw_msg)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.connected = False
+                    self.last_error = str(exc)
+                    self.reconnect_attempts += 1
+                    logger.warning("WSS disconnected (%s). Reconnecting in %ss...", exc, backoff)
                     await self._notify_state()
 
-                    while self.running:
-                        raw_msg = await ws.recv()
-                        data = json.loads(raw_msg)
-                        msg_type = data.get("type")
+                if not self.running:
+                    break
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
-                        if msg_type == "connection_established":
-                            logger.info("CONNECTED: %s", json.dumps(data, ensure_ascii=False))
-                        elif msg_type == "event":
-                            fields = extract_event_fields(data)
-                            should_forward = await persist_and_deduplicate(fields)
-                            self.events_received_session += 1
-                            if should_forward:
-                                mapped = map_official_event_to_synapse(fields)
-                                async with get_db() as db:
-                                    await db.execute(
-                                        "UPDATE raw_wss_events SET status = 'FORWARDED' WHERE event_id = ?",
-                                        (fields["event_id"],),
-                                    )
-                                    await db.commit()
-                                if self.on_event:
-                                    await self.on_event(mapped, fields)
-                            else:
-                                await self._notify_state()
-                        elif msg_type == "error":
-                            err_msg = str(data.get("message") or data)
-                            self.last_error = err_msg
-                            logger.error("BTC WSS ERROR: %s", err_msg)
-                            await self._notify_state()
+    async def _drain_pending(self) -> None:
+        """Apply every queued frame in order. A duplicate id updates the same comment."""
+        while True:
+            raw_msg = await self._pending.get()
+            try:
+                await self._handle_raw_frame(raw_msg)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.connected = False
-                self.last_error = str(exc)
-                self.reconnect_attempts += 1
-                logger.warning("WSS disconnected (%s). Reconnecting in %ss...", exc, backoff)
-                await self._notify_state()
+                logger.error("Failed to apply WSS frame: %s", exc)
+            finally:
+                self._pending.task_done()
 
-            if not self.running:
-                break
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+    async def _handle_raw_frame(self, raw_msg: str) -> None:
+        data = json.loads(raw_msg)
+        msg_type = data.get("type")
+
+        if msg_type == "connection_established":
+            logger.info("CONNECTED: %s", json.dumps(data, ensure_ascii=False))
+            return
+        if msg_type == "error":
+            err_msg = str(data.get("message") or data)
+            self.last_error = err_msg
+            logger.error("BTC WSS ERROR: %s", err_msg)
+            await self._notify_state()
+            return
+        if msg_type != "event":
+            return
+
+        fields = extract_event_fields(data)
+        should_forward = await persist_and_deduplicate(fields)
+        self.events_received_session += 1
+        if not should_forward:
+            await self._notify_state()
+            return
+
+        mapped = map_official_event_to_synapse(fields)
+        async with get_db() as db:
+            await db.execute(
+                "UPDATE raw_wss_events SET status = 'FORWARDED' WHERE event_id = ?",
+                (fields["event_id"],),
+            )
+            await db.commit()
+        if self.on_event:
+            await self.on_event(mapped, fields)
 
 
 if __name__ == "__main__":

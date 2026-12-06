@@ -57,15 +57,29 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => !!localStorage.getItem('synapse_token'));
   const [pendingEscalations, setPendingEscalations] = useState(0);
-  const [dateRange, setDateRange] = useState<DateRange>(() => {
-    const now = new Date();
-    return {
-      from: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 27),
-      to: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
-      label: 'Last 28 Days',
+  const [dateRange, setDateRange] = useState<DateRange | null>(null);
+  const { isConnected, inbox } = useWebSocket(WS_URL);
+
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (dateRange) {
+      const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
+      const end = new Date(dateRange.to.getFullYear(), dateRange.to.getMonth(), dateRange.to.getDate(), 23, 59, 59, 999);
+      params.set('start_date', start.toISOString());
+      params.set('end_date', end.toISOString());
+    }
+    const qs = params.toString();
+    let cancelled = false;
+    fetch(`${API_BASE_URL}/api/stats${qs ? `?${qs}` : ''}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((stats: DashboardStats | null) => {
+        if (!cancelled && stats) setPendingEscalations(stats.pending_escalations || 0);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
     };
-  });
-  const { isConnected, lastMessage } = useWebSocket(WS_URL);
+  }, [dateRange]);
 
   useEffect(() => {
     localStorage.setItem('synapse_preferences', JSON.stringify(preferences));
@@ -283,7 +297,7 @@ export function App() {
             {activeTab !== 'profile' && (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-bold tracking-tight">{TAB_TITLES[activeTab]}</h1>
-                {(activeTab === 'live' || activeTab === 'escalate') && (
+                {(activeTab === 'live' || activeTab === 'escalate' || activeTab === 'trends') && (
                   <DateRangePicker value={dateRange} onChange={setDateRange} />
                 )}
               </div>
@@ -291,7 +305,7 @@ export function App() {
 
             {activeTab === 'live' && (
               <LiveMetrics
-                lastMessage={lastMessage}
+                inbox={inbox}
                 dateRange={dateRange}
                 onNavigateTab={setActiveTab}
                 onStatsChange={(s: DashboardStats) => {
@@ -300,19 +314,19 @@ export function App() {
               />
             )}
             {activeTab === 'trends' && (
-              <TrendsAnalytics lastMessage={lastMessage} />
+              <TrendsAnalytics inbox={inbox} dateRange={dateRange} />
             )}
             {activeTab === 'conversations' && (
-              <ConversationsView lastMessage={lastMessage} />
+              <ConversationsView inbox={inbox} />
             )}
             {activeTab === 'escalate' && (
               <EscalationQueue
-                lastMessage={lastMessage}
+                inbox={inbox}
                 dateRange={dateRange}
                 reviewerName={user.username}
               />
             )}
-            {activeTab === 'logs' && <WssIdempotencyLogs lastMessage={lastMessage} />}
+            {activeTab === 'logs' && <WssIdempotencyLogs inbox={inbox} />}
             {activeTab === 'demo' && (
               <DemoEvaluation onOpenConversations={() => setActiveTab('conversations')} />
             )}

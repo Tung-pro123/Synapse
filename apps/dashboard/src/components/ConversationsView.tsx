@@ -17,7 +17,7 @@ import { API_BASE_URL, type ActionType, type ConversationThread, type MessageIte
 import PlatformLogo from './PlatformLogo';
 
 interface ConversationsViewProps {
-  lastMessage: WSMessage | null;
+  inbox: WSMessage[];
 }
 
 type ThreadScopeFilter = 'all' | 'multi' | 'escalate' | 'post';
@@ -63,7 +63,7 @@ function getThreadTitle(thread: ConversationThread): string {
     : formatViewerName(thread.user_id);
 }
 
-export default function ConversationsView({ lastMessage }: ConversationsViewProps) {
+export default function ConversationsView({ inbox }: ConversationsViewProps) {
   const { resolveFilmTitle, resolveSourceTitle } = useTitleCatalog();
   const [threads, setThreads] = useState<ConversationThread[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -115,7 +115,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
   selectedIdRef.current = selectedId;
   const filtersRef = useRef({ debouncedSearch, scopeFilter, channelFilter });
   filtersRef.current = { debouncedSearch, scopeFilter, channelFilter };
-  const lastHandledWsRef = useRef<WSMessage | null>(null);
+  const seenSocket = useRef(0);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
@@ -156,9 +156,11 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
   }, [fetchThreads]);
 
   useEffect(() => {
-    if (!lastMessage || lastMessage === lastHandledWsRef.current) return;
-    lastHandledWsRef.current = lastMessage;
-    if (lastMessage.type !== 'new_event' || !lastMessage.data) return;
+    if (inbox.length < seenSocket.current) seenSocket.current = 0;
+    const fresh = inbox.slice(seenSocket.current);
+    seenSocket.current = inbox.length;
+    for (const lastMessage of fresh) {
+    if (lastMessage.type !== 'new_event' || !lastMessage.data || Array.isArray(lastMessage.data)) continue;
 
     const evt = lastMessage.data as MessageItem;
     const convId = evt.conversation_id || evt.message_id;
@@ -171,10 +173,10 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
     }
 
     if (cFilter !== 'all' && !(evt.channel || '').toLowerCase().includes(cFilter)) {
-      return;
+      continue;
     }
     if (sFilter === 'post' && !convId.toUpperCase().startsWith('POST')) {
-      return;
+      continue;
     }
 
     let existed = false;
@@ -239,7 +241,8 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
     if (convId !== currentSelected) {
       setLiveHits((prev) => ({ ...prev, [convId]: (prev[convId] || 0) + 1 }));
     }
-  }, [lastMessage]);
+    }
+  }, [inbox]);
 
   const handleSelectThread = (thread: ConversationThread) => {
     const convId = thread.conversation_id;

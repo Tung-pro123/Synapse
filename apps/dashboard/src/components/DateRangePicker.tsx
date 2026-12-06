@@ -9,8 +9,8 @@ export interface DateRange {
 }
 
 interface DateRangePickerProps {
-  value: DateRange;
-  onChange: (range: DateRange) => void;
+  value: DateRange | null;
+  onChange: (range: DateRange | null) => void;
 }
 
 const PRESETS: { id: string; label: string; getRange: (now: Date) => { from: Date; to: Date } }[] = [
@@ -67,7 +67,10 @@ function sameDay(a: Date, b: Date): boolean {
 
 export default function DateRangePicker({ value, onChange }: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
-  const [viewDate, setViewDate] = useState(() => new Date(value.to.getFullYear(), value.to.getMonth(), 1));
+  const [viewDate, setViewDate] = useState(() => {
+    const anchor = value?.to ?? new Date();
+    return new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+  });
   const [selectingStart, setSelectingStart] = useState<Date | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -123,7 +126,7 @@ export default function DateRangePicker({ value, onChange }: DateRangePickerProp
       >
         <CalendarIcon size={14} className="text-muted-foreground" />
         <span>
-          {formatShortDate(value.from)} - {formatShortDate(value.to)}
+          {value ? `${formatShortDate(value.from)} - ${formatShortDate(value.to)}` : 'Tất cả'}
         </span>
       </Button>
 
@@ -131,8 +134,23 @@ export default function DateRangePicker({ value, onChange }: DateRangePickerProp
         <div className="absolute right-0 mt-2 z-50 flex rounded-xl border border-border bg-popover text-popover-foreground shadow-xl overflow-hidden">
           {/* Presets Column */}
           <div className="w-36 border-r border-border p-2 space-y-0.5 bg-background">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectingStart(null);
+                onChange(null);
+                setOpen(false);
+              }}
+              className={`w-full text-left px-3 py-1.5 rounded-md text-xs transition-colors ${
+                value === null
+                  ? 'bg-muted font-medium text-foreground'
+                  : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+              }`}
+            >
+              Tất cả
+            </button>
             {PRESETS.map((preset) => {
-              const active = value.label === preset.label;
+              const active = value?.label === preset.label;
               return (
                 <button
                   key={preset.id}
@@ -188,9 +206,9 @@ export default function DateRangePicker({ value, onChange }: DateRangePickerProp
 
             <div className="grid grid-cols-7 gap-y-1 text-center text-xs">
               {calendarCells.map(({ date, outside }, idx) => {
-                const isStart = sameDay(date, value.from);
-                const isEnd = sameDay(date, value.to);
-                const inRange = date > value.from && date < value.to;
+                const isStart = value ? sameDay(date, value.from) : false;
+                const isEnd = value ? sameDay(date, value.to) : false;
+                const inRange = value ? date > value.from && date < value.to : false;
 
                 return (
                   <button

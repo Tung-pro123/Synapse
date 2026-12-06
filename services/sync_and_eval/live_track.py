@@ -82,7 +82,12 @@ def to_dashboard_result(row):
     return data, reference
 
 
-async def archive_logs(source: Path, limit: int):
+async def archive_logs(source: Path, limit: int, offset: int = 0, bounded: bool = False):
+    """Read collector events.
+
+    ``bounded=True`` returns one page (``LIMIT/OFFSET`` on the primary key) and does not
+    walk the rest of ``track_events``. Status totals still use the unbounded scan.
+    """
     empty_stats = dict(
         total_raw_events=0,
         analyzed_only_count=0,
@@ -91,20 +96,36 @@ async def archive_logs(source: Path, limit: int):
         latest_sequence_number=0,
         last_event_time=None,
     )
-    empty_logs = {"raw_events": [], "processed_events": [], "duplicates_blocked": []}
+    empty_logs = {
+        "raw_events": [],
+        "processed_events": [],
+        "duplicates_blocked": [],
+        "limit": limit,
+        "offset": offset if bounded else 0,
+        "has_more": False,
+    }
     if not source.is_file():
         return empty_stats, empty_logs
     async with get_db() as db:
         await db.execute("ATTACH DATABASE ? AS collector", (str(source),))
-        cursor = await db.execute("""
+        sql = """
             SELECT t.id AS archive_row_id, t.envelope, t.received_at, a.result_json, a.processed_at
             FROM collector.track_events t LEFT JOIN collector.ai_results a ON a.event_row_id = t.id
             ORDER BY t.id DESC
-        """)
+        """
+        params: tuple = ()
+        if bounded:
+            sql += " LIMIT ? OFFSET ?"
+            params = (limit + 1, max(offset, 0))
+        cursor = await db.execute(sql, params)
+        fetched = await cursor.fetchall()
+        has_more = bool(bounded and len(fetched) > limit)
+        if has_more:
+            fetched = fetched[:limit]
         raw, processed, duplicates = [], [], []
         unique = set()
         stats = dict(empty_stats)
-        async for row in cursor:
+        for row in fetched:
             envelope = json.loads(row["envelope"])
             payload = envelope.get("payload")
             payload = payload if isinstance(payload, dict) else {}
@@ -144,5 +165,71 @@ async def archive_logs(source: Path, limit: int):
                 raw.append(entry)
             if status == "DUPLICATE_IGNORED" and len(duplicates) < limit:
                 duplicates.append(entry)
+        if bounded:
+            processed = []
+            duplicates = []
+            proc_rows = await (
+                await db.execute(
+                    """
+                    SELECT t.envelope, a.processed_at
+                    FROM collector.track_events t
+                    JOIN collector.ai_results a ON a.event_row_id = t.id
+                    WHERE json_extract(a.result_json, '$.status') = 'processed'
+                    ORDER BY t.id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, max(offset, 0)),
+                )
+            ).fetchall()
+            seen_business = set()
+            for row in proc_rows:
+                envelope = json.loads(row["envelope"])
+                payload = envelope.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                business_id = envelope.get("business_event_id") or payload.get("message_id") or envelope.get("event_id")
+                key = (envelope.get("run_id"), business_id)
+                if key in seen_business:
+                    continue
+                seen_business.add(key)
+                processed.append({
+                    "business_event_id": business_id,
+                    "first_event_id": envelope.get("event_id"),
+                    "processed_at": row["processed_at"],
+                })
+            dup_rows = await (
+                await db.execute(
+                    """
+                    SELECT t.id AS archive_row_id, t.envelope, t.received_at
+                    FROM collector.track_events t
+                    JOIN collector.ai_results a ON a.event_row_id = t.id
+                    WHERE json_extract(a.result_json, '$.idempotent_hit') = 1
+                    ORDER BY t.id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, max(offset, 0)),
+                )
+            ).fetchall()
+            for row in dup_rows:
+                envelope = json.loads(row["envelope"])
+                payload = envelope.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                duplicates.append({
+                    "archive_row_id": row["archive_row_id"],
+                    "event_id": envelope.get("event_id"),
+                    "business_event_id": envelope.get("business_event_id") or payload.get("message_id") or envelope.get("event_id"),
+                    "run_id": envelope.get("run_id"),
+                    "sequence_number": envelope.get("sequence_number"),
+                    "event_time": envelope.get("event_time"),
+                    "pipeline_stage": payload.get("pipeline_stage") or envelope.get("pipeline_stage"),
+                    "created_at": row["received_at"],
+                    "status": "DUPLICATE_IGNORED",
+                })
         stats["unique_processed"] = len(unique)
-    return stats, {"raw_events": raw, "processed_events": processed, "duplicates_blocked": duplicates}
+    return stats, {
+        "raw_events": raw,
+        "processed_events": processed,
+        "duplicates_blocked": duplicates,
+        "limit": limit,
+        "offset": offset if bounded else 0,
+        "has_more": has_more,
+    }

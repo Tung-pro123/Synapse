@@ -11,17 +11,15 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Loader2, Plug, PlugZap, Radio, Search } from 'lucide-react';
+import { Loader2, Plug, PlugZap, Radio } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { formatAction, formatPlatformName, formatTopic } from '@/lib/formatters';
+import { formatPlatformName, formatTopic } from '@/lib/formatters';
 import { useTitleCatalog } from '@/lib/catalog';
 import {
   API_BASE_URL,
-  type ActionType,
   type AnalyticsOverview,
   type DashboardStats,
   type MessageItem,
@@ -29,14 +27,68 @@ import {
   type WSMessage,
 } from '../types';
 import type { DateRange } from './DateRangePicker';
+import AudienceStream from './AudienceStream';
 import ChartTooltip from './ChartTooltip';
-import ExportMenu from './ExportMenu';
-import PlatformLogo from './PlatformLogo';
 import StatCard from './StatCard';
+import WordCloudChart from './WordCloudChart';
+
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+function selectedBounds(dateRange?: DateRange | null): { start: Date; end: Date } | null {
+  if (!dateRange) return null;
+  return {
+    start: new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate()),
+    end: new Date(dateRange.to.getFullYear(), dateRange.to.getMonth(), dateRange.to.getDate(), 23, 59, 59, 999),
+  };
+}
+
+function eventDate(evt: MessageItem): Date | null {
+  const raw = evt.metadata?.created_at || evt.timestamp || evt.created_at;
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function inSelectedWindow(evt: MessageItem, dateRange?: DateRange | null): boolean {
+  const bounds = selectedBounds(dateRange);
+  if (!bounds) return true;
+  const when = eventDate(evt);
+  if (!when) return false;
+  return when >= bounds.start && when <= bounds.end;
+}
+
+function bucketKey(date: Date, grain: 'hour' | 'day'): string {
+  const shifted = new Date(date.getTime() + VN_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  if (grain === 'hour') {
+    const h = String(shifted.getUTCHours()).padStart(2, '0');
+    return `${y}-${m}-${d} ${h}h`;
+  }
+  return `${y}-${m}-${d}`;
+}
+
+function upsertMessages(prev: MessageItem[], incoming: MessageItem[], front: boolean): MessageItem[] {
+  const map = new Map(prev.map((item) => [item.message_id, item]));
+  const order = prev.map((item) => item.message_id);
+  for (const item of incoming) {
+    if (!item.message_id) continue;
+    const existing = map.get(item.message_id);
+    if (existing) {
+      map.set(item.message_id, { ...existing, ...item });
+      continue;
+    }
+    map.set(item.message_id, item);
+    if (front) order.unshift(item.message_id);
+    else order.push(item.message_id);
+  }
+  return order.slice(0, 500).map((id) => map.get(id)!);
+}
 
 interface LiveMetricsProps {
-  lastMessage: WSMessage | null;
-  dateRange?: DateRange;
+  inbox: WSMessage[];
+  dateRange?: DateRange | null;
   onNavigateTab: (tab: 'live' | 'conversations' | 'escalate' | 'logs' | 'demo') => void;
   onStatsChange?: (stats: DashboardStats) => void;
 }
@@ -72,8 +124,8 @@ const EMPTY_STATS: DashboardStats = {
   pending_escalations: 0,
 };
 
-export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onStatsChange }: LiveMetricsProps) {
-  const { resolveFilmTitle, resolveSourceTitle } = useTitleCatalog();
+export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsChange }: LiveMetricsProps) {
+  const { resolveFilmTitle } = useTitleCatalog();
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
   const [wssStatus, setWssStatus] = useState<WssStatus>({
     total_raw_events: 0,
@@ -91,14 +143,14 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const [wssFeedback, setWssFeedback] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
-  const [filterText, setFilterText] = useState('');
-  const [actionFilter, setActionFilter] = useState<'all' | ActionType>('all');
   const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'facebook' | 'tiktok'>('all');
   const [sentimentFilter, setSentimentFilter] = useState<'all' | 'positive' | 'neutral' | 'negative'>('all');
   const [filmFilter, setFilmFilter] = useState('');
   const [episodeFilter, setEpisodeFilter] = useState('');
-  const [timelineMode, setTimelineMode] = useState<'hour' | 'day'>('hour');
+  const [statsLoaded, setStatsLoaded] = useState(false);
   const lastOverviewFetchRef = useRef<number>(0);
+  const seenSocket = useRef(0);
+  const seenIds = useRef(new Set<string>());
 
   const buildDateQs = () => {
     const params = new URLSearchParams();
@@ -111,15 +163,12 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     return params;
   };
 
-  const buildFilterQs = (includeBucket = true) => {
+  const buildFilterQs = (_includeBucket = true) => {
     const params = buildDateQs();
     if (platformFilter !== 'all') params.set('platform', platformFilter);
     if (sentimentFilter !== 'all') params.set('sentiment', sentimentFilter);
-    if (actionFilter !== 'all') params.set('action', actionFilter);
     if (filmFilter.trim()) params.set('film', filmFilter.trim());
     if (episodeFilter.trim()) params.set('episode', episodeFilter.trim());
-    if (filterText.trim()) params.set('q', filterText.trim());
-    if (includeBucket) params.set('bucket', timelineMode);
     return params;
   };
 
@@ -150,19 +199,15 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       try {
         const params = buildDateQs();
         const qs = params.toString() ? `?${params.toString()}` : '';
-        const msgQs = params.toString() ? `?limit=200&${params.toString()}` : '?limit=200';
 
-        const [statsRes, msgRes, wssRes] = await Promise.all([
+        const [statsRes, wssRes] = await Promise.all([
           fetch(`${API_BASE_URL}/api/stats${qs}`),
-          fetch(`${API_BASE_URL}/api/messages${msgQs}`),
           fetch(`${API_BASE_URL}/api/wss/status`),
         ]);
         if (statsRes.ok) {
-          const s = await statsRes.json();
-          setStats(s);
-          onStatsChange?.(s);
+          setStats(await statsRes.json());
+          setStatsLoaded(true);
         }
-        if (msgRes.ok) setMessages(await msgRes.json());
         if (wssRes.ok) {
           const w: WssStatus = await wssRes.json();
           setWssStatus(w);
@@ -182,47 +227,88 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       void fetchOverview();
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [dateRange, platformFilter, sentimentFilter, actionFilter, filmFilter, episodeFilter, filterText, timelineMode]);
+  }, [dateRange, platformFilter, sentimentFilter, filmFilter, episodeFilter]);
 
   useEffect(() => {
-    if (!lastMessage) return;
+    if (statsLoaded) onStatsChange?.(stats);
+  }, [stats, statsLoaded]);
 
-    if (lastMessage.type === 'new_event' && lastMessage.data) {
-      const evt: MessageItem = lastMessage.data;
-      let isDuplicate = false;
-      setMessages((prev) => {
-        isDuplicate = prev.some((item) => item.message_id === evt.message_id);
-        const merged = [evt, ...prev.filter((item) => item.message_id !== evt.message_id)];
-        return merged.slice(0, 200);
+  useEffect(() => {
+    if (inbox.length < seenSocket.current) seenSocket.current = 0;
+    const fresh = inbox.slice(seenSocket.current);
+    seenSocket.current = inbox.length;
+    if (!fresh.length) return;
+
+    const events: MessageItem[] = [];
+    let latestStatus: WssStatus | null = null;
+    let resolved = false;
+    for (const message of fresh) {
+      if (message.type === 'new_event' && message.data && !Array.isArray(message.data)) {
+        const evt = message.data as MessageItem;
+        if (evt.message_id) events.push(evt);
+      } else if (message.type === 'wss_status' && message.data) {
+        latestStatus = message.data as WssStatus;
+      } else if (message.type === 'escalation_resolved') {
+        resolved = true;
+      }
+    }
+
+    const additions = events.filter((evt) => !seenIds.current.has(evt.message_id));
+    for (const evt of events) seenIds.current.add(evt.message_id);
+    const inWindow = additions.filter((evt) => inSelectedWindow(evt, dateRange));
+    if (inWindow.length) {
+      setMessages((prev) => upsertMessages(prev, inWindow, true));
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const grain = prev.timeline_grain === 'hour' ? 'hour' : 'day';
+        const timeline = prev.timeline.map((point) => ({ ...point }));
+        for (const evt of inWindow) {
+          const when = eventDate(evt);
+          const key = when ? bucketKey(when, grain) : 'Không rõ';
+          let slot = timeline.find((point) => point.bucket === key);
+          if (!slot) {
+            slot = { bucket: key, total: 0, replied: 0, escalated: 0 };
+            timeline.push(slot);
+            timeline.sort((a, b) => a.bucket.localeCompare(b.bucket));
+          }
+          slot.total += 1;
+          if (evt.action === 'reply') slot.replied += 1;
+          if (evt.action === 'escalate') slot.escalated += 1;
+        }
+        return { ...prev, timeline, total: prev.total + inWindow.length };
       });
-      if (Date.now() - lastOverviewFetchRef.current >= 5000) {
+      if (Date.now() - lastOverviewFetchRef.current >= 1500) {
         void fetchOverview();
       }
-      if (!isDuplicate) {
-        setStats((prev) => {
-          const next: DashboardStats = {
-            ...prev,
-            total_messages: prev.total_messages + 1,
-            reply_count: prev.reply_count + (evt.action === 'reply' ? 1 : 0),
-            ignore_count: prev.ignore_count + (evt.action === 'ignore' ? 1 : 0),
-            escalate_count: prev.escalate_count + (evt.action === 'escalate' ? 1 : 0),
-            guardrail_blocked: prev.guardrail_blocked + (!evt.guardrail_passed ? 1 : 0),
-            pending_escalations: prev.pending_escalations + (evt.action === 'escalate' ? 1 : 0),
-          };
-          onStatsChange?.(next);
-          return next;
-        });
-      }
-    } else if (lastMessage.type === 'escalation_resolved') {
-      setStats((prev) => {
-        const next = { ...prev, pending_escalations: Math.max(0, prev.pending_escalations - 1) };
-        onStatsChange?.(next);
-        return next;
-      });
-    } else if (lastMessage.type === 'wss_status' && lastMessage.data) {
-      setWssStatus(lastMessage.data);
     }
-  }, [lastMessage]);
+    if (inWindow.length) {
+      setStats((prev) => {
+        const total = prev.total_messages + inWindow.length;
+        const high =
+          (prev.high_confidence_replies ?? 0) +
+          inWindow.filter((evt) => evt.action === 'reply' && (evt.confidence ?? 0) >= 0.8).length;
+        const previous = prev.previous_total;
+        const change =
+          previous != null && previous > 0 ? Math.round(((total - previous) / previous) * 100) : prev.total_change_pct ?? null;
+        return {
+          ...prev,
+          total_messages: total,
+          reply_count: prev.reply_count + inWindow.filter((evt) => evt.action === 'reply').length,
+          high_confidence_replies: high,
+          ignore_count: prev.ignore_count + inWindow.filter((evt) => evt.action === 'ignore').length,
+          escalate_count: prev.escalate_count + inWindow.filter((evt) => evt.action === 'escalate').length,
+          guardrail_blocked: prev.guardrail_blocked + inWindow.filter((evt) => !evt.guardrail_passed).length,
+          pending_escalations:
+            prev.pending_escalations + inWindow.filter((evt) => evt.action === 'escalate').length,
+          total_change_pct: change,
+        };
+      });
+    }
+    if (latestStatus) setWssStatus(latestStatus);
+    if (resolved) {
+      setStats((prev) => ({ ...prev, pending_escalations: Math.max(0, prev.pending_escalations - 1) }));
+    }
+  }, [inbox, dateRange]);
 
   const handleConnectWss = async (e: FormEvent) => {
     e.preventDefault();
@@ -271,9 +357,15 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   };
 
   const total = Math.max(stats.total_messages, 1);
-  const replyPct = Math.round((stats.reply_count / total) * 100);
+  const highReplies = stats.high_confidence_replies ?? 0;
+  const highShare = Math.round((highReplies / total) * 100);
   const ignorePct = Math.round((stats.ignore_count / total) * 100);
   const escalatePct = Math.round((stats.escalate_count / total) * 100);
+  const changePct = stats.total_change_pct;
+  const changeLabel =
+    changePct == null
+      ? undefined
+      : `${changePct > 0 ? '+' : ''}${changePct}%${changePct > 0 ? ' ▲' : changePct < 0 ? ' ▼' : ''}`;
 
   const epFilterMatch = episodeFilter.trim().match(/\d{1,3}/);
   const filteredBase = messages.filter((m) => {
@@ -290,17 +382,6 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       const rawMsg = m.raw_text || m.text || '';
       const msgEp = rawMsg.match(/(?:\btập|\btap|\bep\.?)\s*(\d{1,3})\b/i);
       if (!msgEp || Number(msgEp[1]) !== Number(epFilterMatch[0])) return false;
-    }
-    if (actionFilter !== 'all' && m.action !== actionFilter) return false;
-    if (filterText) {
-      const q = filterText.toLowerCase();
-      return (
-        (m.raw_text || m.text || '').toLowerCase().includes(q) ||
-        formatPlatformName(m.channel).toLowerCase().includes(q) ||
-        formatTopic(m.intent).toLowerCase().includes(q) ||
-        (m.metadata?.film_id || '').toLowerCase().includes(q) ||
-        resolveFilmTitle(m.metadata?.film_id).toLowerCase().includes(q)
-      );
     }
     return true;
   });
@@ -360,30 +441,23 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     }))
     .sort((a, b) => b.value - a.value);
 
+  const timelineGrain: 'hour' | 'day' = overview?.timeline_grain === 'hour' ? 'hour' : 'day';
   const timelineData = overview
     ? overview.timeline
     : Object.values(
-        filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number }>>(
+        filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number; escalated: number }>>(
           (acc, m) => {
-            const ts = String(m.metadata?.created_at || m.created_at || m.timestamp || '');
-            const bucket =
-              timelineMode === 'day'
-                ? ts.length >= 10
-                  ? ts.slice(5, 10)
-                  : 'Hôm nay'
-                : ts.length >= 13
-                  ? ts.slice(5, 13).replace('T', ' ') + 'h'
-                  : 'Hiện tại';
-            if (!acc[bucket]) acc[bucket] = { bucket, total: 0, replied: 0 };
-            acc[bucket].total += 1;
-            if (m.action === 'reply') acc[bucket].replied += 1;
+            const when = eventDate(m);
+            const key = when ? bucketKey(when, timelineGrain) : 'Không rõ';
+            if (!acc[key]) acc[key] = { bucket: key, total: 0, replied: 0, escalated: 0 };
+            acc[key].total += 1;
+            if (m.action === 'reply') acc[key].replied += 1;
+            if (m.action === 'escalate') acc[key].escalated += 1;
             return acc;
           },
           {},
         ),
-      )
-        .reverse()
-        .slice(-24);
+      ).sort((a, b) => a.bucket.localeCompare(b.bucket));
 
   const overviewTotal = overview ? overview.total : filteredBase.length;
   const confBuckets = overview?.response.confidence_buckets ?? { high: 0, medium: 0, low: 0 };
@@ -391,7 +465,6 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const avgConfidencePct = overview ? Math.round(overview.response.avg_confidence * 1000) / 10 : 0;
   const handoffRatePct = overview ? overview.response.handoff_rate : escalatePct;
 
-  const filteredMessages = filteredBase.slice(0, 15);
 
   const trackState = wssStatus.track_status;
   const isConnectedLive = Boolean(wssStatus.connected || (trackState && ['receiving', 'waiting'].includes(trackState.status)));
@@ -497,16 +570,16 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         <StatCard
           label="Tổng tương tác"
           value={stats.total_messages.toLocaleString('vi-VN')}
-          delta={`+${replyPct}% ▲`}
-          tone="positive"
+          delta={changeLabel}
+          tone={changePct == null || changePct === 0 ? 'neutral' : changePct > 0 ? 'positive' : 'negative'}
           subtext={`Phản hồi TB ${stats.avg_latency_ms}ms`}
         />
         <StatCard
           label="Tự động trả lời (≥80%)"
-          value={stats.reply_count.toLocaleString('vi-VN')}
-          delta={`+${replyPct}% ▲`}
-          tone="positive"
-          subtext="trên tổng tương tác"
+          value={highReplies.toLocaleString('vi-VN')}
+          delta={`${highShare}%`}
+          tone="neutral"
+          subtext="phần trăm tổng tương tác trong kỳ"
         />
         <StatCard
           label="Tin rác đã bỏ qua"
@@ -518,9 +591,9 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         <StatCard
           label="Chuyển người hỗ trợ"
           value={stats.escalate_count.toLocaleString('vi-VN')}
-          delta={`${stats.pending_escalations > 0 ? `${stats.pending_escalations} chờ ▼` : '0 chờ ▲'}`}
-          tone={stats.pending_escalations > 0 ? 'negative' : 'positive'}
-          subtext={`${escalatePct}% tổng tương tác`}
+          delta={`${stats.pending_escalations.toLocaleString('vi-VN')} chờ`}
+          tone={stats.pending_escalations > 0 ? 'negative' : 'neutral'}
+          subtext={`${escalatePct}% trong kỳ · số lớn là phiếu trong kỳ, badge là phiếu còn chờ`}
         />
       </div>
 
@@ -576,7 +649,9 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           <div>
             <CardTitle className="text-base font-semibold">Lưu lượng tương tác theo thời gian</CardTitle>
             <CardDescription className="text-xs mt-0.5">
-              Tổng số bình luận tiếp nhận so với lượt AI tự động trả lời
+              {overview?.timeline_grain === 'hour'
+                ? 'Nhóm theo giờ vì kỳ đang chọn không quá 48 giờ. Bình luận mới trong kỳ cộng vào cột mới nhất.'
+                : 'Nhóm theo ngày vì kỳ đang chọn dài hơn 48 giờ. Bình luận mới trong kỳ cộng vào cột mới nhất.'}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
@@ -586,30 +661,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-zinc-800 dark:bg-zinc-200" /> Tự trả lời
             </span>
-            <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setTimelineMode('hour')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  timelineMode === 'hour'
-                    ? 'bg-background text-foreground shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Theo giờ
-              </button>
-              <button
-                type="button"
-                onClick={() => setTimelineMode('day')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  timelineMode === 'day'
-                    ? 'bg-background text-foreground shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Theo ngày
-              </button>
-            </div>
+            <span className="font-medium text-foreground">{overview?.timeline_label || 'Theo ngày'}</span>
           </div>
         </CardHeader>
         <CardContent>
@@ -632,6 +684,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                   axisLine={false}
                   tickLine={false}
                   dy={6}
+                  minTickGap={28}
                 />
                 <YAxis
                   tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
@@ -877,156 +930,17 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         </Card>
       </div>
 
-      {/* Live Events Table */}
-      <Card className="border-border shadow-sm">
-          <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-3 pb-3">
-            <div>
-              <CardTitle className="text-base font-semibold">Luồng tương tác khán giả</CardTitle>
-              <CardDescription className="text-xs">
-                Cập nhật trực tiếp kèm nguồn trích dẫn và độ tin cậy
-              </CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex rounded-md border border-border bg-muted/40 p-0.5">
-                {(
-                  [
-                    { id: 'all', label: 'Tất cả' },
-                    { id: 'reply', label: 'Tự trả lời' },
-                    { id: 'ignore', label: 'Bỏ qua' },
-                    { id: 'escalate', label: 'Chờ hỗ trợ' },
-                  ] as const
-                ).map((act) => (
-                  <button
-                    key={act.id}
-                    type="button"
-                    onClick={() => setActionFilter(act.id)}
-                    className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                      actionFilter === act.id
-                        ? 'bg-background text-foreground shadow-sm'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    {act.label}
-                  </button>
-                ))}
-              </div>
-              <div className="relative w-40">
-                <Search className="absolute left-2.5 top-2 text-muted-foreground" size={13} />
-                <Input
-                  value={filterText}
-                  onChange={(e) => setFilterText(e.target.value)}
-                  placeholder="Tìm kiếm..."
-                  className="h-8 pl-7 text-xs"
-                />
-              </div>
-              <ExportMenu
-                filenamePrefix="lumaplay-events"
-                label="Xuất báo cáo"
-                serverUrl={(fmt) =>
-                  `${API_BASE_URL}/api/reports/export?format=${fmt}&report=messages&${buildFilterQs(false).toString()}`
-                }
-                getRows={() =>
-                  filteredMessages.map((m) => ({
-                    message_id: m.message_id,
-                    platform: formatPlatformName(m.channel),
-                    created_at: m.metadata?.created_at || m.created_at || '',
-                    film_id: m.metadata?.film_id || '',
-                    topic: formatTopic(m.intent),
-                    content: m.raw_text || m.text || '',
-                    sources: m.rag_sources.join(', '),
-                    confidence: m.confidence,
-                    action: formatAction(m.action),
-                  }))
-                }
-              />
-              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => onNavigateTab('conversations')}>
-                Hội thoại <ArrowRight size={13} className="ml-1" />
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="text-xs">Kênh &amp; Thời điểm</TableHead>
-                  <TableHead className="text-xs">Câu hỏi &amp; Chủ đề</TableHead>
-                  <TableHead className="text-xs">Nguồn</TableHead>
-                  <TableHead className="text-xs">Tin cậy</TableHead>
-                  <TableHead className="text-xs">Xử lý</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredMessages.map((m) => {
-                  const confPct = Math.round((m.confidence || 0) * 100);
-                  return (
-                    <TableRow key={m.message_id}>
-                      <TableCell className="text-xs whitespace-nowrap">
-                        <div className="flex items-center gap-2">
-                          <PlatformLogo channel={m.channel} size="sm" />
-                          <div>
-                            <div className="font-medium text-foreground">{formatPlatformName(m.channel)}</div>
-                            <div className="text-[10px] font-mono text-muted-foreground">
-                              {(m.metadata?.created_at || m.created_at || '').slice(0, 19).replace('T', ' ')}
-                            </div>
-                          </div>
-                        </div>
-                      </TableCell>
-                      <TableCell className="max-w-xs">
-                        <p className="text-xs font-medium truncate">{m.raw_text || m.text}</p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {formatTopic(m.intent)}
-                          {m.metadata?.film_id ? ` • ${resolveFilmTitle(m.metadata.film_id)}` : ''}
-                        </p>
-                      </TableCell>
-                      <TableCell className="text-[11px] text-blue-600 dark:text-blue-400">
-                        <div>
-                          {m.rag_sources.length > 0
-                            ? m.rag_sources.map((src) => resolveSourceTitle(src)).join(', ')
-                            : '—'}
-                        </div>
-                        {m.track?.transport?.mode === 'kafka' && (
-                          <div className="text-[10px] text-muted-foreground">
-                            Kafka P{m.track.transport.partition}·#{m.track.transport.offset}
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <span
-                          className={`font-mono text-xs font-semibold ${
-                            confPct >= 80 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                          }`}
-                        >
-                          {confPct}%
-                        </span>
-                      </TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              m.action === 'reply'
-                                ? 'bg-emerald-500'
-                                : m.action === 'escalate'
-                                  ? 'bg-amber-500'
-                                  : 'bg-zinc-400'
-                            }`}
-                          />
-                          {formatAction(m.action)}
-                        </span>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-                {filteredMessages.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={5} className="py-8 text-center text-xs text-muted-foreground">
-                      Chưa có tương tác nào khớp bộ lọc.
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
+      <WordCloudChart dateRange={dateRange} inbox={inbox} />
+
+      <AudienceStream
+        inbox={inbox}
+        dateRange={dateRange}
+        onNavigateTab={onNavigateTab}
+        platformFilter={platformFilter}
+        sentimentFilter={sentimentFilter}
+        filmFilter={filmFilter}
+        episodeFilter={episodeFilter}
+      />
     </div>
   );
 }

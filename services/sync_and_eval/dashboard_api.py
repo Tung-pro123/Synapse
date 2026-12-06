@@ -15,6 +15,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -726,11 +727,14 @@ async def disconnect_wss_stream() -> dict[str, Any]:
 
 
 @app.get("/api/wss/logs")
-async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-    """Return raw WSS events, processed business events, and blocked duplicates."""
+async def get_wss_logs(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Return one page of raw WSS events. The first paint never reads the whole table."""
     source = _track_archive_path()
     if source is not None:
-        _, logs = await archive_logs(source, limit)
+        _, logs = await archive_logs(source, limit, offset=offset, bounded=True)
         return logs
 
     async with get_db() as db:
@@ -740,10 +744,10 @@ async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str
                 SELECT event_id, run_id, sequence_number, business_event_id,
                        event_time, pipeline_stage, status, created_at
                 FROM raw_wss_events
-                ORDER BY created_at DESC
-                LIMIT ?
+                ORDER BY rowid DESC
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit + 1, offset),
             )
         ).fetchall()
 
@@ -752,10 +756,10 @@ async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str
                 """
                 SELECT business_event_id, first_event_id, processed_at
                 FROM processed_business_events
-                ORDER BY processed_at DESC
-                LIMIT ?
+                ORDER BY rowid DESC
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit + 1, offset),
             )
         ).fetchall()
 
@@ -765,17 +769,21 @@ async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str
                 SELECT event_id, sequence_number, business_event_id, pipeline_stage, created_at
                 FROM raw_wss_events
                 WHERE status = 'DUPLICATE_IGNORED'
-                ORDER BY created_at DESC
-                LIMIT ?
+                ORDER BY rowid DESC
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit + 1, offset),
             )
         ).fetchall()
 
+    has_more = len(raw_rows) > limit or len(proc_rows) > limit or len(dup_rows) > limit
     return {
-        "raw_events": [dict(r) for r in raw_rows],
-        "processed_events": [dict(r) for r in proc_rows],
-        "duplicates_blocked": [dict(r) for r in dup_rows],
+        "raw_events": [dict(r) for r in raw_rows[:limit]],
+        "processed_events": [dict(r) for r in proc_rows[:limit]],
+        "duplicates_blocked": [dict(r) for r in dup_rows[:limit]],
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
     }
 
 
@@ -1278,40 +1286,169 @@ async def validate_dataset_integrity() -> dict[str, Any]:
     return {"checks": checks, "total_issues": sum(c["issues"] for c in checks)}
 
 
-@app.get("/api/analytics/trends")
-async def get_film_sentiment_trends() -> dict[str, Any]:
-    """Aggregate favorite films, positive comment trends, and sentiment distribution from SQLite."""
-    async with get_db() as db:
-        film_rows = await (
-            await db.execute("SELECT film_id, title, genre FROM kb_films")
-        ).fetchall()
-        film_lookup = {
-            str(r["film_id"]).upper(): {"title": r["title"] or r["film_id"], "genre": r["genre"] or "Phim"}
-            for r in film_rows
-            if r["film_id"]
-        }
+def _message_moment(metadata_json: str, created_at: str) -> tuple[datetime | None, str]:
+    """Prefer the business timestamp stored on the event over the row insert time."""
+    try:
+        meta = json.loads(metadata_json or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    raw = str(meta.get("created_at") or created_at or "").strip()
+    return parse_iso_datetime(raw), raw
 
+
+_TOPIC_LABELS: dict[str, str] = {
+    "order_inquiry": "Hỏi đơn hàng",
+    "order_status_inquiry": "Hỏi tình trạng đơn",
+    "complaint_refund": "Khiếu nại hoàn tiền",
+    "refund_complaint": "Khiếu nại hoàn trả",
+    "refund_review": "Xét duyệt hoàn tiền",
+    "refund": "Hoàn tiền",
+    "complaint": "Khiếu nại",
+    "policy_warranty": "Chính sách bảo hành",
+    "spam": "Tin rác",
+    "tin_rác": "Tin rác",
+    "tin_rac": "Tin rác",
+    "spam_or_noise": "Tin nhiễu",
+    "human_support": "Cần người hỗ trợ",
+    "human_support_reply": "Hỗ trợ trực tiếp",
+    "schedule": "Tra cứu lịch",
+    "schedule_lookup": "Hỏi lịch chiếu",
+    "schedule_inquiry": "Hỏi lịch phát sóng",
+    "release_schedule": "Lịch phát sóng",
+    "technical_issue": "Lỗi kỹ thuật",
+    "technical_support": "Hỗ trợ kỹ thuật",
+    "subscription": "Gói đăng ký",
+    "pricing": "Giá gói cước",
+    "pricing_inquiry": "Hỏi giá gói",
+    "billing": "Hóa đơn và gói cước",
+    "payment": "Thanh toán",
+    "promotion": "Khuyến mãi",
+    "promo": "Mã ưu đãi",
+    "promo_inquiry": "Hỏi khuyến mãi",
+    "episode_availability": "Tình trạng tập phim",
+    "episode_info": "Thông tin tập phim",
+    "subtitle_issue": "Phụ đề và âm thanh",
+    "account_issue": "Tài khoản và đăng nhập",
+    "feedback": "Góp ý phản hồi",
+    "knowledge_inquiry": "Thông tin nền tảng",
+    "clarification": "Cần hỏi lại",
+    "general": "Nội dung chung",
+    "general_inquiry": "Câu hỏi chung",
+    "general_question": "Câu hỏi tổng quát",
+    "content_request": "Yêu cầu nội dung",
+    "spoiler": "Tiết lộ nội dung",
+    "legal": "Vấn đề pháp lý",
+    "legal_escalation": "Chuyển xử lý pháp lý",
+    "security": "Cảnh báo bảo mật",
+    "security_escalation": "Chuyển xử lý bảo mật",
+    "film_info": "Hỏi thông tin phim",
+    "film_information": "Thông tin phim",
+    "qa": "Hỏi đáp thường gặp",
+    "qa_inquiry": "Câu hỏi nền tảng",
+    "out_of_scope_ranking": "Xếp hạng ngoài phạm vi",
+    "out_of_scope_inquiry": "Ngoài phạm vi hỗ trợ",
+    "other": "Khác",
+    "unknown": "Chưa xác định",
+    "lumaplay_pending_ai": "Đang chờ xử lý",
+}
+
+
+def _topic_label(intent: str | None) -> str:
+    """Vietnamese display label. Same rules as the dashboard formatter; does not touch stored intents."""
+    raw = (intent or "").strip()
+    if not raw:
+        return "Câu hỏi chung"
+    key = re.sub(r"[\s-]+", "_", raw.casefold())
+    return _TOPIC_LABELS.get(key) or raw.replace("_", " ")
+
+
+def _empty_day(bucket: str) -> dict[str, Any]:
+    return {"bucket": bucket, "positive": 0, "neutral": 0, "negative": 0, "total": 0}
+
+
+def _trend_split(moments: list[datetime]) -> datetime | None:
+    """Pick a cut that still has comments on both sides.
+
+    A last-7-days cut is used when the week before it also has comments. The calendar
+    midpoint of a span that includes a long empty gap puts the cut in the gap and
+    flattens film movement, so that case falls back to the median comment time.
+    """
+    if len(moments) < 2:
+        return None
+    latest = max(moments)
+    recent_start = latest - timedelta(days=7)
+    prior_start = recent_start - timedelta(days=7)
+    recent_n = sum(1 for moment in moments if moment >= recent_start)
+    prior_n = sum(1 for moment in moments if prior_start <= moment < recent_start)
+    if recent_n > 0 and prior_n > 0:
+        return recent_start
+    ordered = sorted(moments)
+    return ordered[len(ordered) // 2]
+
+
+@app.get("/api/analytics/trends")
+async def get_film_sentiment_trends(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Day-by-day comment movement from stored comment timestamps, not ingest time."""
+    start_dt, end_dt = _window_bounds(start_date, end_date)
+    async with get_db() as db:
+        film_rows = await (await db.execute("SELECT film_id, title, genre FROM kb_films")).fetchall()
+        catalog = {
+            "kb_films": int((await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_films")).fetchone())["cnt"]),
+            "kb_episodes": int((await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_episodes")).fetchone())["cnt"]),
+            "kb_schedule_history": int(
+                (await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_schedule_history")).fetchone())["cnt"]
+            ),
+            "kb_knowledge": int((await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_knowledge")).fetchone())["cnt"]),
+        }
         msg_rows = await (
             await db.execute(
                 """
                 SELECT m.message_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
-                       a.sentiment, a.intent, a.action
+                       a.sentiment, a.intent
                 FROM messages m
                 JOIN ai_results a ON m.message_id = a.message_id
                 WHERE a.intent != 'human_support_reply'
-                ORDER BY m.rowid DESC
-                LIMIT 2000
                 """
             )
         ).fetchall()
 
+    film_lookup = {
+        str(r["film_id"]).upper(): {"title": r["title"] or r["film_id"], "genre": r["genre"] or "Phim"}
+        for r in film_rows
+        if r["film_id"]
+    }
+
+    parsed: list[tuple[Any, datetime | None, str]] = []
+    moments: list[datetime] = []
+    for row in msg_rows:
+        moment, raw_ts = _message_moment(row["metadata_json"], row["created_at"])
+        if not _in_window(moment, start_dt, end_dt):
+            continue
+        parsed.append((row, moment, raw_ts))
+        if moment is not None:
+            moments.append(moment)
+
+    if start_dt is not None or end_dt is not None:
+        window_start = start_dt or (min(moments) if moments else None)
+        window_end = end_dt or (max(moments) if moments else None)
+    else:
+        window_start = min(moments) if moments else None
+        window_end = max(moments) if moments else None
+    split_at = _trend_split(moments)
+
     pos_total = neu_total = neg_total = 0
     film_stats: dict[str, dict[str, Any]] = {}
-    timeline_buckets: dict[str, dict[str, Any]] = {}
-    positive_highlights: list[dict[str, Any]] = []
+    day_buckets: dict[str, dict[str, Any]] = {}
+    topic_counts: dict[str, int] = {}
+    highlights: list[tuple[datetime, dict[str, Any]]] = []
 
-    for r in msg_rows:
-        sent = str(r["sentiment"] or "neutral").lower()
+    for row, moment, raw_ts in parsed:
+        sent = str(row["sentiment"] or "neutral").lower()
+        if sent not in {"positive", "negative"}:
+            sent = "neutral"
         if sent == "positive":
             pos_total += 1
         elif sent == "negative":
@@ -1319,85 +1456,254 @@ async def get_film_sentiment_trends() -> dict[str, Any]:
         else:
             neu_total += 1
 
-        meta = json.loads(r["metadata_json"] or "{}")
-        fid = str(meta.get("film_id") or "").strip().upper()
-        ts = str(meta.get("created_at") or r["created_at"] or "")
-        bucket = ts[:13].replace("T", " ") + "h" if len(ts) >= 13 else "Hiện tại"
+        label = _topic_label(str(row["intent"] or ""))
+        topic_counts[label] = topic_counts.get(label, 0) + 1
 
-        if bucket not in timeline_buckets:
-            timeline_buckets[bucket] = {"bucket": bucket, "positive": 0, "neutral": 0, "negative": 0, "total": 0}
-        timeline_buckets[bucket]["total"] += 1
-        if sent == "positive":
-            timeline_buckets[bucket]["positive"] += 1
-        elif sent == "negative":
-            timeline_buckets[bucket]["negative"] += 1
+        if moment is None:
+            bucket = "Không rõ"
         else:
-            timeline_buckets[bucket]["neutral"] += 1
+            bucket = moment.astimezone(VN_TZ).strftime("%Y-%m-%d")
+        slot = day_buckets.get(bucket)
+        if slot is None:
+            slot = _empty_day(bucket)
+            day_buckets[bucket] = slot
+        slot["total"] += 1
+        slot[sent] += 1
 
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        fid = str(meta.get("film_id") or "").strip().upper()
         if fid:
-            if fid not in film_stats:
-                f_info = film_lookup.get(fid, {"title": f"Phim {fid}", "genre": "LumaPlay"})
-                film_stats[fid] = {
+            item = film_stats.get(fid)
+            if item is None:
+                info = film_lookup.get(fid, {"title": fid, "genre": "Phim"})
+                item = {
                     "film_id": fid,
-                    "title": f_info["title"],
-                    "genre": f_info["genre"],
+                    "title": info["title"],
+                    "genre": info["genre"],
                     "total": 0,
                     "positive": 0,
                     "neutral": 0,
                     "negative": 0,
+                    "earlier": 0,
+                    "recent": 0,
                 }
-            film_stats[fid]["total"] += 1
-            if sent == "positive":
-                film_stats[fid]["positive"] += 1
-            elif sent == "negative":
-                film_stats[fid]["negative"] += 1
-            else:
-                film_stats[fid]["neutral"] += 1
+                film_stats[fid] = item
+            item["total"] += 1
+            item[sent] += 1
+            if moment is not None and split_at is not None:
+                item["recent" if moment >= split_at else "earlier"] += 1
 
-        if sent == "positive" and len(positive_highlights) < 8 and (r["raw_text"] or "").strip():
-            f_title = film_lookup.get(fid, {}).get("title") if fid else "LumaPlay chung"
-            positive_highlights.append({
-                "message_id": r["message_id"],
-                "film_id": fid or "CHUNG",
-                "film_title": f_title or fid,
-                "platform": r["channel"] or "youtube",
-                "text": mask_pii((r["raw_text"] or "").strip()),
-                "created_at": ts,
-            })
+        if sent == "positive" and (row["raw_text"] or "").strip():
+            title = film_lookup.get(fid, {}).get("title") if fid else "Không gắn phim"
+            highlights.append((
+                moment or datetime.min.replace(tzinfo=VN_TZ),
+                {
+                    "message_id": row["message_id"],
+                    "film_id": fid or "CHUNG",
+                    "film_title": title or fid or "Không gắn phim",
+                    "platform": row["channel"] or "",
+                    "text": mask_pii((row["raw_text"] or "").strip()),
+                    "created_at": raw_ts,
+                },
+            ))
 
-    total_all = max(pos_total + neu_total + neg_total, 1)
-    overall_positive_rate = round((pos_total / total_all) * 100, 1)
+    if window_start is not None and window_end is not None:
+        day = window_start.astimezone(VN_TZ).date()
+        last_day = window_end.astimezone(VN_TZ).date()
+        while day <= last_day:
+            key = day.isoformat()
+            day_buckets.setdefault(key, _empty_day(key))
+            day += timedelta(days=1)
 
+    total_all = pos_total + neu_total + neg_total
+    overall_positive_rate = round((pos_total / total_all) * 100, 1) if total_all else 0.0
     ranked_films = []
+    moves = []
     for item in film_stats.values():
-        pos_rate = round((item["positive"] / max(item["total"], 1)) * 100, 1)
+        pos_rate = round((item["positive"] / item["total"]) * 100, 1) if item["total"] else 0.0
         ranked_films.append({
-            **item,
+            "film_id": item["film_id"],
+            "title": item["title"],
+            "genre": item["genre"],
+            "total": item["total"],
+            "positive": item["positive"],
+            "neutral": item["neutral"],
+            "negative": item["negative"],
             "positive_rate": pos_rate,
             "benchmark_diff": round(pos_rate - overall_positive_rate, 1),
         })
-    ranked_films.sort(key=lambda x: (x["positive"], x["total"]), reverse=True)
+        delta = item["recent"] - item["earlier"]
+        if delta != 0 and split_at is not None:
+            moves.append({
+                "film_id": item["film_id"],
+                "title": item["title"],
+                "genre": item["genre"],
+                "earlier": item["earlier"],
+                "recent": item["recent"],
+                "delta": delta,
+            })
+    ranked_films.sort(key=lambda film: (film["positive"], film["total"]), reverse=True)
     top_films = ranked_films[:6]
+    rising = sorted((move for move in moves if move["delta"] > 0), key=lambda move: (move["delta"], move["recent"]), reverse=True)[:6]
+    falling = sorted((move for move in moves if move["delta"] < 0), key=lambda move: (move["delta"], -move["earlier"]))[:6]
+    merged_topics: dict[str, int] = {}
+    for label, count in topic_counts.items():
+        key = unicodedata.normalize("NFC", label)
+        merged_topics[key] = merged_topics.get(key, 0) + count
+    topics = [
+        {"topic": label, "count": count, "source": "ai_results.intent"}
+        for label, count in sorted(merged_topics.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    timeline = sorted(day_buckets.values(), key=lambda point: (point["bucket"] == "Không rõ", point["bucket"]))
+    highlights.sort(key=lambda pair: pair[0], reverse=True)
 
-    timeline = sorted(timeline_buckets.values(), key=lambda x: x["bucket"])[-16:]
+    def _iso(value: datetime | None) -> str:
+        return value.isoformat(timespec="seconds") if value is not None else ""
 
     return {
         "summary": {
-            "total_analyzed": pos_total + neu_total + neg_total,
-            "total_film_mentions": sum(f["total"] for f in film_stats.values()),
+            "total_analyzed": total_all,
+            "total_film_mentions": sum(film["total"] for film in film_stats.values()),
             "positive_count": pos_total,
             "neutral_count": neu_total,
             "negative_count": neg_total,
             "positive_rate": overall_positive_rate,
             "top_film": top_films[0] if top_films else None,
         },
+        "evaluation": {
+            "window_start": _iso(window_start),
+            "window_end": _iso(window_end),
+            "split_at": _iso(split_at),
+            "sources": ["messages", "ai_results", "kb_films", "kb_episodes", "kb_schedule_history", "kb_knowledge"],
+            "counts": {
+                "messages_analyzed": total_all,
+                "film_mentions": sum(film["total"] for film in film_stats.values()),
+                **catalog,
+            },
+        },
         "timeline": timeline,
         "top_films": top_films,
-        "positive_highlights": positive_highlights,
+        "rising": rising,
+        "falling": falling,
+        "topics": topics,
+        "positive_highlights": [item for _, item in highlights[:8]],
+    }
+
+
+_WORDCLOUD_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_WORDCLOUD_LIMIT = 80
+_WORDCLOUD_STOPWORDS = frozenset(
+    {
+        "và", "của", "các", "cho", "là", "một", "những", "được", "trong", "có", "không",
+        "với", "này", "đó", "để", "về", "từ", "khi", "đã", "sẽ", "cũng", "như", "thì",
+        "mà", "ở", "trên", "ra", "vào", "lại", "hơn", "rất", "quá", "hoặc", "nếu",
+        "vì", "nên", "đến", "tới", "theo", "sau", "trước", "giữa", "bằng", "do", "bị",
+        "phải", "còn", "chỉ", "đang", "nữa", "rồi", "nhé", "nha", "ơi", "ừ", "đi",
+        "em", "anh", "chị", "mình", "bạn", "tôi", "chúng", "ta", "cái", "gì", "đây",
+        "kia", "nào", "sao", "mấy", "ấy", "ok", "ạ",
+        "the", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are",
+        "was", "were", "be", "this", "that", "it", "as", "at", "by", "from", "not",
+        "but", "if", "so", "than", "too", "very", "can", "just", "you", "we", "they",
+        "he", "she", "me", "my", "your", "our", "http", "https", "www", "com",
+    }
+)
+
+
+def _wordcloud_tokens(text: str) -> list[str]:
+    folded = unicodedata.normalize("NFC", text or "").casefold()
+    return [
+        token
+        for token in _WORDCLOUD_TOKEN_RE.findall(folded)
+        if len(token) >= 2 and token not in _WORDCLOUD_STOPWORDS
+    ]
+
+
+@app.get("/api/analytics/wordcloud")
+async def get_received_wordcloud(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Count words in stored viewer comments. Dates filter the comment clock, not staff replies."""
+    start_dt, end_dt = _window_bounds(start_date, end_date)
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT m.raw_text, m.metadata_json, m.created_at
+                FROM messages m
+                LEFT JOIN ai_results a ON m.message_id = a.message_id
+                WHERE trim(m.raw_text) != ''
+                  AND (a.intent IS NULL OR a.intent != 'human_support_reply')
+                """
+            )
+        ).fetchall()
+    counts: dict[str, int] = {}
+    token_total = 0
+    kept = 0
+    for row in rows:
+        moment, _ = _message_moment(row["metadata_json"], row["created_at"])
+        if not _in_window(moment, start_dt, end_dt):
+            continue
+        kept += 1
+        for token in _wordcloud_tokens(row["raw_text"] or ""):
+            counts[token] = counts.get(token, 0) + 1
+            token_total += 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:_WORDCLOUD_LIMIT]
+    return {
+        "words": [{"text": text, "count": count} for text, count in ranked],
+        "message_count": kept,
+        "token_count": token_total,
+        "start_date": start_date,
+        "end_date": end_date,
     }
 
 
 _EPISODE_EXTRACT_RE = re.compile(r"(?:\btập|\btap|\bep\.?)\s*(\d{1,3})\b", re.IGNORECASE | re.UNICODE)
+_STREAM_ACTIONS = ("reply", "ignore", "escalate")
+
+
+def _stream_search_hit(
+    needle: str,
+    *,
+    raw_text: str,
+    masked_text: str,
+    message_id: str,
+    conversation_id: str,
+    film_id: str,
+    film_title: str,
+) -> bool:
+    """Match the audience-stream search: message text, ids, and film title when known."""
+    if not needle:
+        return True
+    hay = " ".join(
+        part
+        for part in (raw_text, masked_text, message_id, conversation_id, film_id, film_title)
+        if part
+    ).lower()
+    return needle in hay
+
+
+def _audience_action_match(
+    action: str | None,
+    confidence: float | None,
+    escalation_status: str | None,
+    action_filter: str | None,
+) -> bool:
+    """Audience-stream actions. Reply matches the ≥80% card. Escalate matches pending tickets."""
+    wanted = (action_filter or "").strip().lower()
+    if wanted in {"", "all"}:
+        return True
+    act = (action or "").strip().lower()
+    if wanted == "reply":
+        return act == "reply" and float(confidence or 0) >= 0.8
+    if wanted == "ignore":
+        return act == "ignore"
+    if wanted == "escalate":
+        return act == "escalate" and (escalation_status or "").strip().lower() == "pending"
+    return wanted in _STREAM_ACTIONS and act == wanted
 
 
 async def _fetch_filtered_rows(
@@ -1409,16 +1715,15 @@ async def _fetch_filtered_rows(
     film: str | None = None,
     episode: str | None = None,
     q: str | None = None,
+    *,
+    exclude_staff_replies: bool = True,
+    min_confidence: float | None = None,
+    pending_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Query all processed social messages + AI results matching Module 01 filters."""
-    clauses: list[str] = ["a.intent != 'human_support_reply'"]
+    clauses: list[str] = ["a.intent != 'human_support_reply'"] if exclude_staff_replies else ["1 = 1"]
     params: list[Any] = []
-    if start_date:
-        clauses.append("a.created_at >= ?")
-        params.append(start_date)
-    if end_date:
-        clauses.append("a.created_at <= ?")
-        params.append(end_date)
+    start_dt, end_dt = _window_bounds(start_date, end_date)
     if platform and platform.strip().lower() not in {"", "all"}:
         clauses.append("LOWER(m.channel) LIKE ?")
         params.append(f"%{platform.strip().lower()}%")
@@ -1452,6 +1757,12 @@ async def _fetch_filtered_rows(
                 tuple(params),
             )
         ).fetchall()
+        pending_ids: set[str] = set()
+        if pending_only:
+            pending_rows = await (
+                await db.execute("SELECT message_id FROM escalations WHERE status = 'pending'")
+            ).fetchall()
+            pending_ids = {str(row["message_id"]) for row in pending_rows if row["message_id"]}
 
     film_needle = (film or "").strip().lower()
     q_needle = (q or "").strip().lower()
@@ -1475,13 +1786,27 @@ async def _fetch_filtered_rows(
             continue
 
         masked_text = mask_pii(raw_original)
-        if q_needle:
-            hay = f"{masked_text} {r['channel']} {r['intent']} {fid} {ftitle}".lower()
-            if q_needle not in hay:
-                continue
+        if not _stream_search_hit(
+            q_needle,
+            raw_text=raw_original,
+            masked_text=masked_text,
+            message_id=str(r["message_id"] or ""),
+            conversation_id=str(r["conversation_id"] or ""),
+            film_id=fid,
+            film_title=ftitle,
+        ):
+            continue
 
         sources = json.loads(r["rag_sources"] or "[]")
         ts = str(meta.get("created_at") or r["created_at"] or "")
+        if not _in_window(parse_iso_datetime(ts), start_dt, end_dt):
+            continue
+        if min_confidence is not None and float(r["confidence"] or 0) < float(min_confidence):
+            continue
+        if pending_only and (
+            str(r["action"] or "").strip().lower() != "escalate" or str(r["message_id"]) not in pending_ids
+        ):
+            continue
         filtered.append({
             "message_id": r["message_id"],
             "conversation_id": r["conversation_id"],
@@ -1536,6 +1861,7 @@ async def get_analytics_overview(
     episode_counts: dict[tuple[str, int], dict[str, Any]] = {}
     conf_sum = 0.0
     lat_sum = 0.0
+    grain = _choose_grain(start_date, end_date)
 
     for item in rows:
         plat = item["platform"]
@@ -1561,11 +1887,8 @@ async def get_analytics_overview(
 
         lat_sum += item["latency_ms"]
 
-        ts = item["created_at"]
-        if bucket == "day":
-            bkey = ts[:10] if len(ts) >= 10 else "Hôm nay"
-        else:
-            bkey = (ts[5:13].replace("T", " ") + "h") if len(ts) >= 13 else "Hiện tại"
+        moment = parse_iso_datetime(item["created_at"])
+        bkey = _bucket_key(moment, grain) if moment is not None else "Không rõ"
         if bkey not in timeline_map:
             timeline_map[bkey] = {"bucket": bkey, "total": 0, "replied": 0, "escalated": 0}
         timeline_map[bkey]["total"] += 1
@@ -1598,8 +1921,10 @@ async def get_analytics_overview(
     esc_n = by_action.get("escalate", 0)
     ign_n = by_action.get("ignore", 0)
 
-    timeline = sorted(timeline_map.values(), key=lambda x: x["bucket"])
-    timeline = timeline[-30:] if bucket == "day" else timeline[-24:]
+    if grain == "day":
+        _fill_day_buckets(timeline_map, *_window_bounds(start_date, end_date))
+    timeline = sorted(timeline_map.values(), key=lambda x: (x["bucket"] == "Không rõ", x["bucket"]))
+    support_tickets, support_pending = await _escalation_window_counts(start_date, end_date)
 
     return {
         "total": total,
@@ -1617,6 +1942,12 @@ async def get_analytics_overview(
             "avg_latency_ms": round(lat_sum / denom, 1) if total > 0 else 0.0,
         },
         "timeline": timeline,
+        "timeline_grain": grain,
+        "timeline_label": "Theo ngày" if grain == "day" else "Theo giờ",
+        "support": {
+            "escalations": support_tickets,
+            "pending": support_pending,
+        },
         "by_film": sorted(film_counts.values(), key=lambda x: x["total"], reverse=True)[:10],
         "by_episode": sorted(episode_counts.values(), key=lambda x: x["total"], reverse=True)[:10],
     }
@@ -1634,6 +1965,9 @@ async def export_analytics_report(
     film: str | None = Query(default=None),
     episode: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    min_confidence: float | None = Query(default=None),
+    pending_only: bool = Query(default=False),
+    exclude_staff_replies: bool = Query(default=False),
 ) -> StreamingResponse:
     """Export all matching Module 01 analytics/messages to UTF-8 BOM CSV or multi-sheet XLSX."""
     if report == "trends":
@@ -1666,6 +2000,9 @@ async def export_analytics_report(
             film=film,
             episode=episode,
             q=q,
+            exclude_staff_replies=exclude_staff_replies,
+            min_confidence=min_confidence,
+            pending_only=pending_only,
         )
         total = len(rows)
         reply_n = sum(1 for r in rows if r["action"] == "reply")
@@ -2135,6 +2472,107 @@ async def send_chat_message(body: ChatSendRequest) -> dict[str, Any]:
     return await ingest_event(admin_event, infer_delivery=False)
 
 
+def _window_bounds(start_date: str | None, end_date: str | None) -> tuple[datetime | None, datetime | None]:
+    """Parse the dashboard picker into timezone-aware bounds. Comment time is compared to these."""
+    return (
+        parse_iso_datetime(start_date) if start_date else None,
+        parse_iso_datetime(end_date) if end_date else None,
+    )
+
+
+def _in_window(
+    moment: datetime | None,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    end_exclusive: bool = False,
+) -> bool:
+    if start is None and end is None:
+        return True
+    if moment is None:
+        return False
+    if start is not None and moment < start:
+        return False
+    if end is not None and (moment >= end if end_exclusive else moment > end):
+        return False
+    return True
+
+
+def _previous_bounds(
+    start: datetime | None, end: datetime | None
+) -> tuple[datetime | None, datetime | None]:
+    """Equal-length window immediately before ``start``. The shared edge belongs to the current window."""
+    if start is None or end is None or end < start:
+        return None, None
+    span = end - start
+    if span.total_seconds() <= 0:
+        return None, None
+    return start - span, start
+
+
+def _choose_grain(start_date: str | None, end_date: str | None) -> str:
+    """Day buckets when the selected window is longer than 48 hours. Hour buckets otherwise."""
+    start, end = _window_bounds(start_date, end_date)
+    if start is not None and end is not None and (end - start) <= timedelta(hours=48):
+        return "hour"
+    return "day"
+
+
+def _bucket_key(moment: datetime, grain: str) -> str:
+    local = moment.astimezone(VN_TZ)
+    if grain == "hour":
+        return local.strftime("%Y-%m-%d %Hh")
+    return local.strftime("%Y-%m-%d")
+
+
+def _fill_day_buckets(
+    timeline_map: dict[str, dict[str, Any]],
+    start: datetime | None,
+    end: datetime | None,
+) -> None:
+    """Draw every calendar day in the selected window so an empty hour series cannot hide the mass."""
+    if start is None or end is None:
+        return
+    day = start.astimezone(VN_TZ).date()
+    last = end.astimezone(VN_TZ).date()
+    if (last - day).days > 400:
+        return
+    while day <= last:
+        key = day.isoformat()
+        timeline_map.setdefault(key, {"bucket": key, "total": 0, "replied": 0, "escalated": 0})
+        day += timedelta(days=1)
+
+
+def _change_pct(current: int, previous: int | None) -> int | None:
+    if previous is None or previous <= 0:
+        return None
+    return round((current - previous) / previous * 100)
+
+
+async def _escalation_window_counts(start_date: str | None, end_date: str | None) -> tuple[int, int]:
+    """Escalation tickets in the comment-time window, and how many of those are still pending."""
+    start, end = _window_bounds(start_date, end_date)
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT e.status, m.metadata_json, m.created_at AS msg_at
+                FROM escalations e
+                JOIN messages m ON e.message_id = m.message_id
+                """
+            )
+        ).fetchall()
+    tickets = pending = 0
+    for row in rows:
+        moment, _ = _message_moment(row["metadata_json"], row["msg_at"])
+        if not _in_window(moment, start, end):
+            continue
+        tickets += 1
+        if row["status"] == "pending":
+            pending += 1
+    return tickets, pending
+
+
 def _build_date_clause(column: str, start_date: str | None, end_date: str | None) -> tuple[str, list[str]]:
     """Build parameterized SQL date range filter clauses."""
     clauses: list[str] = []
@@ -2154,34 +2592,52 @@ async def get_stats(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Return aggregated metrics for Live Metrics and System Health tabs."""
-    ai_where, ai_params = _build_date_clause("created_at", start_date, end_date)
+    """Return aggregated metrics for Live Metrics. Counts use comment time, not ingest time."""
+    start_dt, end_dt = _window_bounds(start_date, end_date)
+    prev_start, prev_end = _previous_bounds(start_dt, end_dt)
     del_where, del_params = _build_date_clause("updated_at", start_date, end_date)
-    esc_where, esc_params = _build_date_clause("created_at", start_date, end_date)
-    esc_filter = f"{esc_where} AND status = 'pending'" if esc_where else " WHERE status = 'pending'"
 
     async with get_db() as db:
-        cursor = await db.execute(
-            f"""
-            SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN action = 'reply' THEN 1 ELSE 0 END) AS reply_count,
-                SUM(CASE WHEN action = 'ignore' THEN 1 ELSE 0 END) AS ignore_count,
-                SUM(CASE WHEN action = 'escalate' THEN 1 ELSE 0 END) AS escalate_count,
-                SUM(CASE WHEN guardrail_passed = 0 THEN 1 ELSE 0 END) AS guardrail_blocked,
-                COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
-            FROM ai_results{ai_where}
-            """,
-            tuple(ai_params),
-        )
-        ai_row = await cursor.fetchone()
+        ai_rows = await (
+            await db.execute(
+                """
+                SELECT a.action, a.confidence, a.guardrail_passed, a.latency_ms,
+                       m.metadata_json, m.created_at AS msg_at
+                FROM ai_results a
+                JOIN messages m ON m.message_id = a.message_id
+                WHERE a.intent != 'human_support_reply'
+                """
+            )
+        ).fetchall()
 
-        lat_cursor = await db.execute(
-            f"SELECT latency_ms FROM ai_results{ai_where} ORDER BY latency_ms ASC",
-            tuple(ai_params),
-        )
-        latencies = [row["latency_ms"] for row in await lat_cursor.fetchall()]
-        p95_latency = latencies[int(0.95 * (len(latencies) - 1))] if latencies else 0
+        current_latency: list[float] = []
+        reply_count = ignore_count = guardrail_blocked = 0
+        high_confidence_replies = 0
+        total_messages = 0
+        previous_total = 0 if prev_start is not None else None
+        for row in ai_rows:
+            moment, _ = _message_moment(row["metadata_json"], row["msg_at"])
+            in_current = _in_window(moment, start_dt, end_dt)
+            in_previous = prev_start is not None and _in_window(moment, prev_start, prev_end, end_exclusive=True)
+            if in_previous and previous_total is not None:
+                previous_total += 1
+            if not in_current:
+                continue
+            total_messages += 1
+            action = row["action"]
+            if action == "reply":
+                reply_count += 1
+                if float(row["confidence"] or 0) >= 0.8:
+                    high_confidence_replies += 1
+            elif action == "ignore":
+                ignore_count += 1
+            if not row["guardrail_passed"]:
+                guardrail_blocked += 1
+            current_latency.append(float(row["latency_ms"] or 0))
+
+        current_latency.sort()
+        p95_latency = current_latency[int(0.95 * (len(current_latency) - 1))] if current_latency else 0
+        avg_latency = round(sum(current_latency) / len(current_latency), 1) if current_latency else 0.0
 
         del_cursor = await db.execute(
             f"""
@@ -2195,66 +2651,213 @@ async def get_stats(
         )
         del_row = await del_cursor.fetchone()
 
-        esc_cursor = await db.execute(
-            f"SELECT COUNT(*) AS pending_escalations FROM escalations{esc_filter}",
-            tuple(esc_params),
-        )
-        esc_row = await esc_cursor.fetchone()
-
+    tickets, pending = await _escalation_window_counts(start_date, end_date)
     return {
-        "total_messages": ai_row["total"] or 0,
-        "reply_count": ai_row["reply_count"] or 0,
-        "ignore_count": ai_row["ignore_count"] or 0,
-        "escalate_count": ai_row["escalate_count"] or 0,
-        "guardrail_blocked": ai_row["guardrail_blocked"] or 0,
-        "avg_latency_ms": round(float(ai_row["avg_latency_ms"] or 0), 1),
+        "total_messages": total_messages,
+        "reply_count": reply_count,
+        "ignore_count": ignore_count,
+        "escalate_count": tickets,
+        "high_confidence_replies": high_confidence_replies,
+        "previous_total": previous_total,
+        "total_change_pct": _change_pct(total_messages, previous_total),
+        "guardrail_blocked": guardrail_blocked,
+        "avg_latency_ms": avg_latency,
         "p95_latency_ms": p95_latency,
         "sent_count": del_row["sent_count"] or 0,
         "retrying_count": del_row["retrying_count"] or 0,
         "dlq_count": del_row["dlq_count"] or 0,
-        "pending_escalations": esc_row["pending_escalations"] or 0,
+        "pending_escalations": pending,
     }
+
+
+def _shape_stream_row(row: Any) -> dict[str, Any]:
+    item = dict(row)
+    item.pop("result_seq", None)
+    item["raw_text"] = mask_pii(item.get("raw_text"))
+    item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+    item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+    item["guardrail_passed"] = bool(item["guardrail_passed"])
+    item["track"] = json.loads(item["track"]) if item.get("track") else None
+    return item
+
+
+def _stream_query_active(*values: str | None) -> bool:
+    for value in values:
+        text = (value or "").strip().lower()
+        if text and text != "all":
+            return True
+    return False
 
 
 @app.get("/api/messages")
 async def list_recent_messages(
     limit: int = Query(default=50, ge=1, le=500),
+    page: int | None = Query(default=None, ge=1),
+    offset: int | None = Query(default=None, ge=0),
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
-) -> list[dict[str, Any]]:
-    """Return recent processed messages joined with AI results and Kafka track reference."""
-    msg_where, msg_params = _build_date_clause("a.created_at", start_date, end_date)
-    async with get_db() as db:
-        cursor = await db.execute(
-            f"""
-            SELECT
-                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
-                a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
-                a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at,
-                (SELECT reference_json FROM track_imports i WHERE i.message_id = m.message_id
-                 ORDER BY i.event_row_id DESC LIMIT 1) AS track,
-                d.status AS delivery_status, d.retry_count
-            FROM messages m
-            JOIN ai_results a ON m.message_id = a.message_id
-            LEFT JOIN delivery_logs d ON m.message_id = d.message_id
-            {msg_where}
-            ORDER BY a.id DESC
-            LIMIT ?
-            """,
-            (*msg_params, limit),
-        )
-        rows = await cursor.fetchall()
+    q: str | None = Query(default=None),
+    action: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    sentiment: str | None = Query(default=None),
+    film: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Return processed messages joined with AI results.
 
-    results = []
-    for row in rows:
-        item = dict(row)
-        item["raw_text"] = mask_pii(item.get("raw_text"))
-        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
-        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
-        item["guardrail_passed"] = bool(item["guardrail_passed"])
-        item["track"] = json.loads(item["track"]) if item.get("track") else None
-        results.append(item)
-    return results
+    A plain ``limit`` stays a list for older callers. A date window, ``page``,
+    ``offset``, or a stream filter returns ``{items, total, page, limit, offset, counts}``.
+    ``action=reply`` is Tự trả lời, ``ignore`` is Bỏ qua, and ``escalate`` is
+    Chờ hỗ trợ (the stored action, including tickets that are no longer pending).
+    Search matches comment text, message id, conversation id, and film title.
+    Staff replies are left out so the window matches the KPI comment corpus.
+    """
+    start_dt, end_dt = _window_bounds(start_date, end_date)
+    querying = (
+        page is not None
+        or offset is not None
+        or start_dt is not None
+        or end_dt is not None
+        or _stream_query_active(q, action, platform, sentiment, film, episode)
+    )
+    if not querying:
+        date_filtered = start_dt is not None or end_dt is not None
+        async with get_db() as db:
+            cursor = await db.execute(
+                f"""
+                SELECT
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at,
+                    (SELECT reference_json FROM track_imports i WHERE i.message_id = m.message_id
+                     ORDER BY i.event_row_id DESC LIMIT 1) AS track,
+                    d.status AS delivery_status, d.retry_count
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                LEFT JOIN delivery_logs d ON m.message_id = d.message_id
+                ORDER BY a.id DESC
+                {"" if date_filtered else "LIMIT ?"}
+                """,
+                () if date_filtered else (limit,),
+            )
+            rows = await cursor.fetchall()
+
+        if date_filtered:
+            matched = []
+            for row in rows:
+                moment, _ = _message_moment(row["metadata_json"], row["created_at"])
+                if _in_window(moment, start_dt, end_dt):
+                    matched.append((moment or datetime.min.replace(tzinfo=VN_TZ), row))
+            matched.sort(key=lambda pair: pair[0], reverse=True)
+            rows = [row for _, row in matched[:limit]]
+        return [_shape_stream_row(row) for row in rows]
+
+    action_filter = (action or "").strip().lower()
+    if action_filter == "all":
+        action_filter = ""
+    platform_filter = (platform or "").strip().lower()
+    if platform_filter == "all":
+        platform_filter = ""
+    sentiment_filter = (sentiment or "").strip().lower()
+    if sentiment_filter == "all":
+        sentiment_filter = ""
+    film_needle = (film or "").strip().lower()
+    if film_needle == "all":
+        film_needle = ""
+    episode_text = (episode or "").strip()
+    episode_digits = re.search(r"\d{1,3}", episode_text) if episode_text else None
+    target_episode = int(episode_digits.group(0)) if episode_digits else None
+    q_needle = (q or "").strip().lower()
+
+    async with get_db() as db:
+        film_rows = await (await db.execute("SELECT film_id, title FROM kb_films")).fetchall()
+        film_lookup = {
+            str(r["film_id"]).strip().upper(): str(r["title"] or "").strip()
+            for r in film_rows
+            if r["film_id"]
+        }
+        rows = await (
+            await db.execute(
+                """
+                SELECT
+                    a.id AS result_seq,
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at,
+                    (SELECT reference_json FROM track_imports i WHERE i.message_id = m.message_id
+                     ORDER BY i.event_row_id DESC LIMIT 1) AS track,
+                    d.status AS delivery_status, d.retry_count
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                LEFT JOIN delivery_logs d ON m.message_id = d.message_id
+                WHERE a.intent != 'human_support_reply'
+                """
+            )
+        ).fetchall()
+
+    ranked: list[tuple[datetime, int, Any]] = []
+    if not (episode_text and target_episode is None):
+        for row in rows:
+            moment, _ = _message_moment(row["metadata_json"], row["created_at"])
+            if not _in_window(moment, start_dt, end_dt):
+                continue
+            if platform_filter and platform_filter not in str(row["channel"] or "").lower():
+                continue
+            sentiment_value = str(row["sentiment"] or "neutral").strip().lower()
+            if sentiment_filter and sentiment_value != sentiment_filter:
+                continue
+            raw_text = str(row["raw_text"] or "")
+            if target_episode is not None:
+                episode_found = _EPISODE_EXTRACT_RE.search(raw_text)
+                if episode_found is None or int(episode_found.group(1)) != target_episode:
+                    continue
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            film_id = str(meta.get("film_id") or "").strip()
+            film_title = film_lookup.get(film_id.upper(), "") or str(meta.get("film_title") or "").strip()
+            if film_needle and film_needle not in film_id.lower() and film_needle not in film_title.lower():
+                continue
+            if not _stream_search_hit(
+                q_needle,
+                raw_text=raw_text,
+                masked_text=mask_pii(raw_text),
+                message_id=str(row["message_id"] or ""),
+                conversation_id=str(row["conversation_id"] or ""),
+                film_id=film_id,
+                film_title=film_title,
+            ):
+                continue
+            ranked.append((moment or datetime.min.replace(tzinfo=VN_TZ), int(row["result_seq"] or 0), row))
+    ranked.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+
+    counts = {"all": len(ranked), "reply": 0, "ignore": 0, "escalate": 0}
+    matched_rows: list[Any] = []
+    for _, _, row in ranked:
+        act = str(row["action"] or "").strip().lower()
+        if act in counts:
+            counts[act] += 1
+        if action_filter and act != action_filter:
+            continue
+        matched_rows.append(row)
+
+    if page is not None:
+        start = (page - 1) * limit
+    elif offset is not None:
+        start = offset
+    else:
+        start = 0
+    page_number = page if page is not None else (start // limit) + 1
+    page_rows = matched_rows[start : start + limit]
+    return {
+        "items": [_shape_stream_row(row) for row in page_rows],
+        "total": len(matched_rows),
+        "page": page_number,
+        "limit": limit,
+        "offset": start,
+        "counts": counts,
+    }
 
 
 def _build_conversation_threads(rows: list[Any]) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -2407,12 +3010,16 @@ async def get_conversation_detail(conversation_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/escalations")
-async def list_escalations(status: str = Query(default="pending")) -> list[dict[str, Any]]:
-    """Return escalation tickets filtered by status (or 'all')."""
+async def list_escalations(
+    status: str = Query(default="pending"),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    """Return escalation tickets filtered by status. Dates use the comment clock, same as the live cards."""
     query = """
         SELECT
             e.id, e.message_id, e.reason, e.status, e.human_reply, e.reviewed_by, e.reviewed_at, e.created_at,
-            m.channel, m.user_id, m.raw_text,
+            m.channel, m.user_id, m.raw_text, m.metadata_json, m.created_at AS comment_at,
             a.intent, a.sentiment, a.confidence, a.reply_text AS ai_draft_reply, a.rag_sources
         FROM escalations e
         JOIN messages m ON e.message_id = m.message_id
@@ -2430,9 +3037,16 @@ async def list_escalations(status: str = Query(default="pending")) -> list[dict[
         cursor = await db.execute(query, params)
         rows = await cursor.fetchall()
 
+    start_dt, end_dt = _window_bounds(start_date, end_date)
     items = []
     for row in rows:
+        moment, raw_ts = _message_moment(row["metadata_json"], row["comment_at"])
+        if not _in_window(moment, start_dt, end_dt):
+            continue
         item = dict(row)
+        item.pop("metadata_json", None)
+        item.pop("comment_at", None)
+        item["created_at"] = raw_ts or item.get("created_at")
         item["raw_text"] = mask_pii(item.get("raw_text"))
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
         items.append(item)

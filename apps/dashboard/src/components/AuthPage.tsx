@@ -68,7 +68,7 @@ export default function AuthPage({ onAuthenticated, onCancel }: AuthPageProps) {
       );
       onAuthenticated(data.token, data.user);
     } catch {
-      setError('Không thể kết nối tới Backend (:8000)');
+      setError('Không thể kết nối tới máy chủ');
     } finally {
       setLoading(false);
     }

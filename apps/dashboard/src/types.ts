@@ -28,6 +28,9 @@ export interface DashboardStats {
   reply_count: number;
   ignore_count: number;
   escalate_count: number;
+  high_confidence_replies?: number;
+  previous_total?: number | null;
+  total_change_pct?: number | null;
   guardrail_blocked: number;
   avg_latency_ms: number;
   p95_latency_ms: number;
@@ -62,6 +65,12 @@ export interface AnalyticsOverview {
     replied: number;
     escalated: number;
   }[];
+  timeline_grain?: 'hour' | 'day';
+  timeline_label?: string;
+  support?: {
+    escalations: number;
+    pending: number;
+  };
   by_film: {
     film_id: string;
     title: string;
@@ -224,5 +233,5 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   language: 'vi',
 };
 
-export const API_BASE_URL = 'http://127.0.0.1:8000';
-export const WS_URL = 'ws://127.0.0.1:8000/ws/dashboard';
+export const API_BASE_URL = '';
+export const WS_URL = '/ws/dashboard';

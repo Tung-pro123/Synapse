@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Database, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -44,10 +44,10 @@ const WSS_STATUS_LABELS: Record<string, string> = {
 };
 
 interface WssIdempotencyLogsProps {
-  lastMessage?: WSMessage | null;
+  inbox?: WSMessage[];
 }
 
-export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsProps) {
+export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsProps) {
   const [subTab, setSubTab] = useState<'raw' | 'processed' | 'duplicates'>('raw');
   const [rawEvents, setRawEvents] = useState<RawEventRow[]>([]);
   const [processedEvents, setProcessedEvents] = useState<ProcessedEventRow[]>([]);
@@ -58,21 +58,40 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
   >([]);
   const [trackStatus, setTrackStatus] = useState<TrackStatus | null>(null);
   const [reloadingExcel, setReloadingExcel] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pageOffset = useRef(0);
+  const PAGE_SIZE = 100;
 
-  const fetchLogs = async () => {
+  const applyLogPage = (data: {
+    raw_events?: RawEventRow[];
+    processed_events?: ProcessedEventRow[];
+    duplicates_blocked?: DuplicateRow[];
+    has_more?: boolean;
+  }, append: boolean) => {
+    const raw = data.raw_events || [];
+    const processed = data.processed_events || [];
+    const duplicates = data.duplicates_blocked || [];
+    setRawEvents((prev) => (append ? [...prev, ...raw] : raw));
+    setProcessedEvents((prev) => (append ? [...prev, ...processed] : processed));
+    setDuplicatesBlocked((prev) => (append ? [...prev, ...duplicates] : duplicates));
+    setHasMore(Boolean(data.has_more));
+  };
+
+  const fetchLogPage = async (offset: number, append: boolean) => {
+    const logsRes = await fetch(`${API_BASE_URL}/api/wss/logs?limit=${PAGE_SIZE}&offset=${offset}`);
+    if (!logsRes.ok) return;
+    applyLogPage(await logsRes.json(), append);
+    pageOffset.current = offset;
+  };
+
+  const fetchAux = async () => {
     try {
-      const [logsRes, dsRes, statusRes, valRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/wss/logs?limit=100`),
+      const [dsRes, statusRes, valRes] = await Promise.all([
         fetch(`${API_BASE_URL}/api/dataset/stats`),
         fetch(`${API_BASE_URL}/api/wss/status`),
         fetch(`${API_BASE_URL}/api/dataset/validate`),
       ]);
-      if (logsRes.ok) {
-        const data = await logsRes.json();
-        setRawEvents(data.raw_events || []);
-        setProcessedEvents(data.processed_events || []);
-        setDuplicatesBlocked(data.duplicates_blocked || []);
-      }
       if (dsRes.ok) {
         const ds = await dsRes.json();
         setDatasetStats(ds.tables || {});
@@ -86,7 +105,27 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
         setValidationChecks(val.checks || []);
       }
     } catch (err) {
+      console.error('Failed to load dataset summary:', err);
+    }
+  };
+
+  const fetchLogs = async () => {
+    try {
+      await fetchLogPage(0, false);
+    } catch (err) {
       console.error('Failed to load WSS idempotency logs:', err);
+    }
+    void fetchAux();
+  };
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      await fetchLogPage(pageOffset.current + PAGE_SIZE, true);
+    } catch (err) {
+      console.error('Failed to load more WSS logs:', err);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -112,11 +151,18 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
     fetchLogs();
   }, []);
 
+  const seenSocket = useRef(0);
+
   useEffect(() => {
-    if (lastMessage?.type === 'new_event' || lastMessage?.type === 'wss_status') {
-      fetchLogs();
+    if (inbox.length < seenSocket.current) seenSocket.current = 0;
+    const fresh = inbox.slice(seenSocket.current);
+    seenSocket.current = inbox.length;
+    if (fresh.some((message) => message.type === 'new_event' || message.type === 'wss_status')) {
+      if (pageOffset.current === 0) {
+        void fetchLogPage(0, false).catch((err) => console.error('Failed to refresh WSS logs:', err));
+      }
     }
-  }, [lastMessage]);
+  }, [inbox]);
 
   return (
     <div className="space-y-4">
@@ -256,6 +302,11 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
           <Button size="sm" variant="outline" onClick={fetchLogs}>
             <RefreshCw size={14} className="mr-1.5" /> Làm mới
           </Button>
+          {hasMore && (
+            <Button size="sm" variant="outline" onClick={loadMore} disabled={loadingMore}>
+              {loadingMore ? 'Đang tải...' : 'Tải thêm'}
+            </Button>
+          )}
         </div>
       </div>
 

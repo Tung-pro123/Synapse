@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CartesianGrid,
   Cell,
@@ -15,8 +15,9 @@ import {
 import { MessageCircleHeart, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { formatPlatformName } from '@/lib/formatters';
+import { formatPlatformName, formatTopic } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
+import type { DateRange } from './DateRangePicker';
 import ChartTooltip from './ChartTooltip';
 import ExportMenu from './ExportMenu';
 import PlatformLogo from './PlatformLogo';
@@ -61,28 +62,72 @@ interface PositiveHighlight {
   created_at: string;
 }
 
+interface FilmMove {
+  film_id: string;
+  title: string;
+  genre: string;
+  earlier: number;
+  recent: number;
+  delta: number;
+}
+
+interface TopicCount {
+  topic: string;
+  count: number;
+  source: string;
+}
+
+interface TrendsEvaluation {
+  window_start: string;
+  window_end: string;
+  split_at: string;
+  sources: string[];
+  counts: {
+    messages_analyzed: number;
+    film_mentions: number;
+    kb_films: number;
+    kb_episodes: number;
+    kb_schedule_history: number;
+    kb_knowledge: number;
+  };
+}
+
 interface TrendsResponse {
   summary: TrendsSummary;
+  evaluation?: TrendsEvaluation;
   timeline: TimelinePoint[];
   top_films: TopFilmItem[];
+  rising?: FilmMove[];
+  falling?: FilmMove[];
+  topics?: TopicCount[];
   positive_highlights: PositiveHighlight[];
 }
 
 interface TrendsAnalyticsProps {
-  lastMessage: WSMessage | null;
+  inbox: WSMessage[];
+  dateRange?: DateRange | null;
 }
 
 const TARGET_POSITIVE_RATE = 70;
 
-export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
+export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsProps) {
   const [data, setData] = useState<TrendsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const seenSocket = useRef(0);
 
   const fetchTrends = async (manual = false) => {
     if (manual) setRefreshing(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/analytics/trends`);
+      const params = new URLSearchParams();
+      if (dateRange) {
+        const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
+        const end = new Date(dateRange.to.getFullYear(), dateRange.to.getMonth(), dateRange.to.getDate(), 23, 59, 59, 999);
+        params.set('start_date', start.toISOString());
+        params.set('end_date', end.toISOString());
+      }
+      const qs = params.toString();
+      const res = await fetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`);
       if (res.ok) {
         setData(await res.json());
       }
@@ -96,13 +141,27 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
 
   useEffect(() => {
     fetchTrends();
-  }, []);
+  }, [dateRange]);
 
   useEffect(() => {
-    if (lastMessage?.type === 'new_event') {
+    if (inbox.length < seenSocket.current) seenSocket.current = 0;
+    const fresh = inbox.slice(seenSocket.current);
+    seenSocket.current = inbox.length;
+    if (fresh.some((message) => message.type === 'new_event')) {
       fetchTrends();
     }
-  }, [lastMessage]);
+  }, [inbox]);
+
+  const topics = useMemo(() => {
+    const merged = new Map<string, number>();
+    for (const topic of data?.topics ?? []) {
+      const label = formatTopic(topic.topic);
+      merged.set(label, (merged.get(label) || 0) + topic.count);
+    }
+    return [...merged.entries()]
+      .map(([topic, count]) => ({ topic, count, source: 'ai_results.intent' }))
+      .sort((a, b) => b.count - a.count || a.topic.localeCompare(b.topic, 'vi'));
+  }, [data]);
 
   if (loading && !data) {
     return (
@@ -124,6 +183,9 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
   const timeline = data?.timeline ?? [];
   const topFilms = data?.top_films ?? [];
   const highlights = data?.positive_highlights ?? [];
+  const rising = data?.rising ?? [];
+  const falling = data?.falling ?? [];
+  const evaluation = data?.evaluation;
 
   const totalAnalyzed = Math.max(summary.total_analyzed, 1);
   const filmMentionShare = Math.round((summary.total_film_mentions / totalAnalyzed) * 100);
@@ -146,7 +208,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
       {/* Header action bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          Phân tích xu hướng bình luận tích cực, mức độ yêu thích từng bộ phim và điểm chuẩn cảm xúc toàn kênh.
+          Khối lượng thảo luận, phim tăng/giảm, chủ đề và cảm xúc — tính trên toàn bộ bình luận đã lưu, không dùng chuỗi mẫu.
         </p>
         <div className="flex items-center gap-2">
           <ExportMenu
@@ -203,13 +265,127 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
         />
       </div>
 
+      <Card className="shadow-none">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base">Phạm vi đánh giá</CardTitle>
+          <CardDescription className="text-xs">
+            {evaluation?.window_start
+              ? `Cửa sổ bình luận ${evaluation.window_start.slice(0, 16).replace('T', ' ')} → ${evaluation.window_end.slice(0, 16).replace('T', ' ')}. Mốc tăng/giảm: ${evaluation.split_at.slice(0, 16).replace('T', ' ')}.`
+              : 'Chưa có bình luận trong messages để xác định cửa sổ thời gian.'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="text-xs text-muted-foreground space-y-2">
+          <p>
+            Nguồn:{' '}
+            {(evaluation?.sources ?? ['messages', 'ai_results', 'kb_films']).join(', ')}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {[
+              ['Bình luận', evaluation?.counts.messages_analyzed ?? summary.total_analyzed],
+              ['Lượt nhắc phim', evaluation?.counts.film_mentions ?? summary.total_film_mentions],
+              ['Films', evaluation?.counts.kb_films ?? 0],
+              ['Episodes', evaluation?.counts.kb_episodes ?? 0],
+              ['Schedule_History', evaluation?.counts.kb_schedule_history ?? 0],
+              ['Knowledge', evaluation?.counts.kb_knowledge ?? 0],
+            ].map(([label, count]) => (
+              <span key={String(label)} className="rounded-md border border-border px-2 py-1 tabular-nums">
+                {label}: <strong className="text-foreground">{Number(count).toLocaleString('vi-VN')}</strong>
+              </span>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <Card className="shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">Phim đang tăng</CardTitle>
+            <CardDescription className="text-xs">
+              Lượt nhắc film_id ở nửa sau cửa sổ trừ nửa trước
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {rising.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-6 text-center">
+                Không có phim nào tăng lượt nhắc trong nửa sau cửa sổ.
+              </p>
+            ) : (
+              rising.map((film) => (
+                <div key={film.film_id} className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium truncate">{film.title}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {film.earlier} → {film.recent} lượt nhắc
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                    +{film.delta}
+                  </span>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+        <Card className="shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">Phim đang giảm</CardTitle>
+            <CardDescription className="text-xs">
+              Cùng cách chia cửa sổ, chỉ lấy delta âm
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {falling.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-6 text-center">
+                Không có phim nào giảm lượt nhắc trong nửa sau cửa sổ.
+              </p>
+            ) : (
+              falling.map((film) => (
+                <div key={film.film_id} className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium truncate">{film.title}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {film.earlier} → {film.recent} lượt nhắc
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                    {film.delta}
+                  </span>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+        <Card className="shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">Chủ đề bình luận</CardTitle>
+            <CardDescription className="text-xs">Đếm intent trên ai_results, không suy diễn thêm</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {topics.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-6 text-center">
+                Chưa có intent trên bình luận đã phân tích.
+              </p>
+            ) : (
+              topics.map((topic) => (
+                <div key={topic.topic} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate">{formatTopic(topic.topic)}</span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    <strong className="text-foreground">{topic.count}</strong>
+                  </span>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
       {/* Middle Row: Smooth Line Chart for Positive Comment Trends */}
       <Card className="shadow-none">
         <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
           <div>
             <CardTitle className="text-base">Xu hướng bình luận tích cực theo thời gian</CardTitle>
             <CardDescription className="text-xs mt-0.5">
-              So sánh lượng bình luận tích cực với tổng lượt tương tác và ngưỡng mục tiêu
+              Mỗi mốc là một ngày trong toàn bộ cửa sổ messages × ai_results
             </CardDescription>
           </div>
           <div className="flex items-center gap-4 text-xs text-muted-foreground">
@@ -238,6 +414,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
                     tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
                     axisLine={false}
                     tickLine={false}
+                    interval={timeline.length > 14 ? Math.ceil(timeline.length / 8) : 0}
                   />
                   <YAxis
                     tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
