@@ -18,6 +18,7 @@ _LUMAPLAY_SIGNAL_RE = re.compile(
     r"\b(?:lumaplay|phim|tap|ep|lich|chieu|phat song|goi|cine|plus|premium|free|thu20|e103|v502|"
     r"thanh toan|hoan tien|hoan phi|gia han|tai khoan|mat khau|password|otp|ban quyen|dmca|"
     r"phu de|thuyet minh|spoil|spoiler|4k|offline|ngoai tuyen|thiet bi|nuoc ngoai|"
+    r"wifi|mat mang|khong mang|khong co mang|len may bay|tai ve|man hinh|xem chung|xem duoc khong|"
     r"vi dien tu|ma loi|tai cham|khong phat duoc|khong mo duoc|dang nhap|kenh|"
     r"nhac phim|dien vien|the loai|thoi luong|bao nhieu phut|cskh|"
     r"cai do|cai kia|tap do|tap nay|phim do|phim nay|goi do|goi nay)\b",

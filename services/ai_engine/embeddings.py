@@ -22,7 +22,7 @@ DEFAULT_CACHE_PATH = Path(__file__).resolve().parents[2] / "tmp" / "kb_embedding
 # Lightweight LumaPlay domain synonym expansions for Vietnamese paraphrase recall
 _SYNONYM_EXPANSIONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
-        ("len may bay", "mat mang", "khong co mang", "khong co wifi", "khong ket noi mang", "xem khong can mang"),
+        ("len may bay", "mat mang", "khong mang", "khong co mang", "khong wifi", "khong co wifi", "khong ket noi mang", "xem khong can mang"),
         "tải ngoại tuyến offline gói PLUS",
     ),
     (

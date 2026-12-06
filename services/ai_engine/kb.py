@@ -807,7 +807,7 @@ def hybrid_rank_cached(
         sid = row["source_id"]
         row_by_id[sid] = row
         topic = str(row.get("topic") or "").lower()
-        if intent == "promo" and topic not in {"promo", "promotion"}:
+        if not _query_matches_kb_domain(row, intent, ascii_expanded, target_tiers):
             continue
 
         title_ascii = strip_accents(row.get("title") or row.get("question") or "")

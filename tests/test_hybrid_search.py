@@ -28,7 +28,7 @@ def _ollama_has_embed_model(model: str = "nomic-embed-text:latest") -> bool:
 
 def _semantic_mock_vector(text: str) -> list[float]:
     t = text.lower()
-    if any(k in t for k in ("máy bay", "mất mạng", "ngoại tuyến", "offline")):
+    if any(k in t for k in ("máy bay", "mất mạng", "wifi", "ngoại tuyến", "offline")):
         return [1.0, 0.0, 0.0, 0.0]
     if any(k in t for k in ("plus", "129.000")):
         return [0.6, 0.8, 0.0, 0.0]
@@ -156,7 +156,7 @@ class HybridSearchUnitTests(unittest.TestCase):
                     [
                         {
                             "source_id": "KB_NEW_OFFLINE",
-                            "topic": "technical_support",
+                            "topic": "platform_information",
                             "title": "Tính năng tải về",
                             "content": "Ứng dụng hỗ trợ tải phim trước để xem khi lên máy bay không mạng.",
                             "effective_from": "2026-09-01 00:00:00",
