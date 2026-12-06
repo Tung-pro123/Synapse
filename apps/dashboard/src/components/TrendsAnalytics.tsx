@@ -18,6 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { formatPlatformName } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
 import ChartTooltip from './ChartTooltip';
+import ExportMenu from './ExportMenu';
 import PlatformLogo from './PlatformLogo';
 import StatCard from './StatCard';
 
@@ -147,16 +148,23 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
         <p className="text-sm text-muted-foreground">
           Phân tích xu hướng bình luận tích cực, mức độ yêu thích từng bộ phim và điểm chuẩn cảm xúc toàn kênh.
         </p>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-8 gap-1.5 text-xs"
-          onClick={() => fetchTrends(true)}
-          disabled={refreshing}
-        >
-          <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
-          Làm mới xu hướng
-        </Button>
+        <div className="flex items-center gap-2">
+          <ExportMenu
+            filenamePrefix="lumaplay-trends"
+            serverUrl={(fmt) => `${API_BASE_URL}/api/reports/export?format=${fmt}&report=trends`}
+            label="Xuất báo cáo"
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() => fetchTrends(true)}
+            disabled={refreshing}
+          >
+            <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
+            Làm mới xu hướng
+          </Button>
+        </div>
       </div>
 
       {/* 4 KPI Cards (Clean StatCard Style) */}
@@ -463,7 +471,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
             <CardTitle className="text-base">Bình luận tích cực nổi bật từ khán giả</CardTitle>
           </div>
           <CardDescription className="text-xs">
-            Các phản hồi khen ngợi mới nhất được ghi nhận từ YouTube và Facebook
+            Các phản hồi khen ngợi mới nhất được ghi nhận từ YouTube, Facebook và TikTok
           </CardDescription>
         </CardHeader>
         <CardContent>

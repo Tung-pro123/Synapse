@@ -37,6 +37,44 @@ export interface DashboardStats {
   pending_escalations: number;
 }
 
+export interface AnalyticsOverview {
+  total: number;
+  by_platform: Record<string, number>;
+  by_topic: Record<string, number>;
+  by_sentiment: Record<string, number>;
+  by_action: Record<string, number>;
+  response: {
+    reply: number;
+    escalate: number;
+    ignore: number;
+    handoff_rate: number;
+    avg_confidence: number;
+    confidence_buckets: {
+      high: number;
+      medium: number;
+      low: number;
+    };
+    avg_latency_ms: number;
+  };
+  timeline: {
+    bucket: string;
+    total: number;
+    replied: number;
+    escalated: number;
+  }[];
+  by_film: {
+    film_id: string;
+    title: string;
+    total: number;
+  }[];
+  by_episode: {
+    film_id: string;
+    title: string;
+    episode: number;
+    total: number;
+  }[];
+}
+
 export interface MessageItem {
   message_id: string;
   conversation_id?: string;

@@ -9,7 +9,8 @@ export interface ExportRow {
 
 interface ExportMenuProps {
   filenamePrefix: string;
-  getRows: () => Promise<ExportRow[]> | ExportRow[];
+  getRows?: () => Promise<ExportRow[]> | ExportRow[];
+  serverUrl?: (fmt: 'csv' | 'xlsx') => string;
   label?: string;
 }
 
@@ -30,7 +31,7 @@ function triggerDownload(content: string, mimeType: string, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-export default function ExportMenu({ filenamePrefix, getRows, label = 'Xuất báo cáo' }: ExportMenuProps) {
+export default function ExportMenu({ filenamePrefix, getRows, serverUrl, label = 'Xuất báo cáo' }: ExportMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -44,8 +45,23 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Xuất b�
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
+  const triggerServerDownload = (fmt: 'csv' | 'xlsx') => {
+    if (!serverUrl) return false;
+    const url = serverUrl(fmt);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${filenamePrefix}.${fmt}`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    toast.success(`Đang tải xuống ${filenamePrefix}.${fmt}`);
+    return true;
+  };
+
   const handleExportCSV = async () => {
     setOpen(false);
+    if (triggerServerDownload('csv')) return;
+    if (!getRows) return;
     const rows = await getRows();
     if (!rows.length) {
       toast.info('Không có dữ liệu để xuất CSV');
@@ -62,6 +78,8 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Xuất b�
 
   const handleExportExcel = async () => {
     setOpen(false);
+    if (triggerServerDownload('xlsx')) return;
+    if (!getRows) return;
     const rows = await getRows();
     if (!rows.length) {
       toast.info('Không có dữ liệu để xuất Excel');
@@ -117,7 +135,7 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Xuất b�
             onClick={handleExportExcel}
             className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
           >
-            <FileSpreadsheet size={14} className="text-muted-foreground" /> Bảng tính Excel
+            <FileSpreadsheet size={14} className="text-muted-foreground" /> {serverUrl ? 'Bảng tính Excel (.xlsx)' : 'Bảng tính Excel'}
           </button>
 
           <button

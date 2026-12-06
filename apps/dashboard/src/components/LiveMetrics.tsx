@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Bar,
   BarChart,
@@ -22,6 +22,7 @@ import { useTitleCatalog } from '@/lib/catalog';
 import {
   API_BASE_URL,
   type ActionType,
+  type AnalyticsOverview,
   type DashboardStats,
   type MessageItem,
   type TrackStatus,
@@ -89,12 +90,15 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const [wssLoading, setWssLoading] = useState(false);
   const [wssFeedback, setWssFeedback] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [filterText, setFilterText] = useState('');
   const [actionFilter, setActionFilter] = useState<'all' | ActionType>('all');
-  const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'facebook'>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'facebook' | 'tiktok'>('all');
   const [sentimentFilter, setSentimentFilter] = useState<'all' | 'positive' | 'neutral' | 'negative'>('all');
   const [filmFilter, setFilmFilter] = useState('');
+  const [episodeFilter, setEpisodeFilter] = useState('');
   const [timelineMode, setTimelineMode] = useState<'hour' | 'day'>('hour');
+  const lastOverviewFetchRef = useRef<number>(0);
 
   const buildDateQs = () => {
     const params = new URLSearchParams();
@@ -105,6 +109,31 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       params.set('end_date', end.toISOString());
     }
     return params;
+  };
+
+  const buildFilterQs = (includeBucket = true) => {
+    const params = buildDateQs();
+    if (platformFilter !== 'all') params.set('platform', platformFilter);
+    if (sentimentFilter !== 'all') params.set('sentiment', sentimentFilter);
+    if (actionFilter !== 'all') params.set('action', actionFilter);
+    if (filmFilter.trim()) params.set('film', filmFilter.trim());
+    if (episodeFilter.trim()) params.set('episode', episodeFilter.trim());
+    if (filterText.trim()) params.set('q', filterText.trim());
+    if (includeBucket) params.set('bucket', timelineMode);
+    return params;
+  };
+
+  const fetchOverview = async () => {
+    try {
+      const qs = buildFilterQs(true).toString();
+      const res = await fetch(`${API_BASE_URL}/api/analytics/overview?${qs}`);
+      if (res.ok) {
+        setOverview(await res.json());
+        lastOverviewFetchRef.current = Date.now();
+      }
+    } catch {
+      // ignore transient overview errors
+    }
   };
 
   const refreshWssStatus = async () => {
@@ -121,7 +150,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       try {
         const params = buildDateQs();
         const qs = params.toString() ? `?${params.toString()}` : '';
-        const msgQs = params.toString() ? `?limit=50&${params.toString()}` : '?limit=50';
+        const msgQs = params.toString() ? `?limit=200&${params.toString()}` : '?limit=200';
 
         const [statsRes, msgRes, wssRes] = await Promise.all([
           fetch(`${API_BASE_URL}/api/stats${qs}`),
@@ -149,6 +178,13 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   }, [dateRange]);
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void fetchOverview();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [dateRange, platformFilter, sentimentFilter, actionFilter, filmFilter, episodeFilter, filterText, timelineMode]);
+
+  useEffect(() => {
     if (!lastMessage) return;
 
     if (lastMessage.type === 'new_event' && lastMessage.data) {
@@ -157,8 +193,11 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       setMessages((prev) => {
         isDuplicate = prev.some((item) => item.message_id === evt.message_id);
         const merged = [evt, ...prev.filter((item) => item.message_id !== evt.message_id)];
-        return merged.slice(0, 50);
+        return merged.slice(0, 200);
       });
+      if (Date.now() - lastOverviewFetchRef.current >= 5000) {
+        void fetchOverview();
+      }
       if (!isDuplicate) {
         setStats((prev) => {
           const next: DashboardStats = {
@@ -236,6 +275,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const ignorePct = Math.round((stats.ignore_count / total) * 100);
   const escalatePct = Math.round((stats.escalate_count / total) * 100);
 
+  const epFilterMatch = episodeFilter.trim().match(/\d{1,3}/);
   const filteredBase = messages.filter((m) => {
     if (platformFilter !== 'all' && !(m.channel || '').toLowerCase().includes(platformFilter)) return false;
     if (sentimentFilter !== 'all' && (m.sentiment || 'neutral').toLowerCase() !== sentimentFilter) return false;
@@ -244,6 +284,12 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
       const fid = (m.metadata?.film_id || '').toLowerCase();
       const fTitle = resolveFilmTitle(m.metadata?.film_id).toLowerCase();
       if (!fid.includes(f) && !fTitle.includes(f)) return false;
+    }
+    if (episodeFilter.trim()) {
+      if (!epFilterMatch) return false;
+      const rawMsg = m.raw_text || m.text || '';
+      const msgEp = rawMsg.match(/(?:\btập|\btap|\bep\.?)\s*(\d{1,3})\b/i);
+      if (!msgEp || Number(msgEp[1]) !== Number(epFilterMatch[0])) return false;
     }
     if (actionFilter !== 'all' && m.action !== actionFilter) return false;
     if (filterText) {
@@ -259,11 +305,17 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     return true;
   });
 
-  const topicCounts = filteredBase.reduce<Record<string, number>>((acc, m) => {
-    const key = formatTopic(m.intent);
-    acc[key] = (acc[key] || 0) + 1;
-    return acc;
-  }, {});
+  const topicCounts = overview
+    ? Object.entries(overview.by_topic).reduce<Record<string, number>>((acc, [rawTopic, cnt]) => {
+        const label = formatTopic(rawTopic);
+        acc[label] = (acc[label] || 0) + cnt;
+        return acc;
+      }, {})
+    : filteredBase.reduce<Record<string, number>>((acc, m) => {
+        const key = formatTopic(m.intent);
+        acc[key] = (acc[key] || 0) + 1;
+        return acc;
+      }, {});
   const totalTopicCount = Math.max(
     Object.values(topicCounts).reduce((sum, v) => sum + v, 0),
     1,
@@ -278,11 +330,17 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     .slice(0, 6);
   const maxTopicCount = Math.max(topicData[0]?.count || 1, 1);
 
-  const platformCounts = filteredBase.reduce<Record<string, number>>((acc, m) => {
-    const label = formatPlatformName(m.channel);
-    acc[label] = (acc[label] || 0) + 1;
-    return acc;
-  }, {});
+  const platformCounts = overview
+    ? Object.entries(overview.by_platform).reduce<Record<string, number>>((acc, [rawPlat, cnt]) => {
+        const label = formatPlatformName(rawPlat);
+        acc[label] = (acc[label] || 0) + cnt;
+        return acc;
+      }, {})
+    : filteredBase.reduce<Record<string, number>>((acc, m) => {
+        const label = formatPlatformName(m.channel);
+        acc[label] = (acc[label] || 0) + 1;
+        return acc;
+      }, {});
   const totalPlatformCount = Math.max(
     Object.values(platformCounts).reduce((sum, v) => sum + v, 0),
     1,
@@ -302,25 +360,36 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     }))
     .sort((a, b) => b.value - a.value);
 
-  const timelineMap = filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number }>>(
-    (acc, m) => {
-      const ts = String(m.metadata?.created_at || m.created_at || m.timestamp || '');
-      const bucket =
-        timelineMode === 'day'
-          ? ts.length >= 10
-            ? ts.slice(5, 10)
-            : 'Hôm nay'
-          : ts.length >= 13
-            ? ts.slice(5, 13).replace('T', ' ') + 'h'
-            : 'Hiện tại';
-      if (!acc[bucket]) acc[bucket] = { bucket, total: 0, replied: 0 };
-      acc[bucket].total += 1;
-      if (m.action === 'reply') acc[bucket].replied += 1;
-      return acc;
-    },
-    {},
-  );
-  const timelineData = Object.values(timelineMap).reverse().slice(-24);
+  const timelineData = overview
+    ? overview.timeline
+    : Object.values(
+        filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number }>>(
+          (acc, m) => {
+            const ts = String(m.metadata?.created_at || m.created_at || m.timestamp || '');
+            const bucket =
+              timelineMode === 'day'
+                ? ts.length >= 10
+                  ? ts.slice(5, 10)
+                  : 'Hôm nay'
+                : ts.length >= 13
+                  ? ts.slice(5, 13).replace('T', ' ') + 'h'
+                  : 'Hiện tại';
+            if (!acc[bucket]) acc[bucket] = { bucket, total: 0, replied: 0 };
+            acc[bucket].total += 1;
+            if (m.action === 'reply') acc[bucket].replied += 1;
+            return acc;
+          },
+          {},
+        ),
+      )
+        .reverse()
+        .slice(-24);
+
+  const overviewTotal = overview ? overview.total : filteredBase.length;
+  const confBuckets = overview?.response.confidence_buckets ?? { high: 0, medium: 0, low: 0 };
+  const confTotal = Math.max(confBuckets.high + confBuckets.medium + confBuckets.low, 1);
+  const avgConfidencePct = overview ? Math.round(overview.response.avg_confidence * 1000) / 10 : 0;
+  const handoffRatePct = overview ? overview.response.handoff_rate : escalatePct;
 
   const filteredMessages = filteredBase.slice(0, 15);
 
@@ -460,12 +529,13 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={platformFilter}
-            onChange={(e) => setPlatformFilter(e.target.value as 'all' | 'youtube' | 'facebook')}
+            onChange={(e) => setPlatformFilter(e.target.value as 'all' | 'youtube' | 'facebook' | 'tiktok')}
             className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
           >
             <option value="all">Tất cả nền tảng</option>
             <option value="youtube">YouTube</option>
             <option value="facebook">Facebook</option>
+            <option value="tiktok">TikTok</option>
           </select>
 
           <select
@@ -483,13 +553,20 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
             value={filmFilter}
             onChange={(e) => setFilmFilter(e.target.value)}
             placeholder="Lọc theo phim (tên hoặc mã)..."
-            className="h-8 w-52 text-xs"
+            className="h-8 w-48 text-xs"
+          />
+
+          <Input
+            value={episodeFilter}
+            onChange={(e) => setEpisodeFilter(e.target.value)}
+            placeholder="Lọc theo tập (vd: 3)..."
+            className="h-8 w-40 text-xs"
           />
         </div>
 
         <div className="flex items-center gap-3 text-xs text-muted-foreground font-mono">
           <span>Thời gian phản hồi TB: {stats.avg_latency_ms}ms</span>
-          <span>Đang hiển thị: {filteredBase.length} lượt</span>
+          <span>Khớp toàn DB: {overviewTotal.toLocaleString('vi-VN')} lượt</span>
         </div>
       </div>
 
@@ -641,7 +718,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           <CardHeader className="pb-2">
             <CardTitle className="text-base font-semibold">Tỷ lệ nền tảng</CardTitle>
             <CardDescription className="text-xs">
-              Phân bổ tương tác giữa YouTube và Facebook
+              Phân bổ tương tác giữa YouTube, Facebook và TikTok
             </CardDescription>
           </CardHeader>
           <CardContent className="flex-1 flex flex-col justify-between gap-4">
@@ -675,7 +752,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                   </ResponsiveContainer>
                   <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
                     <span className="text-[11px] text-muted-foreground">Tương tác</span>
-                    <span className="text-xl font-bold font-mono">{messages.length}</span>
+                    <span className="text-xl font-bold font-mono">{overviewTotal.toLocaleString('vi-VN')}</span>
                   </div>
                 </div>
 
@@ -698,6 +775,104 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                 </div>
               </>
             )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Response Confidence & Film/Episode Breakdown (Module 01) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <Card className="border-border shadow-sm">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base font-semibold">Độ tin cậy &amp; Tỷ lệ cần hỗ trợ</CardTitle>
+            <CardDescription className="text-xs">
+              Thống kê phân tầng độ tin cậy và tỷ lệ chuyển nhân viên trên toàn bộ {overviewTotal.toLocaleString('vi-VN')} bản ghi khớp bộ lọc
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg border border-border bg-muted/20">
+                <p className="text-[11px] text-muted-foreground">Độ tin cậy TB</p>
+                <p className="text-lg font-bold font-mono mt-0.5">{avgConfidencePct}%</p>
+              </div>
+              <div className="p-2.5 rounded-lg border border-border bg-muted/20">
+                <p className="text-[11px] text-muted-foreground">Tỷ lệ cần hỗ trợ</p>
+                <p className="text-lg font-bold font-mono mt-0.5 text-amber-600 dark:text-amber-400">
+                  {handoffRatePct}%
+                </p>
+              </div>
+              <div className="p-2.5 rounded-lg border border-border bg-muted/20">
+                <p className="text-[11px] text-muted-foreground">Tự trả lời</p>
+                <p className="text-lg font-bold font-mono mt-0.5 text-emerald-600 dark:text-emerald-400">
+                  {(overview?.response.reply ?? stats.reply_count).toLocaleString('vi-VN')}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              {[
+                { label: 'Cao (≥ 80%)', count: confBuckets.high, bar: 'bg-emerald-500' },
+                { label: 'Trung bình (50% – 79%)', count: confBuckets.medium, bar: 'bg-amber-500' },
+                { label: 'Thấp (< 50%)', count: confBuckets.low, bar: 'bg-rose-500' },
+              ].map((b) => {
+                const pct = Math.round((b.count / confTotal) * 1000) / 10;
+                return (
+                  <div key={b.label} className="space-y-1">
+                    <div className="flex justify-between">
+                      <span className="font-medium text-foreground">{b.label}</span>
+                      <span className="font-mono text-muted-foreground">
+                        <strong className="text-foreground">{b.count.toLocaleString('vi-VN')}</strong> ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-muted overflow-hidden">
+                      <div className={`h-full rounded-full ${b.bar}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="border-border shadow-sm">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base font-semibold">Phân bổ theo Phim &amp; Tập</CardTitle>
+            <CardDescription className="text-xs">
+              Top phim và số tập được khán giả hỏi nhiều nhất trong bộ lọc hiện tại
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div className="space-y-2">
+              <p className="font-semibold text-muted-foreground">Top Phim</p>
+              {(overview?.by_film || []).length === 0 ? (
+                <p className="text-muted-foreground py-4">Chưa có dữ liệu phim.</p>
+              ) : (
+                (overview?.by_film || []).slice(0, 6).map((f) => (
+                  <div key={f.film_id} className="flex items-center justify-between gap-2 rounded-md bg-muted/30 px-2.5 py-1.5">
+                    <span className="truncate font-medium text-foreground">{resolveFilmTitle(f.film_id) || f.title}</span>
+                    <span className="font-mono font-semibold shrink-0">{f.total}</span>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="space-y-2">
+              <p className="font-semibold text-muted-foreground">Top Tập phim</p>
+              {(overview?.by_episode || []).length === 0 ? (
+                <p className="text-muted-foreground py-4">Chưa có bình luận nhắc số tập.</p>
+              ) : (
+                (overview?.by_episode || []).slice(0, 6).map((ep) => (
+                  <div
+                    key={`${ep.film_id}-${ep.episode}`}
+                    className="flex items-center justify-between gap-2 rounded-md bg-muted/30 px-2.5 py-1.5"
+                  >
+                    <span className="truncate font-medium text-foreground">
+                      {ep.film_id !== 'CHUNG' ? resolveFilmTitle(ep.film_id) || ep.title : ep.title} ·{' '}
+                      <span className="font-mono text-blue-600 dark:text-blue-400">Tập {ep.episode}</span>
+                    </span>
+                    <span className="font-mono font-semibold shrink-0">{ep.total}</span>
+                  </div>
+                ))
+              )}
+            </div>
           </CardContent>
         </Card>
       </div>
@@ -746,7 +921,10 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
               </div>
               <ExportMenu
                 filenamePrefix="lumaplay-events"
-                label="Xuất"
+                label="Xuất báo cáo"
+                serverUrl={(fmt) =>
+                  `${API_BASE_URL}/api/reports/export?format=${fmt}&report=messages&${buildFilterQs(false).toString()}`
+                }
                 getRows={() =>
                   filteredMessages.map((m) => ({
                     message_id: m.message_id,
