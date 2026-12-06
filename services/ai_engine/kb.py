@@ -638,6 +638,10 @@ def bm25_rank_cached(
 
         topic = str(row.get("topic") or "").lower()
         doc_ascii = strip_accents(_doc_text(row))
+        if topic == "brand_guideline" or row.get("source_id") == "KB0022":
+            continue
+        if topic == "technical_support" and intent != "technical_support":
+            continue
         if intent == "promo" and topic not in {"promo", "promotion"}:
             continue
         if (intent == topic) or (intent == "promo" and topic == "promotion") or (intent == "pricing" and topic == "subscription"):

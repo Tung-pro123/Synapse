@@ -291,11 +291,23 @@ def _detect_intent(
         "pho bien nhat", "xep hang", "bang xep hang", "trending", "quan tam nhat", "noi bat nhat",
     )):
         return "out_of_scope_ranking"
+    if topic_norm == "complaint" or any(kw in ascii_text for kw in (
+        "that vong", "buc minh", "sao chang ai tra loi", "chang ai tra loi",
+        "khong ai tra loi", "doi mai khong thay",
+    )):
+        return "complaint"
     if topic_norm in {"spoiler", "general_question", "qa"} or any(kw in ascii_text for kw in (
         "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
         "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
     )):
         return "qa"
+    if "?" not in ascii_text and not any(kw in ascii_text for kw in (
+        "loi ", "lag", "giat", "khong xem duoc", "hoan tien", "tru tien",
+    )) and any(kw in ascii_text for kw in (
+        "hay qua", "nghe lai may lan", "tuyet voi", "xuat sac",
+        "rat thich", "yeu thich", "cuon qua", "dinh qua", "hay vai", "xem di xem lai",
+    )):
+        return "feedback_positive"
     return "general"
 
 
@@ -492,14 +504,28 @@ def resolve_context(
             episode_number = int(last_ep["episode_number"])
             used_history = True
 
+    raw_topic = _field("topic")
+    raw_sentiment = _field("sentiment")
     intent = _detect_intent(
         content,
         has_film=bool(film_id),
         has_episode=episode_number is not None,
-        source_topic=_field("topic"),
+        source_topic=raw_topic,
         is_spam=bool(_field("spam") is True),
     )
-    sentiment = _infer_sentiment(_field("sentiment"), content, intent)
+    sentiment = _infer_sentiment(raw_sentiment, content, intent)
+    topic_norm = str(raw_topic or "").strip().lower()
+    sentiment_norm = str(raw_sentiment or "").strip().lower()
+    if (
+        intent == "general"
+        and "?" not in content
+        and (
+            (topic_norm == "feedback" and (sentiment_norm == "positive" or sentiment == "positive"))
+            or (sentiment_norm == "positive" and not topic_norm)
+        )
+    ):
+        intent = "feedback_positive"
+        sentiment = "positive"
     is_brand_account = kb.is_brand_account(user_id)
 
     context_resolution = "history_rule" if used_history else "rule"

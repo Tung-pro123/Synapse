@@ -877,5 +877,95 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
         self.assertTrue(r_promo_fu["trace"]["resolved_context"]["used_history"])
 
 
+class FeedbackAndComplaintTests(unittest.TestCase):
+    """Regression tests for positive feedback handling, complaint handoff, and internal/tech KB gating."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.engine = LumaResponseEngine(
+            kb=KnowledgeBase.load_default(),
+            llm_client=RotatingLLMClient(provider="none", api_keys=[]),
+        )
+
+    def test_positive_feedback_music_compliment_replies_warmly_without_tech_kb(self) -> None:
+        msg_with_meta = {
+            "message_id": "MSG007474",
+            "conversation_id": "POST00226",
+            "film_id": "FILM086",
+            "topic": "feedback",
+            "sentiment": "positive",
+            "content": "Đoạn nhạc cuối Mùa nước Bãi Sậy hay quá, mình nghe lại mấy lần.",
+            "created_at": "2026-10-01 01:16:56",
+        }
+        res = self.engine.process_envelope(msg_with_meta)
+        self.assertEqual(res["action"], "reply")
+        self.assertEqual(res["intent"], "feedback_positive")
+        self.assertEqual(res["sentiment"], "positive")
+        self.assertTrue(res["guardrail_passed"])
+        self.assertEqual(res["rag_sources"], ["KB0479"])
+        self.assertIn("Cảm ơn", res["reply_text"])
+        self.assertIn("Mùa nước Bãi Sậy", res["reply_text"])
+        self.assertNotIn("Video tải chậm", res["reply_text"])
+        self.assertLessEqual(len(res["reply_text"]), 350)
+
+        # Also verify when sent directly via interactive chat without topic/sentiment metadata
+        res_plain = self.engine.process_envelope({
+            "content": "Đoạn nhạc cuối Mùa nước Bãi Sậy hay quá, mình nghe lại mấy lần.",
+            "created_at": "2026-10-01 01:16:56",
+        })
+        self.assertEqual(res_plain["action"], "reply")
+        self.assertEqual(res_plain["intent"], "feedback_positive")
+        self.assertEqual(res_plain["rag_sources"], ["KB0479"])
+        self.assertTrue(res_plain["guardrail_passed"])
+
+    def test_positive_feedback_without_film_cites_platform_kb_not_tech(self) -> None:
+        res = self.engine.process_envelope({
+            "content": "Nhạc phim hôm nay hay quá, cảm giác xem rất cuốn!",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res["action"], "reply")
+        self.assertEqual(res["intent"], "feedback_positive")
+        self.assertTrue(res["guardrail_passed"])
+        self.assertEqual(res["rag_sources"], ["KB0001"])
+        self.assertNotIn("Video tải chậm", res["reply_text"])
+        self.assertNotIn("KB0013", res["rag_sources"])
+
+    def test_complaint_escalates_cleanly_without_quoting_brand_guideline(self) -> None:
+        cases = [
+            {
+                "content": "Tại sao chẳng ai trả lời mình vậy?",
+                "topic": "complaint",
+                "created_at": "2026-09-16 01:52:36",
+            },
+            {
+                "content": "Mình rất thất vọng vì đã liên hệ hỗ trợ về Người thợ Cửa Lạch hai lần rồi.",
+                "film_id": "FILM371",
+                "created_at": "2026-09-29 18:50:20",
+            },
+        ]
+        for msg in cases:
+            with self.subTest(content=msg["content"]):
+                res = self.engine.process_envelope(msg)
+                self.assertEqual(res["action"], "escalate")
+                self.assertEqual(res["intent"], "complaint_review")
+                self.assertEqual(res["escalation_reason"], "complaint_human_review")
+                self.assertNotIn("KB0020", res["rag_sources"])
+                self.assertNotIn("KB0022", res["rag_sources"])
+                self.assertNotIn("Lịch sự, ngắn gọn", res["reply_text"])
+
+    def test_negative_feedback_does_not_get_positive_thank_you(self) -> None:
+        res = self.engine.process_envelope({
+            "content": "Diễn xuất đoạn cuối chưa thuyết phục lắm.",
+            "film_id": "FILM086",
+            "topic": "feedback",
+            "sentiment": "negative",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertNotEqual(res["intent"], "feedback_positive")
+        self.assertNotIn("Cảm ơn bạn rất nhiều", res["reply_text"])
+        self.assertNotIn("KB0013", res["rag_sources"])
+        self.assertNotIn("KB0020", res["rag_sources"])
+
+
 if __name__ == "__main__":
     unittest.main()

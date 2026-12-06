@@ -36,6 +36,8 @@ CONTRACT_INTENT_MAP = {
     "legal": "legal_escalation",
     "security": "security_escalation",
     "refund_complaint": "refund_review",
+    "complaint": "complaint_review",
+    "feedback_positive": "feedback_positive",
     "spam": "spam",
     "out_of_scope_ranking": "out_of_scope_inquiry",
     "general": "general_inquiry",

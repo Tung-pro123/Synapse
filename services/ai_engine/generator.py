@@ -62,6 +62,14 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
     first = used_sources[0]
     table = first["source_table"]
 
+    if ctx.intent == "feedback_positive":
+        film_name = ctx.film_title or str(first.get("title") or "").removeprefix("Phim: ").strip()
+        target_phrase = film_name if ctx.film_title else "phim trên LumaPlay"
+        return _clip_reply(
+            f"Cảm ơn bạn rất nhiều vì đã yêu thích {target_phrase}! "
+            "LumaPlay luôn nỗ lực mang đến trải nghiệm xem phim tốt nhất cho bạn."
+        )
+
     if table == "schedule_history":
         if len(used_sources) == 1:
             film = kb.find_film(film_id=first.get("film_id"))
@@ -222,6 +230,20 @@ def generate_draft(
             escalation_reason="no_valid_source",
         )
 
+    # 4c. General Complaint -> HUMAN_REVIEW / ESCALATE (AUTO002)
+    if ctx.intent == "complaint":
+        return DraftResponse(
+            answer=(
+                "LumaPlay rất xin lỗi vì trải nghiệm chưa trọn vẹn của bạn. "
+                "Phản ánh của bạn đã được chuyển tới nhân viên CSKH kiểm tra và phản hồi trực tiếp cho bạn."
+            ),
+            citations=[],
+            confidence=0.35,
+            recommended_action="handoff",
+            generation_mode="policy_complaint_handoff",
+            escalation_reason="complaint_human_review",
+        )
+
     # 5. Missing/ambiguous entity reference -> CLARIFY (POL010)
     if ctx.needs_clarification:
         if ctx.ambiguity_reason == "ambiguous_film_for_episode" and ctx.candidate_films:
@@ -240,6 +262,17 @@ def generate_draft(
             confidence=0.35,
             recommended_action="clarify",
             generation_mode="clarify_rule",
+        )
+
+    # 5b. Positive viewer feedback -> warm grounded thank-you citing verified film/platform KB (POL001)
+    if ctx.intent == "feedback_positive" and retrieval.valid_sources:
+        used_sources = _select_used_sources(ctx, retrieval.valid_sources)
+        return DraftResponse(
+            answer=_render_deterministic_answer(ctx, used_sources, kb),
+            citations=[s["source_id"] for s in used_sources],
+            confidence=0.95,
+            recommended_action="auto_reply",
+            generation_mode="deterministic_grounded",
         )
 
     # 6. No valid source at query time -> Anti-hallucination abstention (POL002 / POL012 / AUTO005)

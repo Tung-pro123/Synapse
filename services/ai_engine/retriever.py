@@ -11,7 +11,7 @@ from .kb import KnowledgeBase, bm25_rank_cached
 from .text_utils import format_vn_datetime, parse_iso_datetime
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
-SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint", "out_of_scope_ranking"}
+SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint", "out_of_scope_ranking", "complaint"}
 
 
 @dataclass
@@ -170,7 +170,7 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
     # 1. Structured Schedule Lookup when schedule intent or film+episode resolved
     sched_valid: list[dict[str, Any]] = []
     sched_excluded: list[ExcludedSource] = []
-    if ctx.intent == "schedule" or (ctx.film_id is not None and ctx.episode_number is not None):
+    if ctx.intent == "schedule" or (ctx.intent != "feedback_positive" and ctx.film_id is not None and ctx.episode_number is not None):
         sched_valid, sched_excluded = _retrieve_schedules(ctx, kb)
         valid_sources.extend(sched_valid)
         excluded.extend(sched_excluded)
@@ -184,7 +184,7 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
         and not sched_valid
         and not sched_excluded
     )
-    if (ctx.intent == "film_info" or is_movie_without_schedule) and ctx.film_id:
+    if (ctx.intent == "film_info" or is_movie_without_schedule or ctx.intent == "feedback_positive") and ctx.film_id:
         for row in kb.get_catalog_knowledge(ctx.film_id):
             if row.get("topic") == "film_information":
                 ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
@@ -207,8 +207,33 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
                         )
                     )
 
+    # 2b. Positive feedback without a film KB record falls back to valid platform intro (KB0001)
+    if ctx.intent == "feedback_positive" and not valid_sources:
+        knowledge_rows = kb.get_table("knowledge")
+        platform_row = next(
+            (r for r in knowledge_rows if r.get("source_id") == "KB0001"),
+            next((r for r in knowledge_rows if r.get("topic") == "platform_information"), None),
+        )
+        if platform_row is not None:
+            ok, reason, detail = check_temporal_validity(platform_row, ctx.effective_query_time, ctx.as_of_time)
+            if ok:
+                enriched = dict(platform_row)
+                enriched["_score"] = 5.0
+                enriched["_summary"] = platform_row.get("title") or "Giới thiệu LumaPlay"
+                valid_sources.append(enriched)
+            else:
+                excluded.append(
+                    ExcludedSource(
+                        source_id=platform_row["source_id"],
+                        source_table=platform_row["source_table"],
+                        reason=reason or "INVALID",
+                        detail=detail or "",
+                        snapshot=platform_row,
+                    )
+                )
+
     # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
-    if (not valid_sources and ctx.intent not in {"schedule", "film_info"}) or ctx.intent in {
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "feedback_positive"}) or ctx.intent in {
         "pricing", "promo", "technical_support", "qa", "general",
     }:
         rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()
