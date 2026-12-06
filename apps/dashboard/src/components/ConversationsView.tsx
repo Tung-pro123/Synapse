@@ -623,6 +623,11 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                                 ? 'Hỏi lại làm rõ'
                                 : formatAction(m.action)}
                             </span>
+                            {m.metadata?.generation_mode && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground">
+                                {m.metadata.generation_mode}
+                              </span>
+                            )}
                           </>
                         )}
                       </div>
@@ -680,7 +685,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
               />
 
               <Button type="submit" size="sm" className="h-9 px-4" disabled={sending || !chatInput.trim()}>
-                <Send size={14} className="mr-1.5" /> Gửi
+                <Send size={14} className="mr-1.5" /> {sending ? 'AI đang trả lời...' : 'Gửi'}
               </Button>
             </form>
           </>

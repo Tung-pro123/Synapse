@@ -220,7 +220,7 @@ class RotatingLLMClient:
                 "stream": False,
                 "think": False,
                 "format": "json",
-                "options": {"temperature": 0.1},
+                "options": {"temperature": 0.2, "repeat_penalty": 1.15, "num_predict": 240},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},

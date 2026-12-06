@@ -247,6 +247,11 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
                     <strong className="text-foreground">Hành động đề xuất:</strong>{' '}
                     <span>{formatAction(lastResult.action)}</span>
                     {lastResult.context_applied ? ' • Đã áp dụng ngữ cảnh M3' : ''}
+                    {lastResult.metadata?.generation_mode ? (
+                      <span className="ml-2 font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground">
+                        {lastResult.metadata.generation_mode}
+                      </span>
+                    ) : null}
                   </p>
                   {lastResult.escalation_reason && (
                     <p>

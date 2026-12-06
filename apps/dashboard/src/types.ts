@@ -74,6 +74,7 @@ export interface MessageItem {
     priority?: string | null;
     spam?: boolean;
     created_at?: string | null;
+    generation_mode?: string | null;
   };
 }
 

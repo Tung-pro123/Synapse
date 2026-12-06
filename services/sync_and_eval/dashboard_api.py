@@ -517,11 +517,16 @@ async def import_track_results(source: Path) -> None:
             await asyncio.sleep(2)
 
 
-async def request_collector(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Proxy control or inference requests to the live Track 2 collector service."""
-    base = os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768").rstrip("/")
+async def request_collector(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """Proxy control or inference requests to the Track 2 collector or dedicated LLM engine."""
+    base = (base_url or os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768")).rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=65 if path == "respond" else 4) as client:
+        async with httpx.AsyncClient(timeout=75 if path == "respond" else 4) as client:
             response = await client.request(method, f"{base}/api/{path}", json=payload)
     except httpx.RequestError as error:
         raise HTTPException(503, "Bộ nhận Track 2 đang không phản hồi.") from error
@@ -981,10 +986,14 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
         },
     }
 
+    llm_base = os.getenv("SYNAPSE_LLM_URL") or os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768")
     try:
-        result = await request_collector("POST", "respond", envelope)
+        result = await request_collector("POST", "respond", envelope, base_url=llm_base)
     except HTTPException:
-        result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
+        try:
+            result = await request_collector("POST", "respond", envelope)
+        except HTTPException:
+            result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
 
     resolved_ctx = result.get("trace", {}).get("resolved_context", {})
     context_applied = bool(resolved_ctx.get("used_history"))
