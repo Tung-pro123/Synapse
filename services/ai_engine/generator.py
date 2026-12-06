@@ -69,6 +69,11 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
             f"Cảm ơn bạn rất nhiều vì đã yêu thích {target_phrase}! "
             "LumaPlay luôn nỗ lực mang đến trải nghiệm xem phim tốt nhất cho bạn."
         )
+    if ctx.intent == "off_topic":
+        return _clip_reply(
+            "Nội dung này không liên quan đến phim hoặc dịch vụ xem phim của LumaPlay nên mình chưa thể hỗ trợ thông tin ngoài phạm vi này. "
+            "Nếu bạn cần hỏi về phim, lịch chiếu hoặc gói cước LumaPlay, hãy nhắn cho mình nhé!"
+        )
 
     if table == "schedule_history":
         if len(used_sources) == 1:
@@ -244,6 +249,20 @@ def generate_draft(
             escalation_reason="complaint_human_review",
         )
 
+    # 4d. Subtitle / Season 2 / Content Request not in KB -> abstain cleanly instead of guessing schedules or legal KB
+    if ctx.intent == "content_request":
+        return DraftResponse(
+            answer=(
+                "Hiện LumaPlay chưa có thông tin chính thức trong kho tri thức về việc bổ sung phụ đề, "
+                "phần tiếp theo hoặc nội dung bạn đề xuất. Mình xin phép ghi nhận góp ý và chuyển nhân viên hỗ trợ kiểm tra thêm cho bạn."
+            ),
+            citations=[],
+            confidence=0.35,
+            recommended_action="handoff",
+            generation_mode="abstain_content_request",
+            escalation_reason="no_valid_source",
+        )
+
     # 5. Missing/ambiguous entity reference -> CLARIFY (POL010)
     if ctx.needs_clarification:
         if ctx.ambiguity_reason == "ambiguous_film_for_episode" and ctx.candidate_films:
@@ -264,16 +283,29 @@ def generate_draft(
             generation_mode="clarify_rule",
         )
 
-    # 5b. Positive viewer feedback -> warm grounded thank-you citing verified film/platform KB (POL001)
-    if ctx.intent == "feedback_positive" and retrieval.valid_sources:
-        used_sources = _select_used_sources(ctx, retrieval.valid_sources)
-        return DraftResponse(
-            answer=_render_deterministic_answer(ctx, used_sources, kb),
-            citations=[s["source_id"] for s in used_sources],
-            confidence=0.95,
-            recommended_action="auto_reply",
-            generation_mode="deterministic_grounded",
-        )
+    # 5b. Positive viewer feedback & off-topic notice -> grounded polite reply (or abstain if KB0001 invalid)
+    if ctx.intent in {"feedback_positive", "off_topic"}:
+        if retrieval.valid_sources:
+            used_sources = _select_used_sources(ctx, retrieval.valid_sources)
+            return DraftResponse(
+                answer=_render_deterministic_answer(ctx, used_sources, kb),
+                citations=[s["source_id"] for s in used_sources],
+                confidence=0.95,
+                recommended_action="auto_reply",
+                generation_mode="deterministic_grounded",
+            )
+        if ctx.intent == "off_topic":
+            return DraftResponse(
+                answer=(
+                    "Nội dung này không liên quan đến phim hoặc dịch vụ xem phim của LumaPlay nên mình chưa thể hỗ trợ thông tin ngoài phạm vi này. "
+                    "Nếu bạn cần hỏi về phim, lịch chiếu hoặc gói cước LumaPlay, hãy nhắn cho mình nhé!"
+                ),
+                citations=[],
+                confidence=0.35,
+                recommended_action="handoff",
+                generation_mode="abstain_off_topic",
+                escalation_reason="off_topic",
+            )
 
     # 6. No valid source at query time -> Anti-hallucination abstention (POL002 / POL012 / AUTO005)
     if not retrieval.valid_sources:

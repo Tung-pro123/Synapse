@@ -966,6 +966,104 @@ class FeedbackAndComplaintTests(unittest.TestCase):
         self.assertNotIn("KB0013", res["rag_sources"])
         self.assertNotIn("KB0020", res["rag_sources"])
 
+    def test_off_topic_chatter_and_non_lumaplay_questions_reply_out_of_scope(self) -> None:
+        cases = [
+            {
+                "content": "Bên mình có hỗ trợ mua vàng ko",
+                "film_id": "FILM338",
+                "created_at": "2026-09-20 19:33:16",
+            },
+            {
+                "content": "Mọi người ăn trưa món gì vậy?",
+                "topic": "other",
+                "film_id": "FILM151",
+                "created_at": "2026-09-15 08:49:35",
+            },
+            {
+                "content": "Hôm nay ở chỗ mọi người có mưa không?",
+                "topic": "other",
+                "film_id": "FILM511",
+                "created_at": "2026-09-15 15:19:26",
+            },
+            {
+                "content": "Thủ đô của Pháp là gì?",
+                "created_at": "2026-10-01 12:00:00",
+            },
+        ]
+        for msg in cases:
+            with self.subTest(content=msg["content"]):
+                res = self.engine.process_envelope(msg)
+                self.assertEqual(res["action"], "reply")
+                self.assertEqual(res["intent"], "off_topic")
+                self.assertEqual(res["rag_sources"], ["KB0001"])
+                self.assertTrue(res["guardrail_passed"])
+                self.assertIn("không liên quan", res["reply_text"].lower())
+
+        # Before KB0001 effective date (2026-09-01), off-topic still gives off-topic notice without invalid citation
+        early = self.engine.process_envelope({
+            "content": "Bên mình có hỗ trợ mua vàng ko",
+            "created_at": "2026-08-01 10:00:00",
+        })
+        self.assertEqual(early["action"], "escalate")
+        self.assertEqual(early["intent"], "off_topic")
+        self.assertEqual(early["rag_sources"], [])
+        self.assertEqual(early["escalation_reason"], "off_topic")
+        self.assertIn("không liên quan", early["reply_text"].lower())
+
+    def test_content_request_subtitles_and_season2_abstain_without_schedule_or_legal_leak(self) -> None:
+        cases = [
+            {
+                "content": "Ad có thể bổ sung phụ đề tiếng Nhật cho Bản vẽ Dốc Gió được không?",
+                "film_id": "FILM513",
+                "topic": "content_request",
+                "created_at": "2026-09-18 23:12:01",
+            },
+            {
+                "content": "Ad có thể bổ sung phụ đề tiếng Nhật cho Bản vẽ Dốc Gió được không?",
+                "film_id": "FILM513",
+                "created_at": "2026-09-18 23:12:01",
+            },
+            {
+                "content": "Bao giờ có phần 2 vậy ạ?",
+                "film_id": "FILM513",
+                "created_at": "2026-09-20 12:00:00",
+            },
+            {
+                "content": "Cho thêm phim tài liệu đi ạ",
+                "created_at": "2026-09-20 12:00:00",
+            },
+        ]
+        for msg in cases:
+            with self.subTest(content=msg["content"]):
+                res = self.engine.process_envelope(msg)
+                self.assertEqual(res["action"], "escalate")
+                self.assertEqual(res["intent"], "content_request")
+                self.assertEqual(res["rag_sources"], [])
+                self.assertNotIn("KB0023", res["rag_sources"])
+                self.assertNotIn("SCH2926", res["rag_sources"])
+                self.assertNotIn("Lịch phát sóng", res["reply_text"])
+
+    def test_spam_inbox_gift_without_flag_still_ignored(self) -> None:
+        res = self.engine.process_envelope({
+            "content": "Nhận quà liền tay 🎁 inbox ngay ngay ngay!!!",
+            "film_id": "FILM513",
+            "created_at": "2026-09-21 08:59:21",
+        })
+        self.assertEqual(res["action"], "ignore")
+        self.assertEqual(res["intent"], "spam")
+        self.assertEqual(res["reply_text"], "")
+
+    def test_general_questions_without_kb_do_not_mismatch_promo_or_frost_qa(self) -> None:
+        for text in ("Trên nền tảng có phụ đề tiếng Việt chứ?", "Có bản thuyết minh không ạ?"):
+            with self.subTest(text=text):
+                res = self.engine.process_envelope({
+                    "content": text,
+                    "topic": "general_question",
+                    "created_at": "2026-10-01 12:00:00",
+                })
+                self.assertEqual(res["action"], "escalate")
+                self.assertEqual(res["rag_sources"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,14 @@ from typing import Any
 
 from .kb import KnowledgeBase
 from .llm_client import RotatingLLMClient
-from .text_utils import VN_TZ, mask_pii, parse_iso_datetime, strip_accents
+from .text_utils import (
+    VN_TZ,
+    has_lumaplay_domain_signal,
+    is_explicit_off_topic,
+    mask_pii,
+    parse_iso_datetime,
+    strip_accents,
+)
 
 EPISODE_RE = re.compile(r"(?:\btập\b|\btap\b|\bep\.?)\s*(\d+)", re.IGNORECASE | re.UNICODE)
 TIME_RE = re.compile(r"\b(\d{1,2})[:h](\d{2})\b")
@@ -234,7 +241,9 @@ def _detect_intent(
     ascii_text = strip_accents(text)
     topic_norm = str(source_topic or "").strip().casefold()
     if is_spam or topic_norm == "spam" or any(kw in ascii_text for kw in (
-        "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua",
+        "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv",
+        "inbox nhan qua", "inbox ngay", "nhan qua lien tay", "nhan qua nhan qua",
+        "nhan qua mien phi", "click nhan qua", "mua follow",
         "viec nhe luong cao", "theo doi nhan qua", "bam theo doi", "tang qua mien phi",
     )):
         return "spam"
@@ -272,6 +281,17 @@ def _detect_intent(
         "dang ky goi", "gia han", "thanh toan",
     )):
         return "pricing"
+    if (
+        topic_norm == "content_request"
+        or (
+            not has_episode
+            and any(kw in ascii_text for kw in (
+                "bo sung phu de", "them phu de", "phu de tieng nhat", "phu de anh", "phu de tieng anh",
+                "cho them phim", "them phim tai lieu", "lam them phim", "phan 2", "phan hai", "season 2",
+            ))
+        )
+    ):
+        return "content_request"
     if has_film and not has_episode and any(kw in ascii_text for kw in (
         "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut",
         "goi nao", "can goi", "goi thap nhat", "goi toi thieu", "goi gi",
@@ -296,9 +316,13 @@ def _detect_intent(
         "khong ai tra loi", "doi mai khong thay",
     )):
         return "complaint"
+    if topic_norm != "feedback" and is_explicit_off_topic(text):
+        return "off_topic"
     if topic_norm in {"spoiler", "general_question", "qa"} or any(kw in ascii_text for kw in (
         "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
-        "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
+        "4k", "kenh ho tro", "gio ho tro", "lien he ho tro", "ho tro ky thuat",
+        "ho tro khach hang", "trung tam ho tro", "ho tro thiet bi", "ho tro 4k",
+        "ho tro tai", "lumaplay la gi", "nuoc ngoai", "spoiler",
     )):
         return "qa"
     if "?" not in ascii_text and not any(kw in ascii_text for kw in (
@@ -521,11 +545,23 @@ def resolve_context(
         and "?" not in content
         and (
             (topic_norm == "feedback" and (sentiment_norm == "positive" or sentiment == "positive"))
-            or (sentiment_norm == "positive" and not topic_norm)
+            or (sentiment_norm == "positive" and not topic_norm and has_lumaplay_domain_signal(content))
         )
     ):
         intent = "feedback_positive"
         sentiment = "positive"
+    elif (
+        intent == "general"
+        and topic_norm != "feedback"
+        and current_film is None
+        and episode_number is None
+        and not used_history
+        and not has_coref
+        and not is_next_ep
+        and not is_prev_ep
+        and not has_lumaplay_domain_signal(content)
+    ):
+        intent = "off_topic"
     is_brand_account = kb.is_brand_account(user_id)
 
     context_resolution = "history_rule" if used_history else "rule"

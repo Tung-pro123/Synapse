@@ -600,6 +600,83 @@ class KnowledgeBase:
         return cls(source_label="empty")
 
 
+def _query_matches_kb_domain(
+    row: dict[str, Any],
+    intent: str,
+    ascii_query: str,
+    requested_tiers: list[str],
+) -> bool:
+    """Prevent specialized policy/KB rows from leaking into unrelated intents or off-topic queries."""
+    topic = str(row.get("topic") or "").lower()
+    source_id = str(row.get("source_id") or "")
+    if topic == "brand_guideline" or source_id == "KB0022":
+        return False
+    if topic == "technical_support" or source_id in {"QA-17", "QA-18"}:
+        return intent == "technical_support"
+    if intent == "promo" and topic not in {"promo", "promotion"} and source_id != "QA-10":
+        return False
+    if source_id in {"KB0023", "QA-21"}:
+        return intent == "legal" or any(
+            kw in ascii_query for kw in ("ban quyen", "copyright", "dmca", "phap ly", "trai phep", "kien")
+        )
+    if source_id in {"KB0019", "QA-20"}:
+        return any(kw in ascii_query for kw in ("spoil", "tiet lo", "lo ket", "ke het"))
+    if topic in {"promo", "promotion"} or source_id == "QA-10":
+        return intent == "promo" or any(
+            kw in ascii_query for kw in ("thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "ma giam")
+        )
+    if topic == "account" or source_id in {"KB0015", "KB0016", "QA-19"}:
+        return intent in {"security", "technical_support"} or any(
+            kw in ascii_query for kw in ("mat khau", "password", "khoa", "otp", "tai khoan", "dang nhap", "quen")
+        )
+    if topic in {"payment", "payment_policy"} or source_id in {"QA-11", "QA-12"}:
+        return intent in {"pricing", "refund_complaint"} or any(
+            kw in ascii_query
+            for kw in ("thanh toan", "vi dien tu", "the noi dia", "the quoc te", "tru tien", "hoan tien", "hoan phi")
+        )
+    if topic in {"pricing", "subscription"} or source_id in {"QA-4", "QA-7", "QA-8", "QA-9", "QA-13"}:
+        return intent == "pricing" or bool(requested_tiers) or any(
+            kw in ascii_query
+            for kw in ("goi ", "gia ", "bang gia", "bao nhieu tien", "gia han", "4k", "offline", "ngoai tuyen", "thiet bi")
+        )
+    if source_id == "QA-3":
+        return any(
+            kw in ascii_query
+            for kw in ("thiet bi", "dien thoai", "mobile", "web", "tablet", "tv", "smart tv", "laptop", "may tinh")
+        )
+    if source_id in {"QA-15", "QA-16"}:
+        return intent == "schedule" or any(
+            kw in ascii_query for kw in ("frost", "lich", "chieu", "09/10", "10/10", "bai cu")
+        )
+    if source_id in {"KB0021", "QA-5"}:
+        return any(kw in ascii_query for kw in ("nuoc ngoai", "quoc gia", "viet nam", "pham vi", "khu vuc"))
+    if source_id in {"KB0001", "QA-2"}:
+        return (
+            any(kw in ascii_query for kw in ("lumaplay", "gioi thieu", "la gi", "du lieu gia lap"))
+            and not any(kw in ascii_query for kw in ("phu de", "thuyet minh"))
+        )
+    if source_id in {"KB0017", "KB0018"}:
+        return any(kw in ascii_query for kw in ("kenh ho tro", "gio ho tro", "tro giup", "lien he", "cskh", "nhan vien"))
+    return True
+
+
+_BM25_STOPWORDS = frozenset({
+    "a", "ai", "anh", "ba", "ban", "bao", "bay", "ben", "bi", "bo", "ca", "cac", "cai", "can", "cho",
+    "chua", "co", "con", "cua", "cung", "cu", "da", "dang", "day", "de", "den", "di", "do", "duoc",
+    "em", "gi", "hay", "het", "hoi", "hom", "hong", "khi", "khong", "ko", "la", "lai", "lam", "len",
+    "luc", "ma", "minh", "moi", "muon", "na", "nao", "nay", "nen", "neu", "ngay", "nguoi", "nha",
+    "nhe", "nhi", "nhieu", "nhu", "nhung", "nua", "o", "oi", "phai", "qua", "ra", "rat", "roi",
+    "sao", "sau", "se", "ta", "tai", "thay", "the", "them", "thi", "toi", "tren", "trong", "tu",
+    "va", "vao", "vay", "ve", "vi", "voi", "vua", "xem", "xin", "ad", "admin",
+    "à", "ạ", "bạn", "bên", "bị", "cả", "cần", "chưa", "có", "còn", "của", "cũng", "cứ", "đã",
+    "đang", "đây", "đến", "để", "đi", "đó", "được", "gì", "hết", "hỏi", "hôm", "hông", "không",
+    "là", "lại", "làm", "lên", "lúc", "mà", "mình", "mọi", "mới", "muốn", "nào", "này", "nên",
+    "nếu", "người", "nhà", "nhé", "nhỉ", "nhiều", "như", "nhưng", "nữa", "ở", "ơi", "phải",
+    "quá", "rất", "rồi", "tại", "thấy", "thế", "thêm", "thì", "tôi", "trên", "từ", "và", "vào",
+    "vậy", "về", "vì", "với", "vừa",
+})
+
+
 def bm25_rank_cached(
     query_text: str,
     rows: list[dict[str, Any]],
@@ -613,7 +690,8 @@ def bm25_rank_cached(
     if not rows:
         return []
     query_tokens = set(tokenize(query_text, include_ascii=True))
-    if not query_tokens:
+    meaningful_tokens = {tok for tok in query_tokens if tok not in _BM25_STOPWORDS and len(tok) > 1}
+    if not meaningful_tokens:
         return []
     n_docs = len(rows)
     ascii_query = strip_accents(query_text)
@@ -626,23 +704,22 @@ def bm25_rank_cached(
     for row, counts, length in zip(rows, doc_tokens, doc_lengths):
         if not length:
             continue
+        matched_terms = meaningful_tokens.intersection(counts)
+        if not matched_terms:
+            continue
         score = 0.0
-        for term in query_tokens.intersection(counts):
+        for term in matched_terms:
             freq_df = df[term]
             idf = math.log1p((n_docs - freq_df + 0.5) / (freq_df + 0.5))
             tf = counts[term]
             score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / max(avg_len, 1.0)))
 
-        if score <= 0:
+        if score < 0.6:
             continue
 
         topic = str(row.get("topic") or "").lower()
         doc_ascii = strip_accents(_doc_text(row))
-        if topic == "brand_guideline" or row.get("source_id") == "KB0022":
-            continue
-        if topic == "technical_support" and intent != "technical_support":
-            continue
-        if intent == "promo" and topic not in {"promo", "promotion"}:
+        if not _query_matches_kb_domain(row, intent, ascii_query, requested_tiers):
             continue
         if (intent == topic) or (intent == "promo" and topic == "promotion") or (intent == "pricing" and topic == "subscription"):
             score += 1.5

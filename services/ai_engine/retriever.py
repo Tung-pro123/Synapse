@@ -11,7 +11,9 @@ from .kb import KnowledgeBase, bm25_rank_cached
 from .text_utils import format_vn_datetime, parse_iso_datetime
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
-SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint", "out_of_scope_ranking", "complaint"}
+SHORT_CIRCUIT_INTENTS = {
+    "spam", "legal", "security", "refund_complaint", "out_of_scope_ranking", "complaint", "content_request",
+}
 
 
 @dataclass
@@ -170,7 +172,11 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
     # 1. Structured Schedule Lookup when schedule intent or film+episode resolved
     sched_valid: list[dict[str, Any]] = []
     sched_excluded: list[ExcludedSource] = []
-    if ctx.intent == "schedule" or (ctx.intent != "feedback_positive" and ctx.film_id is not None and ctx.episode_number is not None):
+    if ctx.intent == "schedule" or (
+        ctx.intent not in {"feedback_positive", "off_topic"}
+        and ctx.film_id is not None
+        and ctx.episode_number is not None
+    ):
         sched_valid, sched_excluded = _retrieve_schedules(ctx, kb)
         valid_sources.extend(sched_valid)
         excluded.extend(sched_excluded)
@@ -207,8 +213,8 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
                         )
                     )
 
-    # 2b. Positive feedback without a film KB record falls back to valid platform intro (KB0001)
-    if ctx.intent == "feedback_positive" and not valid_sources:
+    # 2b. Positive feedback without a film KB record & off-topic scope notice ground on platform intro (KB0001)
+    if ctx.intent in {"feedback_positive", "off_topic"} and not valid_sources:
         knowledge_rows = kb.get_table("knowledge")
         platform_row = next(
             (r for r in knowledge_rows if r.get("source_id") == "KB0001"),
@@ -233,7 +239,7 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
                 )
 
     # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
-    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "feedback_positive"}) or ctx.intent in {
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "feedback_positive", "off_topic"}) or ctx.intent in {
         "pricing", "promo", "technical_support", "qa", "general",
     }:
         rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()
