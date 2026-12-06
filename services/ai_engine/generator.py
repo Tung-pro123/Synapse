@@ -50,7 +50,7 @@ def _select_used_sources(ctx: ResolvedContext, valid_sources: list[dict[str, Any
         return sched_sources[:2] if ctx.episode_number is None else sched_sources[:1]
 
     ascii_query = strip_accents(ctx.rewritten_query)
-    if ctx.intent == "pricing" and any(kw in ascii_query for kw in ("cac goi", "bang gia", "re nhat", "tat ca", "nhung goi")):
+    if ctx.intent == "pricing" and any(kw in ascii_query for kw in ("cac goi", "bang gia", "re nhat", "tat ca", "nhung goi", "nang ", "len ", "chuyen goi")):
         pricing_sources = [s for s in valid_sources if s.get("topic") in {"pricing", "subscription"}]
         if pricing_sources:
             return pricing_sources[:2]

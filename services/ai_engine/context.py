@@ -254,17 +254,20 @@ def _detect_intent(
         "loi thanh toan", "boi thuong", "hoan lai", "mua nham goi",
     )):
         return "refund_complaint"
-    if any(kw in ascii_text for kw in (
-        "thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam"
-    )):
+    if topic_norm in {"promo", "promotion"} or any(kw in ascii_text for kw in (
+        "thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam",
+    )) or re.search(r"\b(?:thu\s+ma|nhap\s+ma|ma\s+do|ma\s+nay)\b", ascii_text) or (
+        re.search(r"\bma\b", ascii_text) and any(k in ascii_text for k in ("het han", "con han", "dung duoc", "ap dung"))
+    ):
         return "promo"
-    if any(kw in ascii_text for kw in (
+    if topic_norm in {"technical_issue", "technical_support"} or any(kw in ascii_text for kw in (
         "e103", "v502", "ma loi", "tai cham", "khong phat duoc", "khong mo duoc",
         "giat lag", "quen mat khau", "bi loi",
     )):
         return "technical_support"
     if any(kw in ascii_text for kw in (
         "goi free", "goi cine", "goi plus", "goi premium", "goi vip", "goi tieu chuan",
+        "nang goi", "nang cap goi", "nang tu", "len plus", "len premium", "len cine", "chuyen goi",
         "gia goi", "gia niem yet", "bao nhieu tien", "cuoc", "phi ", "bang gia",
         "dang ky goi", "gia han", "thanh toan",
     )):
@@ -275,30 +278,24 @@ def _detect_intent(
         "mo duoc", "bao nhieu phut", "phim le", "phim bo", "quoc gia", "do tuoi",
     )) and not any(kw in ascii_text for kw in ("lich", "chieu", "phat song", "may gio", "khi nao", "bao gio")):
         return "film_info"
-    if any(kw in ascii_text for kw in (
-        "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio", "tap ", "ep "
+    if topic_norm in {"pricing", "subscription"}:
+        return "pricing"
+    if topic_norm in {"release_schedule", "episode_availability"} or any(kw in ascii_text for kw in (
+        "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio", "tap ", "ep ", "phan "
     )):
         return "schedule"
-    if has_film and not has_episode and any(kw in ascii_text for kw in (
-        "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut", "goi nao", "can goi"
-    )):
-        return "film_info"
-    if topic_norm in {"complaint", "feedback", "other"} or any(kw in ascii_text for kw in (
-        "that vong", "buc minh", "lien he ho tro",
-    )):
-        return "general"
-    if has_film or has_episode:
+    if has_episode:
         return "schedule"
-    if any(kw in ascii_text for kw in (
-        "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
-        "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
-    )):
-        return "qa"
     if any(kw in ascii_text for kw in (
         "dang hot", "phim hot", "top phim", "nhieu nguoi xem nhat", "xem nhieu nhat",
         "pho bien nhat", "xep hang", "bang xep hang", "trending", "quan tam nhat", "noi bat nhat",
     )):
         return "out_of_scope_ranking"
+    if topic_norm in {"spoiler", "general_question", "qa"} or any(kw in ascii_text for kw in (
+        "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
+        "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
+    )):
+        return "qa"
     return "general"
 
 
@@ -574,15 +571,30 @@ def resolve_context(
         needs_clarification = True
         ambiguity_reason = "missing_film_and_episode"
 
+    promo_history_code: str | None = None
+    if intent == "promo" and "thu20" not in ascii_content:
+        for turn in reversed(combined_history):
+            turn_ascii = strip_accents(str(turn.get("content") or ""))
+            if "thu20" in turn_ascii:
+                promo_history_code = "THU20"
+                used_history = True
+                context_resolution = "history_rule"
+                break
+
     rewritten_parts = [content]
+    context_tags = []
     if used_history:
-        context_tags = []
-        if film_title:
-            context_tags.append(f"phim {film_title}")
-        if episode_number is not None and _extract_episode_number(content) is None:
-            context_tags.append(f"tập {episode_number}")
-        if context_tags:
-            rewritten_parts.append(f"[{', '.join(context_tags)}]")
+        if intent in {"schedule", "film_info"}:
+            if film_title:
+                context_tags.append(f"phim {film_title}")
+            if episode_number is not None and _extract_episode_number(content) is None:
+                context_tags.append(f"tập {episode_number}")
+        if promo_history_code:
+            context_tags.append(f"chương trình {promo_history_code}, khuyến mãi")
+    if intent == "promo" and "khuyen mai" not in ascii_content and "khuyến mãi" not in " ".join(context_tags):
+        context_tags.append("khuyến mãi")
+    if context_tags:
+        rewritten_parts.append(f"[{', '.join(context_tags)}]")
     rewritten_query = " ".join(part for part in rewritten_parts if part).strip()
 
     return ResolvedContext(

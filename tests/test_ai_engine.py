@@ -829,6 +829,53 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
         self.assertEqual(r_spam_flag["action"], "ignore")
         self.assertEqual(r_spam_flag["reply_text"], "")
 
+        # Movie post thread follow-ups on upgrade & expired promo code must NOT hijack to movie catalog
+        r_upgrade = self.engine.process_envelope({
+            "type": "event",
+            "payload": {
+                "message_id": "m-upgrade-cine-plus",
+                "conversation_id": "POST00027",
+                "film_id": "FILM025",
+                "topic": "subscription",
+                "content": "Mình muốn nâng từ CINE lên PLUS",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-27T10:49:03+07:00",
+            },
+        })
+        self.assertEqual(r_upgrade["action"], "reply")
+        self.assertTrue(any(cid in r_upgrade["rag_sources"] for cid in ("KB0003", "KB0004")))
+        self.assertNotIn("phim lẻ", r_upgrade["reply_text"].lower())
+
+        # Promo code follow-up in same thread inherits THU20 context & cites KB0008 (expired after 30/09)
+        self.engine.process_envelope({
+            "type": "event",
+            "payload": {
+                "message_id": "m-promo-prev",
+                "conversation_id": "POST00027-promo",
+                "film_id": "FILM025",
+                "topic": "promotion",
+                "content": "Mã THU20 còn dùng được không ạ?",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-27T23:52:01+07:00",
+            },
+        })
+        r_promo_fu = self.engine.process_envelope({
+            "type": "event",
+            "payload": {
+                "message_id": "m-promo-fu",
+                "conversation_id": "POST00027-promo",
+                "film_id": "FILM025",
+                "topic": "promotion",
+                "content": "Thử mã mà báo hết hạn rồi 😭",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-30T16:10:57+07:00",
+            },
+        })
+        self.assertEqual(r_promo_fu["action"], "reply")
+        self.assertEqual(r_promo_fu["rag_sources"], ["KB0008"])
+        self.assertIn("THU20", r_promo_fu["reply_text"])
+        self.assertTrue(r_promo_fu["trace"]["resolved_context"]["used_history"])
+
 
 if __name__ == "__main__":
     unittest.main()
