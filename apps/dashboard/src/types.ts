@@ -75,6 +75,7 @@ export interface MessageItem {
     spam?: boolean;
     created_at?: string | null;
     generation_mode?: string | null;
+    trace_steps?: string[];
   };
 }
 

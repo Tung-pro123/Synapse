@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Clock, Play, Send, Sparkles } from 'lucide-react';
+import { CheckCircle2, Clock, Play, Plus, Send, Sparkles, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -33,6 +33,89 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
     safePct: 100,
     kbTotal: 0,
   });
+
+  interface EvalCaseRow {
+    test_id: string;
+    question: string;
+    film_id: string;
+    question_time: string;
+    expected_action: 'reply' | 'escalate' | 'ignore';
+    expected_source_prefix: string;
+    expected_keywords: string[];
+  }
+  interface EvalRunSummary {
+    total: number;
+    passed: number;
+    failed: number;
+    pass_rate: number;
+    precision_at_10: number;
+    recall_at_10: number;
+    f1_score: number;
+    avg_latency_ms: number;
+    baseline_pass_rate: number;
+    results: {
+      test_id: string;
+      question: string;
+      film_id: string;
+      question_time: string;
+      expected: string;
+      actual: string;
+      sources: string[];
+      status: 'PASS' | 'FAIL';
+      latency_ms: number;
+    }[];
+  }
+
+  const [evalCases, setEvalCases] = useState<EvalCaseRow[]>([]);
+  const [evalSummary, setEvalSummary] = useState<EvalRunSummary | null>(null);
+  const [runningEval, setRunningEval] = useState(false);
+
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/api/eval/cases`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.cases) setEvalCases(d.cases);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleRunAllTests = async (casesOverride?: EvalCaseRow[]) => {
+    setRunningEval(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/eval/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cases: casesOverride ?? evalCases }),
+      });
+      if (res.ok) {
+        const data: EvalRunSummary = await res.json();
+        setEvalSummary(data);
+        toast.success(`Đã chạy ${data.total} test cases: ${data.passed}/${data.total} PASS`);
+      } else {
+        toast.error('Không thể chạy bộ kiểm thử tự động');
+      }
+    } catch {
+      toast.error('Lỗi kết nối khi chạy kiểm thử');
+    } finally {
+      setRunningEval(false);
+    }
+  };
+
+  const handleAddEvalCase = () => {
+    const nextIdx = evalCases.length + 1;
+    setEvalCases((prev) => [
+      ...prev,
+      {
+        test_id: `TC0${nextIdx}`,
+        question: 'Gói CINE giá bao nhiêu?',
+        film_id: '',
+        question_time: askTime,
+        expected_action: 'reply',
+        expected_source_prefix: 'kb://lumaplay/',
+        expected_keywords: ['cine'],
+      },
+    ]);
+  };
 
   useEffect(() => {
     const fetchEval = async () => {
@@ -272,6 +355,212 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
           </CardContent>
         </Card>
       </div>
+
+      {/* Module 03: Automated Test Suite Runner & RAG Evaluation */}
+      <Card className="border-border shadow-sm">
+        <CardHeader className="pb-3 flex flex-wrap flex-row items-center justify-between gap-3">
+          <div>
+            <CardTitle className="text-base font-semibold">
+              Kiểm thử Tự động &amp; Đánh giá Mô hình (Automated Test Runner)
+            </CardTitle>
+            <CardDescription className="text-xs">
+              Chạy trực tiếp trên pipeline RAG thật • Mentor có thể sửa input / kỳ vọng và chạy lại ngay
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={handleAddEvalCase} className="gap-1.5">
+              <Plus size={14} /> Thêm Test Case
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={runningEval}
+              onClick={() => handleRunAllTests()}
+              className="gap-1.5"
+            >
+              <Play size={14} /> {runningEval ? 'Đang chạy...' : 'Chạy tất cả Test'}
+            </Button>
+          </div>
+        </CardHeader>
+
+        <CardContent className="space-y-5">
+          {evalSummary && (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="p-3 rounded-lg border border-border bg-muted/20">
+                  <p className="text-xs text-muted-foreground">Precision@10</p>
+                  <p className="text-xl font-bold font-mono mt-0.5">
+                    {(evalSummary.precision_at_10 * 100).toFixed(1)}%
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-border bg-muted/20">
+                  <p className="text-xs text-muted-foreground">Recall@10</p>
+                  <p className="text-xl font-bold font-mono mt-0.5">
+                    {(evalSummary.recall_at_10 * 100).toFixed(1)}%
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-border bg-muted/20">
+                  <p className="text-xs text-muted-foreground">F1-Score</p>
+                  <p className="text-xl font-bold font-mono mt-0.5">
+                    {(evalSummary.f1_score * 100).toFixed(1)}%
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-border bg-muted/20">
+                  <p className="text-xs text-muted-foreground">Độ trễ trung bình</p>
+                  <p className="text-xl font-bold font-mono mt-0.5">{evalSummary.avg_latency_ms}ms</p>
+                </div>
+              </div>
+
+              {/* Baseline Comparison Bars (AI Analytics Style) */}
+              <div className="p-3.5 rounded-lg border border-border bg-muted/15 space-y-2.5">
+                <p className="text-xs font-semibold">So sánh hiệu năng với Baseline (cùng tập kiểm thử)</p>
+                <div className="space-y-2 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span className="font-medium">Synapse RAG + Time Machine + Guardrails</span>
+                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                        {evalSummary.pass_rate}% PASS ({evalSummary.passed}/{evalSummary.total})
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-muted overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-zinc-900 dark:bg-zinc-100"
+                        style={{ width: `${evalSummary.pass_rate}%` }}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-muted-foreground">
+                      <span>Baseline (Tìm từ khóa đơn thuần)</span>
+                      <span className="font-mono">{evalSummary.baseline_pass_rate}% PASS</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-muted overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-zinc-400"
+                        style={{ width: `${evalSummary.baseline_pass_rate}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Editable Test Cases Table */}
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-muted-foreground">
+              Danh sách Test Case độc lập (Có thể sửa trực tiếp câu hỏi / mã phim / kỳ vọng trước khi chạy)
+            </p>
+            <div className="overflow-x-auto border border-border rounded-lg">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-20">Mã</TableHead>
+                    <TableHead>Câu hỏi đầu vào</TableHead>
+                    <TableHead className="w-28">Mã phim</TableHead>
+                    <TableHead className="w-36">Kỳ vọng</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {evalCases.map((tc, idx) => (
+                    <TableRow key={tc.test_id + idx}>
+                      <TableCell className="font-mono text-xs font-semibold">{tc.test_id}</TableCell>
+                      <TableCell>
+                        <Input
+                          value={tc.question}
+                          onChange={(e) =>
+                            setEvalCases((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, question: e.target.value } : row)),
+                            )
+                          }
+                          className="h-7 text-xs"
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          value={tc.film_id}
+                          onChange={(e) =>
+                            setEvalCases((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, film_id: e.target.value } : row)),
+                            )
+                          }
+                          placeholder="(Trống)"
+                          className="h-7 text-xs font-mono"
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={tc.expected_action}
+                          onChange={(e) =>
+                            setEvalCases((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, expected_action: e.target.value as EvalCaseRow['expected_action'] }
+                                  : row,
+                              ),
+                            )
+                          }
+                          className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs"
+                        >
+                          <option value="reply">Trả lời (reply)</option>
+                          <option value="escalate">Hỗ trợ (escalate)</option>
+                          <option value="ignore">Bỏ qua (ignore)</option>
+                        </select>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </div>
+
+          {/* Results Table */}
+          {evalSummary && (
+            <div className="overflow-x-auto border border-border rounded-lg">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-16">Mã</TableHead>
+                    <TableHead>Kỳ vọng</TableHead>
+                    <TableHead>Kết quả thực tế (RAG)</TableHead>
+                    <TableHead className="w-24">Trạng thái</TableHead>
+                    <TableHead className="w-20 text-right">Độ trễ</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {evalSummary.results.map((r) => (
+                    <TableRow key={r.test_id}>
+                      <TableCell className="font-mono text-xs font-semibold">{r.test_id}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{r.expected}</TableCell>
+                      <TableCell className="text-xs max-w-[340px]">
+                        <p className="truncate">{r.actual}</p>
+                        {r.sources.length > 0 && (
+                          <p className="font-mono text-[11px] text-blue-600 dark:text-blue-400">
+                            {r.sources.join(', ')}
+                          </p>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <span
+                          className={`inline-flex items-center gap-1 text-xs font-mono font-semibold ${
+                            r.status === 'PASS'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {r.status === 'PASS' ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                          {r.status}
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs">{r.latency_ms}ms</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <Card className="border-border shadow-sm">
         <CardHeader className="pb-2">

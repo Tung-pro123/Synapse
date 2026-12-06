@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { CheckCheck, Clock, CornerDownRight, Plus, Search, Send, Users } from 'lucide-react';
+import { BookOpen, CheckCheck, Clock, CornerDownRight, GitBranch, Plus, Search, Send, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -71,6 +71,36 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
   const [scopeFilter, setScopeFilter] = useState<ThreadScopeFilter>('all');
   const [channelFilter, setChannelFilter] = useState<'all' | 'facebook' | 'youtube' | 'tiktok'>('all');
   const [caseActionFilter, setCaseActionFilter] = useState<'all' | ActionType>('all');
+  const [openTraceIds, setOpenTraceIds] = useState<Record<string, boolean>>({});
+  const [citationPreview, setCitationPreview] = useState<{
+    msgId: string;
+    source_uri: string;
+    table: string;
+    title: string;
+    content: string;
+    valid_from: string;
+    valid_to: string;
+  } | null>(null);
+
+  const handlePreviewCitation = async (msgId: string, rawSource: string) => {
+    const uri = rawSource.startsWith('kb://') ? rawSource : `kb://lumaplay/${rawSource}`;
+    if (citationPreview && citationPreview.msgId === msgId && citationPreview.source_uri === uri) {
+      setCitationPreview(null);
+      return;
+    }
+    const cleanId = uri.replace('kb://lumaplay/', '');
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/kb/source/${encodeURIComponent(cleanId)}`);
+      if (res.ok) {
+        const data = await res.json();
+        setCitationPreview({ msgId, ...data });
+      } else {
+        toast.info(`Không tìm thấy nội dung chi tiết cho ${uri}`);
+      }
+    } catch {
+      toast.error('Không thể tải nội dung trích dẫn');
+    }
+  };
   const [chatInput, setChatInput] = useState('');
   const [sendMode, setSendMode] = useState<'viewer' | 'admin'>('viewer');
   const [sending, setSending] = useState(false);
@@ -528,12 +558,16 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                 const confPct = Math.round((m.confidence || 0) * 100);
                 const parentId = m.metadata?.parent_message_id;
                 const isHighlighted = highlightedMsgId === m.message_id;
-                const sourcesText =
-                  m.rag_sources.length > 0
-                    ? m.rag_sources
-                        .map((s) => (s.startsWith('kb://') ? s : `kb://lumaplay/${s}`))
-                        .join(', ')
-                    : 'Chưa có nguồn';
+                const isTraceOpen = Boolean(openTraceIds[m.message_id]);
+                const traceSteps =
+                  m.metadata?.trace_steps && m.metadata.trace_steps.length > 0
+                    ? m.metadata.trace_steps
+                    : [
+                        `Đầu vào: "${(m.raw_text || m.text || '').slice(0, 70)}"`,
+                        `Ngữ cảnh M3: ${parentId ? `Nối tiếp hội thoại từ #${parentId}` : 'Câu hỏi độc lập'}`,
+                        `Truy xuất RAG: ${m.rag_sources.length > 0 ? m.rag_sources.join(', ') : 'Không tìm thấy nguồn phù hợp'}`,
+                        `Guardrails & Kết quả: ${formatAction(m.action)} • Độ tin cậy ${confPct}% (${m.latency_ms || 0}ms)`,
+                      ];
 
                 return (
                   <div
@@ -593,8 +627,27 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                           </span>
                         ) : (
                           <>
-                            <span className="font-mono text-blue-600 dark:text-blue-400">
-                              Nguồn: {sourcesText}
+                            <span className="flex flex-wrap items-center gap-1.5 font-mono text-blue-600 dark:text-blue-400">
+                              <span>Nguồn:</span>
+                              {m.rag_sources.length > 0 ? (
+                                m.rag_sources.map((src) => {
+                                  const uri = src.startsWith('kb://') ? src : `kb://lumaplay/${src}`;
+                                  return (
+                                    <button
+                                      key={uri}
+                                      type="button"
+                                      onClick={() => handlePreviewCitation(m.message_id, uri)}
+                                      className="inline-flex items-center gap-1 underline decoration-dotted hover:text-blue-800 dark:hover:text-blue-300"
+                                      title="Nhấn để xem nội dung nguồn trích dẫn"
+                                    >
+                                      <BookOpen size={11} />
+                                      {uri}
+                                    </button>
+                                  );
+                                })
+                              ) : (
+                                <span className="text-muted-foreground">Chưa có nguồn</span>
+                              )}
                             </span>
                             <span
                               className={`font-mono font-medium ${
@@ -605,6 +658,18 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                             >
                               Độ tin cậy: {confPct}%
                             </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenTraceIds((prev) => ({
+                                  ...prev,
+                                  [m.message_id]: !prev[m.message_id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-foreground/80 hover:text-foreground underline decoration-dotted"
+                            >
+                              <GitBranch size={11} /> {isTraceOpen ? 'Ẩn truy vết' : 'Xem truy vết'}
+                            </button>
                             {parentId && (
                               <span className="text-blue-600 dark:text-blue-400">
                                 Có ngữ cảnh nối tiếp
@@ -631,6 +696,43 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                           </>
                         )}
                       </div>
+
+                      {!isAdminMsg && citationPreview?.msgId === m.message_id && (
+                        <div className="max-w-[82%] rounded-xl border border-blue-500/30 bg-blue-500/5 p-3 text-xs space-y-1.5 text-left">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="font-mono font-semibold text-blue-600 dark:text-blue-400">
+                              {citationPreview.source_uri} ({citationPreview.table})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setCitationPreview(null)}
+                              className="text-muted-foreground hover:text-foreground"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                          <p className="font-medium text-foreground">{citationPreview.title}</p>
+                          <p className="text-muted-foreground leading-relaxed">{citationPreview.content}</p>
+                          {(citationPreview.valid_from || citationPreview.valid_to) && (
+                            <p className="font-mono text-[11px] text-muted-foreground">
+                              Hiệu lực: {citationPreview.valid_from || 'Mọi lúc'} → {citationPreview.valid_to || 'Hiện tại'}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {!isAdminMsg && isTraceOpen && (
+                        <div className="max-w-[82%] rounded-xl border border-border bg-muted/40 p-3 text-xs space-y-1.5 text-left">
+                          <p className="font-semibold text-foreground flex items-center gap-1.5">
+                            <GitBranch size={12} /> Luồng truy vết xử lý AI ({m.latency_ms || 0}ms)
+                          </p>
+                          <ol className="space-y-1 pl-4 list-decimal text-muted-foreground">
+                            {traceSteps.map((step, i) => (
+                              <li key={i} className="leading-snug">{step}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
                     </div>
                   </div>
                 );

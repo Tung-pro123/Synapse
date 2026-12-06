@@ -212,7 +212,7 @@ async def load_all(db_path: Path | None = None, export_json: bool = True) -> dic
         )
         counts["Schedule_History"] = len(film_sheets.get("Schedule_History", []))
 
-        await db.execute("DELETE FROM kb_knowledge")
+        await db.execute("DELETE FROM kb_knowledge WHERE source_id NOT LIKE 'KB_ADMIN_%'")
         await db.executemany(
             """
             INSERT INTO kb_knowledge

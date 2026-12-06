@@ -1,10 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  Bar,
+  BarChart,
   Cell,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip as RechartsTooltip,
+  XAxis,
+  YAxis,
 } from 'recharts';
 import { ArrowRight, Plug, PlugZap, Radio, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -82,6 +86,9 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [filterText, setFilterText] = useState('');
   const [actionFilter, setActionFilter] = useState<'all' | ActionType>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'youtube' | 'facebook'>('all');
+  const [sentimentFilter, setSentimentFilter] = useState<'all' | 'positive' | 'neutral' | 'negative'>('all');
+  const [filmFilter, setFilmFilter] = useState('');
 
   const buildDateQs = () => {
     const params = new URLSearchParams();
@@ -237,7 +244,27 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     );
   };
 
-  const topicCounts = messages.reduce<Record<string, number>>((acc, m) => {
+  const filteredBase = messages.filter((m) => {
+    if (platformFilter !== 'all' && !(m.channel || '').toLowerCase().includes(platformFilter)) return false;
+    if (sentimentFilter !== 'all' && (m.sentiment || 'neutral').toLowerCase() !== sentimentFilter) return false;
+    if (filmFilter.trim()) {
+      const f = filmFilter.trim().toLowerCase();
+      if (!(m.metadata?.film_id || '').toLowerCase().includes(f)) return false;
+    }
+    if (actionFilter !== 'all' && m.action !== actionFilter) return false;
+    if (filterText) {
+      const q = filterText.toLowerCase();
+      return (
+        (m.raw_text || m.text || '').toLowerCase().includes(q) ||
+        formatPlatformName(m.channel).toLowerCase().includes(q) ||
+        formatTopic(m.intent).toLowerCase().includes(q) ||
+        (m.metadata?.film_id || '').toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const topicCounts = filteredBase.reduce<Record<string, number>>((acc, m) => {
     const key = formatTopic(m.intent);
     acc[key] = (acc[key] || 0) + 1;
     return acc;
@@ -256,7 +283,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     .slice(0, 6);
   const maxTopicCount = Math.max(topicData[0]?.count || 1, 1);
 
-  const platformCounts = messages.reduce<Record<string, number>>((acc, m) => {
+  const platformCounts = filteredBase.reduce<Record<string, number>>((acc, m) => {
     const label = formatPlatformName(m.channel);
     acc[label] = (acc[label] || 0) + 1;
     return acc;
@@ -280,21 +307,20 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
     }))
     .sort((a, b) => b.value - a.value);
 
-  const filteredMessages = messages
-    .filter((m) => {
-      if (actionFilter !== 'all' && m.action !== actionFilter) return false;
-      if (filterText) {
-        const q = filterText.toLowerCase();
-        return (
-          (m.raw_text || m.text || '').toLowerCase().includes(q) ||
-          formatPlatformName(m.channel).toLowerCase().includes(q) ||
-          formatTopic(m.intent).toLowerCase().includes(q) ||
-          (m.metadata?.film_id || '').toLowerCase().includes(q)
-        );
-      }
-      return true;
-    })
-    .slice(0, 15);
+  const timelineMap = filteredBase.reduce<Record<string, { bucket: string; total: number; replied: number }>>(
+    (acc, m) => {
+      const ts = String(m.metadata?.created_at || m.created_at || m.timestamp || '');
+      const bucket = ts.length >= 13 ? ts.slice(5, 13).replace('T', ' ') + 'h' : 'Hiện tại';
+      if (!acc[bucket]) acc[bucket] = { bucket, total: 0, replied: 0 };
+      acc[bucket].total += 1;
+      if (m.action === 'reply') acc[bucket].replied += 1;
+      return acc;
+    },
+    {},
+  );
+  const timelineData = Object.values(timelineMap).reverse().slice(-14);
+
+  const filteredMessages = filteredBase.slice(0, 15);
 
   const trackState = wssStatus.track_status;
   const isConnectedLive = Boolean(wssStatus.connected || (trackState && ['receiving', 'waiting'].includes(trackState.status)));
@@ -424,6 +450,88 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
           <CardContent>{renderSegmentedBar(escalatePct, 'bg-amber-500')}</CardContent>
         </Card>
       </div>
+
+      {/* Multi-Criteria Filter Bar (Module 01) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-border bg-card">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={platformFilter}
+            onChange={(e) => setPlatformFilter(e.target.value as 'all' | 'youtube' | 'facebook')}
+            className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+          >
+            <option value="all">Tất cả nền tảng</option>
+            <option value="youtube">YouTube</option>
+            <option value="facebook">Facebook</option>
+          </select>
+
+          <select
+            value={sentimentFilter}
+            onChange={(e) => setSentimentFilter(e.target.value as 'all' | 'positive' | 'neutral' | 'negative')}
+            className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+          >
+            <option value="all">Tất cả cảm xúc</option>
+            <option value="positive">Tích cực</option>
+            <option value="neutral">Trung tính</option>
+            <option value="negative">Tiêu cực</option>
+          </select>
+
+          <Input
+            value={filmFilter}
+            onChange={(e) => setFilmFilter(e.target.value)}
+            placeholder="Lọc mã phim (vd: FILM001)..."
+            className="h-8 w-44 text-xs font-mono"
+          />
+        </div>
+
+        <div className="flex items-center gap-3 text-xs text-muted-foreground font-mono">
+          <span>Thời gian phản hồi TB: {stats.avg_latency_ms}ms</span>
+          <span>Đang hiển thị: {filteredBase.length} lượt</span>
+        </div>
+      </div>
+
+      {/* Time-Series Chart (AI Analytics Style) */}
+      <Card className="border-border shadow-sm">
+        <CardHeader className="pb-2 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="text-base font-semibold">Lưu lượng tương tác theo thời gian</CardTitle>
+            <CardDescription className="text-xs">
+              Tổng số bình luận tiếp nhận so với lượt AI tự động trả lời theo mốc giờ
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-4 text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-sm bg-zinc-300 dark:bg-zinc-600" /> Tổng tương tác
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-sm bg-zinc-900 dark:bg-zinc-100" /> Tự trả lời
+            </span>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {timelineData.length === 0 ? (
+            <div className="h-[180px] flex items-center justify-center text-xs text-muted-foreground">
+              Chưa có dữ liệu theo mốc thời gian
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height={190}>
+              <BarChart data={timelineData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+                <XAxis dataKey="bucket" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+                <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+                <RechartsTooltip
+                  contentStyle={{
+                    backgroundColor: 'hsl(var(--card))',
+                    borderColor: 'hsl(var(--border))',
+                    fontSize: '12px',
+                    borderRadius: '8px',
+                  }}
+                />
+                <Bar dataKey="total" name="Tổng tương tác" fill="#d4d4d8" radius={[4, 4, 0, 0]} maxBarSize={22} />
+                <Bar dataKey="replied" name="Tự trả lời" fill="#18181b" radius={[4, 4, 0, 0]} maxBarSize={22} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </CardContent>
+      </Card>
 
       {/* 2-Column Charts: Topic Pill Bars + Platform Donut */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">

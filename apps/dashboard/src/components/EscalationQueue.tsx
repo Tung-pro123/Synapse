@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Edit3, Search, XCircle } from 'lucide-react';
+import { AlertTriangle, BookPlus, CheckCircle2, Edit3, Search, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -32,6 +32,42 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
   const [searchText, setSearchText] = useState('');
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draftReply, setDraftReply] = useState<string>('');
+  const [kbEditingId, setKbEditingId] = useState<number | null>(null);
+  const [kbTitle, setKbTitle] = useState('');
+  const [kbFilmId, setKbFilmId] = useState('');
+  const [kbContent, setKbContent] = useState('');
+  const [savingKb, setSavingKb] = useState(false);
+
+  const handleSaveKnowledge = async (ticket: EscalationTicket) => {
+    if (!kbTitle.trim() || !kbContent.trim()) {
+      toast.error('Vui lòng nhập tiêu đề và nội dung tri thức');
+      return;
+    }
+    setSavingKb(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/kb/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topic: ticket.intent || 'knowledge_inquiry',
+          title: kbTitle.trim(),
+          content: kbContent.trim(),
+          film_id: kbFilmId.trim(),
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setKbEditingId(null);
+        toast.success(`Đã bổ sung tri thức mới (${data.source_uri}) vào hệ thống`);
+      } else {
+        toast.error('Không thể cập nhật kho tri thức');
+      }
+    } catch {
+      toast.error('Lỗi kết nối khi lưu tri thức');
+    } finally {
+      setSavingKb(false);
+    }
+  };
 
   const loadTickets = async (status = statusFilter) => {
     try {
@@ -221,6 +257,47 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                       {ticket.ai_draft_reply || '(Chưa có câu nháp — cần nhân viên soạn trực tiếp)'}
                     </div>
                   )}
+                  {kbEditingId === ticket.id && (
+                    <div className="space-y-2 p-3 rounded-lg border border-blue-500/30 bg-blue-500/5">
+                      <p className="text-xs font-semibold text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
+                        <BookPlus size={13} /> Bổ sung vào Kho tri thức (Module 02)
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <Input
+                          value={kbTitle}
+                          onChange={(e) => setKbTitle(e.target.value)}
+                          placeholder="Tiêu đề chính sách / phim..."
+                          className="h-8 text-xs sm:col-span-2"
+                        />
+                        <Input
+                          value={kbFilmId}
+                          onChange={(e) => setKbFilmId(e.target.value)}
+                          placeholder="Mã phim (tùy chọn)"
+                          className="h-8 text-xs font-mono"
+                        />
+                      </div>
+                      <Textarea
+                        value={kbContent}
+                        onChange={(e) => setKbContent(e.target.value)}
+                        rows={2}
+                        className="text-xs"
+                        placeholder="Nội dung chính sách chuẩn để AI dùng trả lời cho các câu hỏi sau..."
+                      />
+                      <div className="flex justify-end gap-2">
+                        <Button type="button" size="sm" variant="ghost" onClick={() => setKbEditingId(null)}>
+                          Đóng
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={savingKb}
+                          onClick={() => handleSaveKnowledge(ticket)}
+                        >
+                          {savingKb ? 'Đang lưu...' : 'Lưu vào Knowledge Base'}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </CardContent>
 
                 {ticket.status === 'pending' && (
@@ -254,6 +331,18 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                           }}
                         >
                           <Edit3 size={15} className="mr-1.5" /> Sửa câu trả lời
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setKbEditingId(kbEditingId === ticket.id ? null : ticket.id);
+                            setKbTitle(`Bổ sung: ${ticket.raw_text.slice(0, 50)}`);
+                            setKbFilmId('');
+                            setKbContent(ticket.ai_draft_reply || '');
+                          }}
+                        >
+                          <BookPlus size={15} className="mr-1.5" /> Cập nhật tri thức
                         </Button>
                         <Button
                           size="sm"

@@ -53,15 +53,19 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
   const [processedEvents, setProcessedEvents] = useState<ProcessedEventRow[]>([]);
   const [duplicatesBlocked, setDuplicatesBlocked] = useState<DuplicateRow[]>([]);
   const [datasetStats, setDatasetStats] = useState<Record<string, number>>({});
+  const [validationChecks, setValidationChecks] = useState<
+    { id: string; label: string; issues: number; status: 'PASS' | 'WARN' | 'FAIL'; detail: string }[]
+  >([]);
   const [trackStatus, setTrackStatus] = useState<TrackStatus | null>(null);
   const [reloadingExcel, setReloadingExcel] = useState(false);
 
   const fetchLogs = async () => {
     try {
-      const [logsRes, dsRes, statusRes] = await Promise.all([
+      const [logsRes, dsRes, statusRes, valRes] = await Promise.all([
         fetch(`${API_BASE_URL}/api/wss/logs?limit=100`),
         fetch(`${API_BASE_URL}/api/dataset/stats`),
         fetch(`${API_BASE_URL}/api/wss/status`),
+        fetch(`${API_BASE_URL}/api/dataset/validate`),
       ]);
       if (logsRes.ok) {
         const data = await logsRes.json();
@@ -76,6 +80,10 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
       if (statusRes.ok) {
         const st = await statusRes.json();
         setTrackStatus(st.track_status || null);
+      }
+      if (valRes.ok) {
+        const val = await valRes.json();
+        setValidationChecks(val.checks || []);
       }
     } catch (err) {
       console.error('Failed to load WSS idempotency logs:', err);
@@ -154,6 +162,42 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
             <div key={name} className="p-2.5 rounded-lg border border-border bg-muted/20">
               <p className="text-xs text-muted-foreground">{formatDatasetTable(name)}</p>
               <p className="text-base font-semibold font-mono mt-0.5">{count.toLocaleString()} dòng</p>
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      {/* Module 03: Data Validation */}
+      <Card className="border-border shadow-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-semibold">
+            Kiểm tra tính toàn vẹn dữ liệu (Data Validation)
+          </CardTitle>
+          <CardDescription className="text-xs">
+            Tự động rà soát dữ liệu thiếu, trùng lặp, khoảng hiệu lực và liên kết Phim - Tập - Lịch
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          {validationChecks.map((chk) => (
+            <div
+              key={chk.id}
+              className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border bg-muted/15"
+            >
+              <div>
+                <p className="text-xs font-medium text-foreground">{chk.label}</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">{chk.detail}</p>
+              </div>
+              <span
+                className={`text-xs font-mono font-semibold shrink-0 ${
+                  chk.status === 'PASS'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : chk.status === 'WARN'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {chk.status}
+              </span>
             </div>
           ))}
         </CardContent>

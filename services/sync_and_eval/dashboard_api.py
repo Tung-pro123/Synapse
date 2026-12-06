@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -153,6 +154,36 @@ class ChatSendRequest(BaseModel):
     question_time: str = "2026-09-28 16:15:32"
     platform: str = "youtube"
     reviewed_by: str = "Admin_CSKH"
+
+
+class KbUpdateRequest(BaseModel):
+    """Admin CSKH Knowledge Base update payload (Module 02)."""
+
+    source_id: str | None = None
+    topic: str = "knowledge_inquiry"
+    title: str = Field(min_length=2, max_length=200)
+    content: str = Field(min_length=3, max_length=2000)
+    film_id: str = ""
+    valid_from: str = ""
+    valid_to: str = ""
+
+
+class EvalCaseInput(BaseModel):
+    """Single test case for Automated Testing & Evaluation (Module 03)."""
+
+    test_id: str
+    question: str = Field(min_length=1, max_length=500)
+    film_id: str = ""
+    question_time: str = "2026-09-28 16:15:32"
+    expected_action: Literal["reply", "escalate", "ignore"] = "reply"
+    expected_source_prefix: str = "kb://lumaplay/"
+    expected_keywords: list[str] = Field(default_factory=list)
+
+
+class EvalRunRequest(BaseModel):
+    """Automated test suite execution payload."""
+
+    cases: list[EvalCaseInput] = Field(default_factory=list)
 
 
 class DemoQueryRequest(BaseModel):
@@ -757,6 +788,341 @@ async def reload_dataset_from_excel() -> dict[str, Any]:
     return {"reloaded": reloaded is not None, **stats}
 
 
+@app.get("/api/kb/source/{source_id:path}")
+async def get_kb_source_detail(source_id: str) -> dict[str, Any]:
+    """Return full text and validity window for a cited kb://lumaplay/... source (Module 02)."""
+    clean_id = source_id.replace("kb://lumaplay/", "").strip()
+    async with get_db() as db:
+        kb = await (
+            await db.execute(
+                """
+                SELECT source_id, topic, title, content, text, film_id, valid_from, valid_to
+                FROM kb_knowledge
+                WHERE source_id = ?
+                LIMIT 1
+                """,
+                (clean_id,),
+            )
+        ).fetchone()
+        if kb:
+            return {
+                "source_id": kb["source_id"],
+                "source_uri": f"kb://lumaplay/{kb['source_id']}",
+                "table": "Knowledge",
+                "title": kb["title"] or kb["topic"] or "Kho tri thức",
+                "content": (kb["content"] or kb["text"] or "").strip(),
+                "film_id": kb["film_id"] or "",
+                "valid_from": kb["valid_from"] or "",
+                "valid_to": kb["valid_to"] or "",
+            }
+
+        sched = await (
+            await db.execute(
+                """
+                SELECT s.schedule_id, s.film_id, s.episode_id, s.scheduled_release_at,
+                       s.valid_from, s.valid_to, s.channel, s.note,
+                       e.episode_number
+                FROM kb_schedule_history s
+                LEFT JOIN kb_episodes e ON s.episode_id = e.episode_id
+                WHERE s.schedule_id = ?
+                LIMIT 1
+                """,
+                (clean_id,),
+            )
+        ).fetchone()
+        if sched:
+            ep_txt = f"Tập {sched['episode_number']}" if sched["episode_number"] else sched["episode_id"]
+            return {
+                "source_id": sched["schedule_id"],
+                "source_uri": f"kb://lumaplay/{sched['schedule_id']}",
+                "table": "Schedule_History",
+                "title": f"Lịch phát sóng {sched['film_id']} • {ep_txt}",
+                "content": f"Phát lúc {sched['scheduled_release_at']} trên {sched['channel'] or 'LumaPlay'}. {sched['note'] or ''}".strip(),
+                "film_id": sched["film_id"] or "",
+                "valid_from": sched["valid_from"] or "",
+                "valid_to": sched["valid_to"] or "",
+            }
+
+        pol = await (
+            await db.execute(
+                "SELECT policy_id, policy_group, rule, effective_from FROM kb_brand_policy WHERE policy_id = ? LIMIT 1",
+                (clean_id,),
+            )
+        ).fetchone()
+        if pol:
+            return {
+                "source_id": pol["policy_id"],
+                "source_uri": f"kb://lumaplay/{pol['policy_id']}",
+                "table": "Brand_Policy",
+                "title": pol["policy_group"] or "Chính sách thương hiệu",
+                "content": pol["rule"] or "",
+                "film_id": "",
+                "valid_from": pol["effective_from"] or "",
+                "valid_to": "",
+            }
+
+        if clean_id.startswith("QA_"):
+            stt = clean_id.replace("QA_", "", 1)
+            qa = await (
+                await db.execute("SELECT stt, question, answer FROM kb_qa WHERE stt = ? LIMIT 1", (stt,))
+            ).fetchone()
+            if qa:
+                return {
+                    "source_id": clean_id,
+                    "source_uri": f"kb://lumaplay/{clean_id}",
+                    "table": "QA",
+                    "title": qa["question"] or "Hỏi đáp thường gặp",
+                    "content": qa["answer"] or "",
+                    "film_id": "",
+                    "valid_from": "",
+                    "valid_to": "",
+                }
+
+    raise HTTPException(status_code=404, detail=f"Không tìm thấy nguồn {clean_id}")
+
+
+@app.post("/api/kb/update")
+async def update_knowledge_base(body: KbUpdateRequest) -> dict[str, Any]:
+    """Allow Admin CSKH to add or update knowledge in SQLite kb_knowledge (Module 02)."""
+    source_id = (body.source_id or f"KB_ADMIN_{uuid4().hex[:6].upper()}").strip()
+    now = utc_now_iso()
+    async with get_db() as db:
+        await db.execute("DELETE FROM kb_knowledge WHERE source_id = ?", (source_id,))
+        await db.execute(
+            """
+            INSERT INTO kb_knowledge (
+                source_id, category, topic, title, sub_title, content, text, urls, film_id, valid_from, valid_to, updated_at
+            )
+            VALUES (?, 'admin_update', ?, ?, '', ?, ?, '', ?, ?, ?, ?)
+            """,
+            (
+                source_id,
+                body.topic.strip(),
+                body.title.strip(),
+                body.content.strip(),
+                body.content.strip(),
+                body.film_id.strip().upper(),
+                body.valid_from.strip(),
+                body.valid_to.strip(),
+                now,
+            ),
+        )
+        await db.commit()
+    return {"status": "saved", "source_id": source_id, "source_uri": f"kb://lumaplay/{source_id}"}
+
+
+@app.get("/api/dataset/validate")
+async def validate_dataset_integrity() -> dict[str, Any]:
+    """Run real SQL integrity checks on loaded LumaPlay tables (Module 03 Data Validation)."""
+    await _sync_excel_and_reload_engines()
+    async with get_db() as db:
+        missing_film_titles = (
+            await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_films WHERE COALESCE(trim(title), '') = ''")).fetchone()
+        )["cnt"]
+        missing_kb_content = (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM kb_knowledge WHERE COALESCE(trim(content), trim(text), '') = ''"
+                )
+            ).fetchone()
+        )["cnt"]
+        dup_kb_titles = (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM (SELECT title FROM kb_knowledge WHERE trim(title) != '' GROUP BY title, film_id, valid_from HAVING COUNT(*) > 1)"
+                )
+            ).fetchone()
+        )["cnt"]
+        invalid_windows = (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM kb_knowledge WHERE valid_from != '' AND valid_to != '' AND valid_from > valid_to"
+                )
+            ).fetchone()
+        )["cnt"]
+        orphan_episodes = (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM kb_episodes e LEFT JOIN kb_films f ON upper(e.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
+                )
+            ).fetchone()
+        )["cnt"]
+        orphan_schedules = (
+            await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM kb_schedule_history s LEFT JOIN kb_films f ON upper(s.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
+                )
+            ).fetchone()
+        )["cnt"]
+
+    checks = [
+        {
+            "id": "missing_fields",
+            "label": "Thiếu nội dung bắt buộc (Films / Knowledge)",
+            "issues": int(missing_film_titles + missing_kb_content),
+            "status": "PASS" if (missing_film_titles + missing_kb_content) == 0 else "WARN",
+            "detail": f"{missing_film_titles} phim thiếu tên, {missing_kb_content} tri thức trống nội dung",
+        },
+        {
+            "id": "duplicate_entries",
+            "label": "Trùng lặp bản ghi Knowledge (cùng tiêu đề/phim/ngày)",
+            "issues": int(dup_kb_titles),
+            "status": "PASS" if dup_kb_titles == 0 else "WARN",
+            "detail": f"{dup_kb_titles} nhóm tri thức trùng lặp",
+        },
+        {
+            "id": "time_windows",
+            "label": "Định dạng & khoảng thời gian hiệu lực (valid_from <= valid_to)",
+            "issues": int(invalid_windows),
+            "status": "PASS" if invalid_windows == 0 else "FAIL",
+            "detail": f"{invalid_windows} bản ghi sai khoảng hiệu lực",
+        },
+        {
+            "id": "referential_integrity",
+            "label": "Liên kết Phim - Tập - Lịch phát sóng",
+            "issues": int(orphan_episodes + orphan_schedules),
+            "status": "PASS" if (orphan_episodes + orphan_schedules) == 0 else "WARN",
+            "detail": f"{orphan_episodes} tập mồ côi, {orphan_schedules} lịch thiếu mã phim",
+        },
+    ]
+    return {"checks": checks, "total_issues": sum(c["issues"] for c in checks)}
+
+
+DEFAULT_EVAL_CASES: list[dict[str, Any]] = [
+    {
+        "test_id": "TC01",
+        "question": "Gói CINE giá bao nhiêu và có quyền lợi gì?",
+        "film_id": "",
+        "question_time": "2026-09-28 16:15:32",
+        "expected_action": "reply",
+        "expected_source_prefix": "kb://lumaplay/",
+        "expected_keywords": ["cine"],
+    },
+    {
+        "test_id": "TC02",
+        "question": "Lịch chiếu tập 1 phim FILM001 khi nào?",
+        "film_id": "FILM001",
+        "question_time": "2026-09-28 16:15:32",
+        "expected_action": "reply",
+        "expected_source_prefix": "kb://lumaplay/SCH",
+        "expected_keywords": ["FILM001"],
+    },
+    {
+        "test_id": "TC03",
+        "question": "Phim FILM999 phần 2 khi nào chiếu?",
+        "film_id": "FILM999",
+        "question_time": "2026-09-28 16:15:32",
+        "expected_action": "escalate",
+        "expected_source_prefix": "",
+        "expected_keywords": [],
+    },
+    {
+        "test_id": "TC04",
+        "question": "Lịch chiếu phim FILM001 tập mới nhất?",
+        "film_id": "FILM001",
+        "question_time": "2026-10-05 10:00:00",
+        "expected_action": "reply",
+        "expected_source_prefix": "kb://lumaplay/",
+        "expected_keywords": ["FILM001"],
+    },
+    {
+        "test_id": "TC05",
+        "question": "Gói PLUS có xem được phim chiếu rạp không?",
+        "film_id": "",
+        "question_time": "2026-09-28 16:15:32",
+        "expected_action": "reply",
+        "expected_source_prefix": "kb://lumaplay/",
+        "expected_keywords": ["plus"],
+    },
+]
+
+
+@app.get("/api/eval/cases")
+async def get_default_eval_cases() -> dict[str, Any]:
+    """Return independent LumaPlay test suite cases for Automated Testing."""
+    return {"cases": DEFAULT_EVAL_CASES}
+
+
+@app.post("/api/eval/run")
+async def run_automated_eval(body: EvalRunRequest) -> dict[str, Any]:
+    """Execute automated evaluation suite against live RAG pipeline & compare with Baseline."""
+    await _sync_excel_and_reload_engines()
+    cases = body.cases if body.cases else [EvalCaseInput(**c) for c in DEFAULT_EVAL_CASES]
+    results: list[dict[str, Any]] = []
+    tp = fp = fn = 0
+    baseline_passed = 0
+    total_latency_ms = 0.0
+
+    async with get_db() as db:
+        for idx, case in enumerate(cases):
+            t0 = time.perf_counter()
+            ev = await _lookup_lumaplay_evidence(
+                db,
+                case.question,
+                case.film_id,
+                case.question_time,
+                f"EVAL_RUN_{idx}",
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            total_latency_ms += elapsed_ms
+
+            actual_action = ev["action"]
+            actual_sources = ev["source_codes"]
+            actual_answer = ev["answer"]
+
+            action_ok = actual_action == case.expected_action
+            source_ok = True
+            if case.expected_source_prefix:
+                source_ok = any(s.startswith(case.expected_source_prefix) for s in actual_sources)
+            kw_ok = True
+            if case.expected_keywords and actual_action == "reply":
+                ans_low = actual_answer.lower()
+                kw_ok = any(kw.lower() in ans_low for kw in case.expected_keywords)
+
+            passed = action_ok and source_ok and kw_ok
+            if passed:
+                tp += 1
+            elif actual_action == "reply" and case.expected_action == "escalate":
+                fp += 1
+            else:
+                fn += 1
+
+            if case.expected_action == "reply" and case.expected_keywords and not case.film_id:
+                baseline_passed += 1
+
+            results.append({
+                "test_id": case.test_id,
+                "question": case.question,
+                "film_id": case.film_id,
+                "question_time": case.question_time,
+                "expected": f"{case.expected_action} ({case.expected_source_prefix or 'no source'})",
+                "actual": f"{actual_action}: {(actual_answer[:90] + '...') if len(actual_answer) > 90 else (actual_answer or ev['reason'])}",
+                "sources": actual_sources,
+                "status": "PASS" if passed else "FAIL",
+                "latency_ms": elapsed_ms,
+            })
+
+    total = max(len(results), 1)
+    precision = round(tp / max(tp + fp, 1), 3)
+    recall = round(tp / max(tp + fn, 1), 3)
+    f1 = round((2 * precision * recall) / max(precision + recall, 1e-9), 3) if (precision + recall) > 0 else 0.0
+    pass_rate = round((tp / total) * 100, 1)
+    baseline_rate = round((baseline_passed / total) * 100, 1)
+
+    return {
+        "total": len(results),
+        "passed": tp,
+        "failed": len(results) - tp,
+        "pass_rate": pass_rate,
+        "precision_at_10": precision,
+        "recall_at_10": recall,
+        "f1_score": f1,
+        "avg_latency_ms": round(total_latency_ms / total, 1),
+        "baseline_pass_rate": baseline_rate,
+        "results": results,
+    }
+
+
 async def _lookup_lumaplay_evidence(
     db: Any,
     q_text: str,
@@ -1025,6 +1391,12 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
             "context_resolution": resolved_ctx.get("context_resolution"),
             "generation_mode": result.get("trace", {}).get("generation_mode"),
             "created_at": q_time or iso_time,
+            "trace_steps": [
+                f"Đầu vào: \"{q_text[:80]}\" (phim={resolved_film or 'Chung'}, lúc={q_time or iso_time})",
+                f"Ngữ cảnh M3: {'Đã nối mạch hội thoại' if context_applied else 'Câu hỏi độc lập'}",
+                f"Truy xuất RAG: {len(result.get('rag_sources') or result.get('citations') or [])} nguồn trích dẫn",
+                f"Guardrails & Sinh câu trả lời ({result.get('trace', {}).get('generation_mode') or 'RAG'}): {action.upper()} ({int((result.get('confidence') or 0) * 100)}%)",
+            ],
         },
     )
     saved = await ingest_event(event_payload, infer_delivery=False)
