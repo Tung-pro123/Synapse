@@ -7,11 +7,11 @@
 | Đường dữ liệu | Chủ trì | Hợp đồng |
 | --- | --- | --- |
 | WebSocket BTC → bộ nhận | Tùng | Lưu nguyên envelope. Chuyển `type=event` và `pipeline_stage=ANALYZED_ONLY` vào luồng AI |
-| Bộ nhận hoặc Kafka worker → AI | Tùng + Bình | Hàm Python `respond(message) -> dict` nhận JSON mục 2 và trả JSON mục 3. Nếu chạy tách tiến trình, dùng `POST /api/v1/respond` trên dịch vụ AI với đúng hai JSON này |
+| Bộ nhận hoặc Kafka worker → AI | Tùng + Bình | Hàm Python `respond(message) -> dict` nhận JSON mục 2 và trả các trường chuẩn mục 3. Nếu chạy tách tiến trình, dùng `POST /api/respond` trên backend X-Ray |
 | Kết quả xử lý → backend dashboard | Tùng + Nhật | Ghép input và output thành bản ghi mục 4. Dùng `POST /mock/event` để chạy thử UI. Chốt đường ghi dữ liệu thật khi tích hợp |
 | Backend dashboard → UI React | Nhật | Tải lịch sử qua `GET /api/messages` và nhận cập nhật qua `WS /ws/dashboard` |
 
-Hàm AI và `POST /api/v1/respond` là phần cần nối. API dashboard và `POST /mock/event` đã có trong [backend dashboard](../services/sync_and_eval/dashboard_api.py). Trên máy dev, UI hiện gọi backend của Nhật ở `http://127.0.0.1:8000`. Tùng có thể vẫn dùng bộ xem WebSocket thô ở cổng 8765 hoặc 8766. [Kiểu dữ liệu UI hiện tại](../apps/dashboard/src/types.ts)
+Hàm AI và `POST /api/respond` hiện có trong engine và dashboard X-Ray. API `POST /mock/event` phục vụ tích hợp thử trên [backend dashboard của Nhật](../services/sync_and_eval/dashboard_api.py) ở `http://127.0.0.1:8000`. X-Ray chạy mặc định ở cổng 8765 và đọc kết quả lưu từ engine trực tiếp. Đồng bộ các kết quả thật sang React của Nhật vẫn cần nối. [Kiểu dữ liệu UI hiện tại](../apps/dashboard/src/types.ts)
 
 ## 2. Input chuẩn của Bình
 
@@ -42,7 +42,7 @@ Hàm AI và `POST /api/v1/respond` là phần cần nối. API dashboard và `PO
 | `metadata.run_id`, `metadata.event_id`, `metadata.sequence_number` | Hai chuỗi và một số nguyên, bắt buộc với event BTC | Lấy từ envelope |
 | `metadata.business_event_id`, `film_id`, `parent_message_id`, `conversation_history` | Chuỗi hoặc `null` | `business_event_id` từ envelope. Ba trường còn lại từ payload |
 
-- **Thời gian.** Dùng `payload.created_at` làm thời điểm hỏi và lấy `event_time` khi thiếu `created_at`. JSON nội bộ dùng RFC 3339 có offset. Sự kiện đã quan sát có chuỗi thời gian thiếu offset, nên hai bên cần dùng cùng múi giờ nguồn sau khi xác nhận với BTC. Nếu cần chạy thử theo giả định, ghi múi giờ đã dùng cùng dữ liệu lần chạy. Giữ cả hai giá trị gốc trong bản tin đã lưu.
+- **Thời gian.** Dùng `payload.created_at` làm thời điểm hỏi và lấy `event_time` khi thiếu `created_at`. JSON nội bộ dùng RFC 3339 có offset. Theo workbook BTC, thời gian gốc thiếu offset thuộc UTC+7. Giữ cả hai giá trị gốc trong bản tin đã lưu.
 - **Hội thoại.** Tùng giữ `conversation_history` nguyên dạng chuỗi hoặc `null`. Nếu tự dựng ngữ cảnh từ các lượt đã lưu, chỉ dùng lượt có trước câu hỏi và thuộc cùng `conversation_id`. Nếu thiếu ID hội thoại, dùng ID riêng cho lượt đó. Ghép ngữ cảnh khi có liên kết `parent_message_id` rõ ràng.
 - **Định danh.** Giữ nguyên ID từ nguồn. ID số của dòng trong SQLite dùng để mở bản tin gốc. `event_id` xác định bản ghi phát, còn khóa xử lý một lần trong mỗi run là `(run_id, business_event_id)`, dự phòng bằng `message_id` nếu BTC bỏ trống ID nghiệp vụ. Giữ toàn bộ bản ghi retry để truy vết.
 

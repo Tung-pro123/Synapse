@@ -1,0 +1,141 @@
+export type ActionType = 'reply' | 'ignore' | 'escalate';
+export type DeliveryStatus = 'sent' | 'retrying' | 'dlq';
+export type AIProvider = 'openai' | 'deepseek' | 'openrouter' | 'ollama_local';
+
+export interface UserProfile {
+  id: number;
+  username: string;
+  email: string;
+  role: string;
+  bio?: string;
+  links?: string[];
+  created_at?: string;
+}
+
+export interface AIConfigState {
+  provider: AIProvider;
+  model_name: string;
+  masked_keys: string[];
+  key_count: number;
+  active_key_index: number;
+  active_key_masked: string | null;
+  local_endpoint: string;
+  updated_at?: string;
+}
+
+export interface DashboardStats {
+  total_messages: number;
+  reply_count: number;
+  ignore_count: number;
+  escalate_count: number;
+  guardrail_blocked: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  sent_count: number;
+  retrying_count: number;
+  dlq_count: number;
+  pending_escalations: number;
+}
+
+export interface MessageItem {
+  message_id: string;
+  conversation_id?: string;
+  user_id?: string;
+  channel: string;
+  raw_text?: string;
+  text?: string;
+  action: ActionType;
+  intent: string;
+  sentiment: string;
+  confidence: number;
+  reply_text: string;
+  rag_sources: string[];
+  guardrail_passed: boolean;
+  latency_ms: number;
+  delivery_status?: DeliveryStatus | null;
+  retry_count?: number;
+  last_error?: string | null;
+  escalation_reason?: string | null;
+  created_at?: string;
+  timestamp?: string;
+}
+
+export interface EscalationTicket {
+  id: number;
+  message_id: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'edited_sent' | 'dismissed';
+  human_reply: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  channel: string;
+  user_id: string;
+  raw_text: string;
+  intent: string;
+  sentiment: string;
+  confidence: number;
+  ai_draft_reply: string;
+  rag_sources: string[];
+}
+
+export interface DeliveryLogItem {
+  id?: number;
+  message_id: string;
+  status: DeliveryStatus;
+  retry_count: number;
+  last_error: string | null;
+  updated_at: string;
+  channel: string;
+  raw_text: string;
+}
+
+export interface WSMessage {
+  type: 'new_event' | 'escalation_resolved' | string;
+  data: any;
+}
+
+export interface AppPreferences {
+  // Appearance
+  theme: 'light' | 'dark' | 'system';
+  font: 'default' | 'inter' | 'mono';
+  displayFont: 'default' | 'mono';
+  // Display
+  contentWidth: 'full' | 'centered';
+  sidebarStyle: 'inset' | 'sidebar' | 'floating';
+  collapsedSidebar: 'icons' | 'hidden';
+  interfaceSize: 'compact' | 'default' | 'large';
+  // Notifications
+  notifyAbout: 'all' | 'mentions' | 'nothing';
+  mobilePush: boolean;
+  communicationEmails: boolean;
+  marketingEmails: boolean;
+  socialEmails: boolean;
+  securityEmails: boolean;
+  // Account
+  fullName: string;
+  dateOfBirth: string;
+  language: 'en' | 'vi';
+}
+
+export const DEFAULT_PREFERENCES: AppPreferences = {
+  theme: 'light',
+  font: 'default',
+  displayFont: 'mono',
+  contentWidth: 'full',
+  sidebarStyle: 'sidebar',
+  collapsedSidebar: 'icons',
+  interfaceSize: 'default',
+  notifyAbout: 'mentions',
+  mobilePush: true,
+  communicationEmails: true,
+  marketingEmails: false,
+  socialEmails: true,
+  securityEmails: true,
+  fullName: 'Nhật Nguyễn',
+  dateOfBirth: '2003-04-18',
+  language: 'vi',
+};
+
+export const API_BASE_URL = 'http://127.0.0.1:8000';
+export const WS_URL = 'ws://127.0.0.1:8000/ws/dashboard';

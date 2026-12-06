@@ -4,10 +4,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from services.ai_engine import LumaResponseEngine
+from services.ai_engine.kb import KnowledgeBase
+
 from .track2 import OFFICIAL_URL, TrackReceiver
 
 
-PAGE = Path(__file__).with_name("index.html")
+PAGE = Path(__file__).with_name("track2.html")
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -37,6 +40,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_content(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif request.path == "/api/status":
             self.send_json(200, receiver.snapshot())
+        elif request.path == "/api/kb/summary":
+            engine = self.server.engine
+            self.send_json(200, {
+                "kb": engine.kb.summary(),
+                "llm": engine.llm_client.status(),
+            })
         elif request.path == "/api/events":
             query = parse_qs(request.query)
             try:
@@ -74,7 +83,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path not in {"/api/connect", "/api/disconnect"}:
+        if self.path not in {"/api/connect", "/api/disconnect", "/api/respond", "/api/demo/reset"}:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -87,15 +96,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError("Yêu cầu JSON phải từ 1 đến 4096 byte.")
+            max_bytes = 65536 if self.path == "/api/respond" else 4096
+            if not 0 < length <= max_bytes:
+                raise ValueError(f"Yêu cầu JSON phải từ 1 đến {max_bytes} byte.")
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError("Yêu cầu JSON cần là một object.")
             if self.path == "/api/connect":
                 self.server.receiver.start(body.get("url"))
-            else:
+            elif self.path == "/api/disconnect":
                 self.server.receiver.disconnect()
+            elif self.path == "/api/demo/reset":
+                self.server.engine.reset_session(reload_kb=bool(body.get("reload_kb", False)))
+                self.send_json(200, {"reset": True, "kb": self.server.engine.kb.summary()})
+                return
+            elif self.path == "/api/respond":
+                result = self.server.engine.process_envelope(body)
+                self.send_json(200, result)
+                return
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
             return
@@ -110,10 +128,14 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--url", default=OFFICIAL_URL, help="Prefill the dashboard URL")
     parser.add_argument("--db", type=Path, default=Path("tmp/track2-events.sqlite3"))
+    parser.add_argument("--kb", type=Path, default=None, help="Optional KB JSON/CSV/XLSX path or directory")
     args = parser.parse_args()
-    receiver = TrackReceiver(args.db, args.url)
+    kb = KnowledgeBase.load_default(args.kb)
+    engine = LumaResponseEngine(kb=kb, db_path=args.db)
+    receiver = TrackReceiver(args.db, args.url, engine=engine)
     with ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler) as server:
         server.receiver = receiver
+        server.engine = engine
         print(f"Synapse dashboard · http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
