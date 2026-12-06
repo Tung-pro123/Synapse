@@ -10,6 +10,7 @@ import {
   formatIsoVnTimestamp,
   formatPlatformName,
   formatViewerName,
+  formatVnDateTime,
 } from '@/lib/formatters';
 import { API_BASE_URL, type ActionType, type ConversationThread, type MessageItem, type WSMessage } from '../types';
 import PlatformLogo from './PlatformLogo';
@@ -400,7 +401,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
           {threads.map((thread) => {
             const latest = thread.messages[thread.messages.length - 1];
             const isSelected = activeThread?.conversation_id === thread.conversation_id;
-            const timeIso = formatIsoVnTimestamp(
+            const timeDisplay = formatVnDateTime(
               latest?.metadata?.created_at || latest?.created_at || latest?.timestamp,
             );
             const msgCount = thread.message_count ?? thread.messages.length;
@@ -431,9 +432,9 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                     )}
                   </div>
 
-                  {timeIso && (
+                  {timeDisplay && (
                     <p className="text-[10px] font-mono text-muted-foreground truncate mt-0.5">
-                      {timeIso}
+                      {timeDisplay}
                     </p>
                   )}
 
@@ -565,7 +566,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                           {m.raw_text || m.text}
                         </div>
                         <span className="text-[11px] font-mono text-muted-foreground flex items-center gap-1 px-1">
-                          <Clock size={10} /> {formatIsoVnTimestamp(m.metadata?.created_at || m.created_at || m.timestamp)}
+                          <Clock size={10} /> {formatVnDateTime(m.metadata?.created_at || m.created_at || m.timestamp)}
                         </span>
                       </div>
                     )}
@@ -588,7 +589,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                       <div className="flex flex-wrap justify-end items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground max-w-[85%]">
                         {isAdminMsg ? (
                           <span className="font-mono">
-                            Gửi bởi nhân viên hỗ trợ • {formatIsoVnTimestamp(m.metadata?.created_at || m.created_at || m.timestamp)}
+                            Gửi bởi nhân viên hỗ trợ • {formatVnDateTime(m.metadata?.created_at || m.created_at || m.timestamp)}
                           </span>
                         ) : (
                           <>

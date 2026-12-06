@@ -103,3 +103,12 @@ export function formatIsoVnTimestamp(ts?: string | null): string {
     `T${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}:${pad(vn.getUTCSeconds())}+07:00`
   );
 }
+
+export function formatVnDateTime(ts?: string | null): string {
+  const iso = formatIsoVnTimestamp(ts);
+  if (!iso) return '';
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/);
+  if (!match) return iso;
+  const [, y, m, d, hh, mm, ss] = match;
+  return `${d}/${m}/${y} ${hh}:${mm}:${ss}`;
+}
