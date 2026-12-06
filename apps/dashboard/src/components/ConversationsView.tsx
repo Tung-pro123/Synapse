@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import {
   formatAction,
   formatConversationLabel,
+  formatIsoVnTimestamp,
   formatPlatformName,
   formatViewerName,
 } from '@/lib/formatters';
@@ -19,14 +20,10 @@ interface ConversationsViewProps {
 
 type ThreadScopeFilter = 'all' | 'multi' | 'escalate' | 'post';
 
-function formatTimeShort(ts?: string | null): string {
-  if (!ts) return '';
-  const match = ts.match(/(\d{2}:\d{2})/);
-  return match ? match[1] : ts.slice(0, 10);
-}
-
 function getMessageTimeKey(m: MessageItem): string {
-  return String(m.metadata?.created_at || m.created_at || m.timestamp || m.received_at || '');
+  return formatIsoVnTimestamp(
+    m.metadata?.created_at || m.created_at || m.timestamp || m.received_at || '',
+  );
 }
 
 function mergeEventIntoThread(thread: ConversationThread, evt: MessageItem): ConversationThread {
@@ -403,7 +400,9 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
           {threads.map((thread) => {
             const latest = thread.messages[thread.messages.length - 1];
             const isSelected = activeThread?.conversation_id === thread.conversation_id;
-            const timeStr = formatTimeShort(latest?.metadata?.created_at || latest?.created_at);
+            const timeIso = formatIsoVnTimestamp(
+              latest?.metadata?.created_at || latest?.created_at || latest?.timestamp,
+            );
             const msgCount = thread.message_count ?? thread.messages.length;
             const userCount = thread.user_count ?? 1;
             const escCount = thread.escalate_count ?? thread.messages.filter((m) => m.action === 'escalate').length;
@@ -425,15 +424,18 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                     <span className="text-sm font-medium truncate">
                       {getThreadTitle(thread)}
                     </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {liveHit > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-mono text-[10px] font-semibold">
-                          +{liveHit}
-                        </span>
-                      )}
-                      <span className="text-[11px] font-mono text-muted-foreground">{timeStr}</span>
-                    </div>
+                    {liveHit > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-mono text-[10px] font-semibold shrink-0">
+                        +{liveHit}
+                      </span>
+                    )}
                   </div>
+
+                  {timeIso && (
+                    <p className="text-[10px] font-mono text-muted-foreground truncate mt-0.5">
+                      {timeIso}
+                    </p>
+                  )}
 
                   <div className="flex items-center gap-1 text-xs text-muted-foreground mt-0.5">
                     {latest?.action === 'reply' && (
@@ -563,7 +565,7 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
                           {m.raw_text || m.text}
                         </div>
                         <span className="text-[11px] font-mono text-muted-foreground flex items-center gap-1 px-1">
-                          <Clock size={10} /> {m.metadata?.created_at || m.created_at || m.timestamp}
+                          <Clock size={10} /> {formatIsoVnTimestamp(m.metadata?.created_at || m.created_at || m.timestamp)}
                         </span>
                       </div>
                     )}
@@ -585,7 +587,9 @@ export default function ConversationsView({ lastMessage }: ConversationsViewProp
 
                       <div className="flex flex-wrap justify-end items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground max-w-[85%]">
                         {isAdminMsg ? (
-                          <span>Gửi bởi nhân viên hỗ trợ</span>
+                          <span className="font-mono">
+                            Gửi bởi nhân viên hỗ trợ • {formatIsoVnTimestamp(m.metadata?.created_at || m.created_at || m.timestamp)}
+                          </span>
                         ) : (
                           <>
                             <span className="font-mono text-blue-600 dark:text-blue-400">

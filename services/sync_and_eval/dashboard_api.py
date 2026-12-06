@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from services.ai_engine import LumaResponseEngine
 from services.ai_engine.llm_client import RotatingLLMClient
+from services.ai_engine.text_utils import VN_TZ, parse_iso_datetime
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
 from services.sync_and_eval.live_track import archive_logs, pending_results, to_dashboard_result
 from services.sync_and_eval.load_official_data import OFFICIAL_DIR, load_all as load_official_kb, sync_if_excel_changed
@@ -1255,7 +1256,8 @@ def _build_conversation_threads(rows: list[Any]) -> tuple[list[dict[str, Any]], 
         ordered = sorted(
             thread["messages"],
             key=lambda pair: (
-                str(pair[1]["metadata"].get("created_at") or pair[1].get("created_at") or ""),
+                parse_iso_datetime(pair[1]["metadata"].get("created_at") or pair[1].get("created_at"))
+                or datetime.min.replace(tzinfo=VN_TZ),
                 pair[0],
             ),
         )

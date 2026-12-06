@@ -78,3 +78,28 @@ export function formatPlatformName(channel?: string | null): string {
   if (ch.includes('tiktok')) return 'TikTok';
   return 'Mạng xã hội';
 }
+
+const NAIVE_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/;
+
+export function formatIsoVnTimestamp(ts?: string | null): string {
+  if (!ts) return '';
+  const raw = ts.trim();
+  if (!raw) return '';
+
+  const naiveMatch = raw.match(NAIVE_ISO_RE);
+  if (naiveMatch) {
+    const [, y, m, d, hh, mm, ss = '00'] = naiveMatch;
+    return `${y}-${m}-${d}T${hh}:${mm}:${ss}+07:00`;
+  }
+
+  const parsedMs = Date.parse(raw);
+  if (Number.isNaN(parsedMs)) {
+    return raw;
+  }
+  const vn = new Date(parsedMs + 7 * 3600 * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${vn.getUTCFullYear()}-${pad(vn.getUTCMonth() + 1)}-${pad(vn.getUTCDate())}` +
+    `T${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}:${pad(vn.getUTCSeconds())}+07:00`
+  );
+}
