@@ -1,0 +1,5 @@
+[
+  { "film_id": "FILM319", "title": "Deadpool & Wolverine", "genre": "Hành động", "status": "showing" },
+  { "film_id": "FILM250", "title": "Mùa Thu Không Trở Lại", "genre": "Tâm lý", "status": "showing" },
+  { "film_id": "FILM218", "title": "Cuộn Phim Đồi Thông", "genre": "Trinh thám", "status": "showing" }
+]

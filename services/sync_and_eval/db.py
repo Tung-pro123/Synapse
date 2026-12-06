@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS messages (
     user_id TEXT NOT NULL,
     channel TEXT NOT NULL,
     raw_text TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
@@ -94,6 +95,112 @@ CREATE TABLE IF NOT EXISTS ai_configs (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS raw_wss_events (
+    event_id TEXT PRIMARY KEY,
+    run_id TEXT,
+    sequence_number INTEGER,
+    business_event_id TEXT,
+    event_time TEXT,
+    pipeline_stage TEXT,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'RECEIVED',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS processed_business_events (
+    business_event_id TEXT PRIMARY KEY,
+    first_event_id TEXT NOT NULL,
+    processed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_films (
+    film_id TEXT PRIMARY KEY,
+    title TEXT,
+    content_type TEXT,
+    genre TEXT,
+    subgenre TEXT,
+    language TEXT,
+    origin_country TEXT,
+    age_rating TEXT,
+    release_at TEXT,
+    runtime_minutes TEXT,
+    synopsis TEXT,
+    access_tier TEXT,
+    status TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_episodes (
+    episode_id TEXT PRIMARY KEY,
+    film_id TEXT,
+    season TEXT,
+    episode_number TEXT,
+    episode_title TEXT,
+    runtime_minutes TEXT,
+    available_from TEXT,
+    is_finale TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_schedule_history (
+    schedule_id TEXT PRIMARY KEY,
+    film_id TEXT,
+    episode_id TEXT,
+    announced_at TEXT,
+    scheduled_release_at TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    channel TEXT,
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_knowledge (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT,
+    category TEXT,
+    topic TEXT,
+    title TEXT,
+    sub_title TEXT,
+    content TEXT,
+    text TEXT,
+    urls TEXT,
+    film_id TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_qa (
+    stt TEXT PRIMARY KEY,
+    question TEXT,
+    answer TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_brand_policy (
+    policy_id TEXT PRIMARY KEY,
+    policy_group TEXT,
+    rule TEXT,
+    severity TEXT,
+    example TEXT,
+    effective_from TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_automation_policy (
+    rule_id TEXT PRIMARY KEY,
+    rule_type TEXT,
+    condition TEXT,
+    action TEXT,
+    setting_value TEXT,
+    comment TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kb_social_profiles (
+    social_user_id TEXT PRIMARY KEY,
+    platform TEXT,
+    display_alias TEXT,
+    profile_created_at TEXT,
+    is_brand_account TEXT,
+    moderation_note TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_ai_results_action ON ai_results(action);
 CREATE INDEX IF NOT EXISTS idx_ai_results_created_at ON ai_results(created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
@@ -108,18 +215,30 @@ CREATE TABLE IF NOT EXISTS track_imports (
 CREATE INDEX IF NOT EXISTS idx_track_imports_message ON track_imports(message_id, event_row_id DESC);
 CREATE INDEX IF NOT EXISTS idx_escalations_status ON escalations(status);
 CREATE INDEX IF NOT EXISTS idx_delivery_logs_status ON delivery_logs(status);
+CREATE INDEX IF NOT EXISTS idx_raw_wss_business_id ON raw_wss_events(business_event_id);
+CREATE INDEX IF NOT EXISTS idx_raw_wss_stage ON raw_wss_events(pipeline_stage);
+CREATE INDEX IF NOT EXISTS idx_kb_knowledge_film ON kb_knowledge(film_id);
+CREATE INDEX IF NOT EXISTS idx_kb_knowledge_valid ON kb_knowledge(valid_from, valid_to);
+CREATE INDEX IF NOT EXISTS idx_kb_schedule_film ON kb_schedule_history(film_id);
+CREATE INDEX IF NOT EXISTS idx_kb_episodes_film ON kb_episodes(film_id);
 """
 
 
-async def init_db(db_path: Path = DB_PATH) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+async def init_db(db_path: Path | None = None) -> None:
     """Initialize SQLite tables, migrate missing columns, and enable WAL mode."""
-    async with aiosqlite.connect(db_path) as db:
+    target = db_path or DB_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(target) as db:
         await db.executescript(SCHEMA_SQL)
         # Lightweight column migration for existing local DBs
         user_cols = {
             row[1] for row in await (await db.execute("PRAGMA table_info(users)")).fetchall()
         }
+        msg_cols = {
+            row[1] for row in await (await db.execute("PRAGMA table_info(messages)")).fetchall()
+        }
+        if "metadata_json" not in msg_cols:
+            await db.execute("ALTER TABLE messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")
         migrations = [
             ("bio", "ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''"),
             ("links_json", "ALTER TABLE users ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'"),
@@ -151,9 +270,10 @@ async def init_db(db_path: Path = DB_PATH) -> None:
 
 
 @asynccontextmanager
-async def get_db(db_path: Path = DB_PATH) -> AsyncIterator[aiosqlite.Connection]:
+async def get_db(db_path: Path | None = None) -> AsyncIterator[aiosqlite.Connection]:
     """Yield an async SQLite connection configured with Row factory and WAL mode."""
-    db = await aiosqlite.connect(db_path)
+    target = db_path or DB_PATH
+    db = await aiosqlite.connect(target)
     try:
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA journal_mode=WAL;")

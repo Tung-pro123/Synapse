@@ -20,10 +20,34 @@ from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel, Field
 
-from services.sync_and_eval.db import get_db, init_db
-from services.sync_and_eval.live_track import pending_results, to_dashboard_result
+from services.ai_engine import LumaResponseEngine
+from services.ai_engine.llm_client import RotatingLLMClient
+from services.sync_and_eval.db import DB_PATH, get_db, init_db
+from services.sync_and_eval.live_track import archive_logs, pending_results, to_dashboard_result
+from services.sync_and_eval.load_official_data import OFFICIAL_DIR, load_all as load_official_kb
+from services.sync_and_eval.wss_ingestor import WssStreamManager
 
 LOG = logging.getLogger(__name__)
+_fallback_engine: LumaResponseEngine | None = None
+
+
+def _get_fallback_engine() -> LumaResponseEngine:
+    global _fallback_engine
+    if _fallback_engine is None:
+        _fallback_engine = LumaResponseEngine(llm_client=RotatingLLMClient(provider="none", api_keys=[]))
+    return _fallback_engine
+
+
+async def _ensure_official_kb_loaded() -> None:
+    """Ensure SQLite kb_* tables and social_profiles.json are populated when official workbooks exist."""
+    async with get_db() as db:
+        row = await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_films")).fetchone()
+        if row and row["cnt"] > 0:
+            return
+    users_xlsm = OFFICIAL_DIR / "Social_Responder_01_Users.xlsm"
+    films_xlsm = OFFICIAL_DIR / "Social_Responder_02_Films.xlsm"
+    if users_xlsm.is_file() and films_xlsm.is_file():
+        await load_official_kb(db_path=DB_PATH, export_json=True)
 
 
 def utc_now_iso() -> str:
@@ -36,7 +60,7 @@ class MockEventPayload(BaseModel):
 
     message_id: str = Field(default_factory=lambda: f"msg_{uuid4().hex[:8]}")
     conversation_id: str = Field(default_factory=lambda: f"conv_{uuid4().hex[:6]}")
-    user_id: str = "user_demo"
+    user_id: str | None = "unknown"
     channel: str = "facebook_comment"
     text: str
     timestamp: str = Field(default_factory=utc_now_iso)
@@ -54,6 +78,7 @@ class MockEventPayload(BaseModel):
     escalation_reason: str | None = None
     delivery_status: Literal["sent", "retrying", "dlq"] | None = None
     last_error: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ResolveEscalationRequest(BaseModel):
@@ -103,6 +128,34 @@ class AIConfigUpdateRequest(BaseModel):
     model_name: str = "gpt-4o-mini"
     api_keys: list[str] | None = None
     local_endpoint: str = "http://localhost:11434"
+
+
+class ChatSendRequest(BaseModel):
+    """Send a message from the Conversations UI as either a simulated viewer or a human Admin."""
+
+    conversation_id: str
+    text: str = Field(min_length=1, max_length=1000)
+    mode: Literal["viewer", "admin"] = "viewer"
+    film_id: str = ""
+    question_time: str = "2026-09-28 16:15:32"
+    platform: str = "youtube"
+    reviewed_by: str = "Admin_CSKH"
+
+
+class DemoQueryRequest(BaseModel):
+    """Time-travel LumaPlay RAG query against official SQLite tables."""
+
+    question: str = Field(min_length=1, max_length=500)
+    film_id: str = ""
+    question_time: str = "2026-09-28 16:15:32"
+    conversation_id: str | None = None
+    platform: str = "youtube"
+
+
+class WssConnectRequest(BaseModel):
+    """Request payload to connect or switch the production WebSocket stream URL."""
+
+    wss_url: str = Field(min_length=6, max_length=500)
 
 
 MAX_FAILED_ATTEMPTS = 5
@@ -217,10 +270,33 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+async def _handle_live_wss_event(mapped: dict[str, Any], _fields: dict[str, Any]) -> None:
+    """Ingest a mapped standalone WSS event and broadcast updated stream metrics."""
+    await ingest_event(MockEventPayload(**mapped), infer_delivery=False)
+    status_payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": status_payload})
+
+
+async def _handle_wss_state_change(_state: dict[str, Any]) -> None:
+    """Broadcast updated standalone WSS connection state to all connected dashboard clients."""
+    status_payload = await build_wss_status_payload()
+    await manager.broadcast({"type": "wss_status", "data": status_payload})
+
+
+wss_manager = WssStreamManager(
+    on_event=_handle_live_wss_event,
+    on_state_change=_handle_wss_state_change,
+)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite schema on startup."""
+    """Initialize SQLite schema, official KB tables, and live Track 2 importer on startup."""
     await init_db()
+    try:
+        await _ensure_official_kb_loaded()
+    except Exception:
+        LOG.exception("Failed to preload official KB tables into dashboard DB")
     archive = os.getenv("SYNAPSE_TRACK_DB")
     task = asyncio.create_task(import_track_results(Path(archive).resolve())) if archive else None
     try:
@@ -230,6 +306,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        await wss_manager.stop()
 
 
 app = FastAPI(title="Synapse Dashboard API", version="0.1.0", lifespan=lifespan)
@@ -255,36 +332,44 @@ async def add_owasp_security_headers(request: Request, call_next):
     return response
 
 
-async def ingest_event(event: MockEventPayload, live_ref=None) -> dict[str, Any] | None:
+async def ingest_event(
+    event: MockEventPayload,
+    live_ref=None,
+    infer_delivery: bool = True,
+) -> dict[str, Any] | None:
     """Persist an incoming event to SQLite and broadcast it over WebSocket."""
     now = live_ref[2]["processed_at"] if live_ref else utc_now_iso()
+    safe_user_id = event.user_id or "unknown"
     delivery_status = event.delivery_status
-    if live_ref is None and delivery_status is None and event.action == "reply":
+    if live_ref is None and infer_delivery and delivery_status is None and event.action == "reply":
         delivery_status = "dlq" if event.retry_count >= 3 else ("retrying" if event.retry_count > 0 else "sent")
 
     async with get_db() as db:
         if live_ref:
             source, row_id, reference = live_ref
-            marker = await db.execute("""
-                INSERT OR IGNORE INTO track_imports VALUES (?, ?, ?, ?)
-            """, (source, row_id, event.message_id, json.dumps(reference, ensure_ascii=False)))
+            marker = await db.execute(
+                "INSERT OR IGNORE INTO track_imports VALUES (?, ?, ?, ?)",
+                (source, row_id, event.message_id, json.dumps(reference, ensure_ascii=False)),
+            )
             if marker.rowcount == 0:
                 return None
 
         await db.execute(
             """
-            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 raw_text = excluded.raw_text,
-                channel = excluded.channel
+                channel = excluded.channel,
+                metadata_json = excluded.metadata_json
             """,
             (
                 event.message_id,
                 event.conversation_id,
-                event.user_id,
+                safe_user_id,
                 event.channel,
                 event.text,
+                json.dumps(event.metadata, ensure_ascii=False),
                 event.timestamp,
             ),
         )
@@ -358,6 +443,7 @@ async def ingest_event(event: MockEventPayload, live_ref=None) -> dict[str, Any]
         await db.commit()
 
     record = event.model_dump()
+    record["user_id"] = safe_user_id
     record["delivery_status"] = delivery_status
     record["received_at"] = now
     if live_ref:
@@ -367,6 +453,7 @@ async def ingest_event(event: MockEventPayload, live_ref=None) -> dict[str, Any]
 
 
 async def import_track_results(source: Path) -> None:
+    """Continuously import newly processed Track 2 Kafka/AI results from collector SQLite."""
     while True:
         try:
             rows = await pending_results(source)
@@ -374,11 +461,17 @@ async def import_track_results(source: Path) -> None:
                 converted = to_dashboard_result(row)
                 if converted:
                     event, reference = converted
-                    await ingest_event(MockEventPayload(**event), (str(source), row["event_row_id"], reference))
+                    await ingest_event(
+                        MockEventPayload(**event),
+                        live_ref=(str(source), row["event_row_id"], reference),
+                        infer_delivery=False,
+                    )
                 else:
                     async with get_db() as db:
-                        await db.execute("INSERT OR IGNORE INTO track_imports VALUES (?, ?, NULL, NULL)",
-                                         (str(source), row["event_row_id"]))
+                        await db.execute(
+                            "INSERT OR IGNORE INTO track_imports VALUES (?, ?, NULL, NULL)",
+                            (str(source), row["event_row_id"]),
+                        )
                         await db.commit()
             await asyncio.sleep(0.1 if len(rows) == 100 else 1)
         except (sqlite3.Error, ValueError):
@@ -386,7 +479,8 @@ async def import_track_results(source: Path) -> None:
             await asyncio.sleep(2)
 
 
-async def request_collector(method, path, payload=None):
+async def request_collector(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Proxy control or inference requests to the live Track 2 collector service."""
     base = os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768").rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=65 if path == "respond" else 4) as client:
@@ -403,18 +497,21 @@ async def request_collector(method, path, payload=None):
 
 
 @app.get("/api/track/status")
-async def track_status(user: dict[str, Any] = Depends(get_current_user)):
+async def track_status(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     return await request_collector("GET", "status")
 
 
 @app.get("/api/track/events/{row_id}")
-async def track_raw_event(row_id: int, user: dict[str, Any] = Depends(get_current_user)):
+async def track_raw_event(row_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     return await request_collector("GET", f"events/{row_id}")
 
 
 @app.post("/api/track/{command}")
-async def track_command(command: Literal["connect", "disconnect", "respond"], payload: dict[str, Any],
-                        user: dict[str, Any] = Depends(get_current_user)):
+async def track_command(
+    command: Literal["connect", "disconnect", "respond"],
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     return await request_collector("POST", command, payload)
 
 
@@ -422,6 +519,304 @@ async def track_command(command: Literal["connect", "disconnect", "respond"], pa
 async def health_check() -> dict[str, str]:
     """Return service health status."""
     return {"status": "ok"}
+
+
+def _track_archive_path() -> Path | None:
+    """Return the resolved collector SQLite path when SYNAPSE_TRACK_DB is configured and present."""
+    archive = os.getenv("SYNAPSE_TRACK_DB")
+    if not archive:
+        return None
+    path = Path(archive).resolve()
+    return path if path.is_file() else None
+
+
+async def build_wss_status_payload() -> dict[str, Any]:
+    """Return ingestion stats plus live collector/WSS state and Kafka transport info."""
+    source = _track_archive_path()
+    if source is not None:
+        stats, _ = await archive_logs(source, 1)
+    else:
+        async with get_db() as db:
+            raw_row = await (
+                await db.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_raw_events,
+                        SUM(CASE WHEN pipeline_stage = 'ANALYZED_ONLY' THEN 1 ELSE 0 END) AS analyzed_only_count,
+                        SUM(CASE WHEN status = 'DUPLICATE_IGNORED' THEN 1 ELSE 0 END) AS duplicate_ignored,
+                        MAX(sequence_number) AS latest_sequence_number,
+                        MAX(created_at) AS last_event_time
+                    FROM raw_wss_events
+                    """
+                )
+            ).fetchone()
+            proc_row = await (
+                await db.execute("SELECT COUNT(*) AS unique_processed FROM processed_business_events")
+            ).fetchone()
+        stats = {
+            "total_raw_events": raw_row["total_raw_events"] or 0,
+            "analyzed_only_count": raw_row["analyzed_only_count"] or 0,
+            "duplicate_ignored": raw_row["duplicate_ignored"] or 0,
+            "unique_processed": proc_row["unique_processed"] or 0,
+            "latest_sequence_number": raw_row["latest_sequence_number"] or 0,
+            "last_event_time": raw_row["last_event_time"],
+        }
+
+    track_state: dict[str, Any] | None = None
+    try:
+        track_state = await request_collector("GET", "status")
+    except HTTPException:
+        track_state = None
+
+    if track_state is not None:
+        st = track_state.get("status", "idle")
+        stats.update(
+            {
+                "running": st in {"connecting", "open", "waiting", "receiving", "retrying"},
+                "connected": st in {"waiting", "receiving"},
+                "wss_url": track_state.get("url"),
+                "last_error": track_state.get("detail") if st in {"error", "retrying"} else None,
+                "events_received_session": track_state.get("count", 0),
+                "track_status": track_state,
+            }
+        )
+    else:
+        stats.update(wss_manager.get_state())
+        stats["track_status"] = None
+    return stats
+
+
+@app.get("/api/wss/status")
+async def get_wss_status() -> dict[str, Any]:
+    """Return ingestion statistics and live connection state from the production WSS stream."""
+    return await build_wss_status_payload()
+
+
+@app.post("/api/wss/connect")
+async def connect_wss_stream(body: WssConnectRequest) -> dict[str, Any]:
+    """Connect or switch the live Track 2 collector (or fallback WSS ingestor) to a new URL."""
+    target_url = body.wss_url.strip()
+    if not target_url.startswith(("ws://", "wss://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Địa chỉ WebSocket phải bắt đầu bằng ws:// hoặc wss://",
+        )
+    if _track_archive_path() is not None or os.getenv("SYNAPSE_TRACK_URL"):
+        try:
+            await request_collector("POST", "connect", {"url": target_url})
+            payload = await build_wss_status_payload()
+            await manager.broadcast({"type": "wss_status", "data": payload})
+            return payload
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+    await wss_manager.start(target_url)
+    return await build_wss_status_payload()
+
+
+@app.post("/api/wss/disconnect")
+async def disconnect_wss_stream() -> dict[str, Any]:
+    """Stop the live Track 2 collector connection (or fallback WSS ingestor)."""
+    if _track_archive_path() is not None or os.getenv("SYNAPSE_TRACK_URL"):
+        try:
+            await request_collector("POST", "disconnect", {})
+            payload = await build_wss_status_payload()
+            await manager.broadcast({"type": "wss_status", "data": payload})
+            return payload
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+    await wss_manager.stop()
+    return await build_wss_status_payload()
+
+
+@app.get("/api/wss/logs")
+async def get_wss_logs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    """Return raw WSS events, processed business events, and blocked duplicates."""
+    source = _track_archive_path()
+    if source is not None:
+        _, logs = await archive_logs(source, limit)
+        return logs
+
+    async with get_db() as db:
+        raw_rows = await (
+            await db.execute(
+                """
+                SELECT event_id, run_id, sequence_number, business_event_id,
+                       event_time, pipeline_stage, status, created_at
+                FROM raw_wss_events
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+        proc_rows = await (
+            await db.execute(
+                """
+                SELECT business_event_id, first_event_id, processed_at
+                FROM processed_business_events
+                ORDER BY processed_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+        dup_rows = await (
+            await db.execute(
+                """
+                SELECT event_id, sequence_number, business_event_id, pipeline_stage, created_at
+                FROM raw_wss_events
+                WHERE status = 'DUPLICATE_IGNORED'
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+        ).fetchall()
+
+    return {
+        "raw_events": [dict(r) for r in raw_rows],
+        "processed_events": [dict(r) for r in proc_rows],
+        "duplicates_blocked": [dict(r) for r in dup_rows],
+    }
+
+
+@app.get("/api/dataset/stats")
+async def get_dataset_stats() -> dict[str, Any]:
+    """Return row counts of loaded official BTC LumaPlay tables (Privacy-by-Design isolated)."""
+    tables = {
+        "Knowledge": "kb_knowledge",
+        "Schedule_History": "kb_schedule_history",
+        "Episodes": "kb_episodes",
+        "Films": "kb_films",
+        "QA": "kb_qa",
+        "Brand_Policy": "kb_brand_policy",
+        "Automation_Policy": "kb_automation_policy",
+        "Social_Profiles": "kb_social_profiles",
+    }
+    counts: dict[str, int] = {}
+    async with get_db() as db:
+        for label, tbl in tables.items():
+            row = await (await db.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}")).fetchone()
+            counts[label] = row["cnt"] if row else 0
+    return {"tables": counts, "privacy_isolated": True}
+
+
+def _normalize_question_time(raw_time: str) -> str:
+    """Convert SQL/UI timestamp strings into ISO-8601 with +07:00 default offset."""
+    cleaned = raw_time.strip()
+    if not cleaned:
+        return utc_now_iso()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?", cleaned):
+        parts = cleaned.replace(" ", "T")
+        if len(parts) == 16:
+            parts += ":00"
+        return f"{parts}+07:00"
+    return cleaned
+
+
+@app.post("/api/demo/query")
+async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
+    """Run the official M1-M4 LumaResponseEngine with time-travel and conversation history."""
+    q_text = body.question.strip()
+    q_time = body.question_time.strip()
+    iso_time = _normalize_question_time(q_time)
+    conv_id = body.conversation_id or f"CONV_DEMO_{uuid4().hex[:6]}"
+    film_id = body.film_id.strip().upper()
+
+    history_turns: list[dict[str, Any]] = []
+    parent_msg_id: str | None = None
+    async with get_db() as db:
+        prev_rows = await (
+            await db.execute(
+                """
+                SELECT m.message_id, m.raw_text, m.metadata_json, m.created_at, a.intent, a.reply_text
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                WHERE m.conversation_id = ?
+                ORDER BY a.id ASC
+                """,
+                (conv_id,),
+            )
+        ).fetchall()
+        for pr in prev_rows:
+            if pr["intent"] == "human_support_reply" or not (pr["raw_text"] or "").strip():
+                continue
+            meta = json.loads(pr["metadata_json"] or "{}")
+            parent_msg_id = pr["message_id"]
+            history_turns.append({
+                "message_id": pr["message_id"],
+                "created_at": meta.get("created_at") or pr["created_at"],
+                "content": pr["raw_text"],
+                "film_id": meta.get("film_id"),
+            })
+
+    msg_id = f"DEMO_{uuid4().hex[:8]}"
+    envelope = {
+        "type": "event",
+        "run_id": f"demo_{conv_id}",
+        "event_id": f"EVT_{msg_id}",
+        "business_event_id": msg_id,
+        "event_time": iso_time,
+        "payload": {
+            "message_id": msg_id,
+            "conversation_id": conv_id,
+            "social_user_id": "SOC_DEMO_ANON",
+            "platform": body.platform,
+            "film_id": film_id or None,
+            "parent_message_id": parent_msg_id,
+            "conversation_history": history_turns or None,
+            "pipeline_stage": "ANALYZED_ONLY",
+            "content": q_text,
+            "created_at": iso_time,
+        },
+    }
+
+    try:
+        result = await request_collector("POST", "respond", envelope)
+    except HTTPException:
+        result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
+
+    resolved_ctx = result.get("trace", {}).get("resolved_context", {})
+    context_applied = bool(resolved_ctx.get("used_history"))
+    resolved_film = resolved_ctx.get("film_id") or (film_id or None)
+    action = result.get("action")
+    if action not in {"reply", "ignore", "escalate"}:
+        action = "escalate"
+
+    event_payload = MockEventPayload(
+        message_id=msg_id,
+        conversation_id=conv_id,
+        user_id="SOC_DEMO_ANON",
+        channel=body.platform,
+        text=q_text,
+        timestamp=iso_time,
+        action=action,
+        intent=str(result.get("intent") or "general_inquiry"),
+        sentiment=str(result.get("sentiment") or "neutral"),
+        confidence=float(result.get("confidence") or 0.0),
+        reply_text=str(result.get("reply_text") or result.get("answer") or ""),
+        rag_sources=list(result.get("rag_sources") or result.get("citations") or []),
+        guardrail_passed=bool(result.get("guardrail_passed", False)),
+        latency_ms=int(result.get("latency_ms") or 0),
+        escalation_reason=result.get("escalation_reason"),
+        metadata={
+            "film_id": resolved_film,
+            "parent_message_id": parent_msg_id,
+            "context_applied": context_applied,
+            "context_resolution": resolved_ctx.get("context_resolution"),
+            "generation_mode": result.get("trace", {}).get("generation_mode"),
+            "created_at": q_time or iso_time,
+        },
+    )
+    saved = await ingest_event(event_payload, infer_delivery=False)
+    assert saved is not None
+    saved["context_applied"] = context_applied
+    saved["trace"] = result.get("trace")
+    return saved
 
 
 @app.websocket("/ws/dashboard")
@@ -438,8 +833,51 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 @app.post("/mock/event")
 async def post_mock_event(payload: MockEventPayload) -> dict[str, Any]:
     """Ingest a mock event into SQLite and broadcast it to the Dashboard."""
-    record = await ingest_event(payload)
+    record = await ingest_event(payload, infer_delivery=True)
     return {"status": "ingested", "data": record}
+
+
+@app.post("/api/events")
+async def post_official_event(payload: MockEventPayload) -> dict[str, Any]:
+    """Ingest an official AI Engine result without auto-marking delivery_status as sent."""
+    record = await ingest_event(payload, infer_delivery=False)
+    return {"status": "ingested", "data": record}
+
+
+@app.post("/api/chat/send")
+async def send_chat_message(body: ChatSendRequest) -> dict[str, Any]:
+    """Handle sending a follow-up viewer question (M3) or an Admin CSKH manual reply."""
+    if body.mode == "viewer":
+        return await query_lumaplay_time_machine(
+            DemoQueryRequest(
+                question=body.text,
+                film_id=body.film_id,
+                question_time=body.question_time,
+                conversation_id=body.conversation_id,
+                platform=body.platform,
+            )
+        )
+
+    msg_id = f"ADMIN_{uuid4().hex[:8]}"
+    now = utc_now_iso()
+    admin_event = MockEventPayload(
+        message_id=msg_id,
+        conversation_id=body.conversation_id,
+        user_id=body.reviewed_by,
+        channel=body.platform,
+        text="",
+        timestamp=now,
+        action="reply",
+        intent="human_support_reply",
+        sentiment="neutral",
+        confidence=1.0,
+        reply_text=body.text.strip(),
+        rag_sources=["Human_CSKH"],
+        guardrail_passed=True,
+        latency_ms=0,
+        metadata={"sender_role": "admin", "reviewed_by": body.reviewed_by, "created_at": now},
+    )
+    return await ingest_event(admin_event, infer_delivery=False)
 
 
 def _build_date_clause(column: str, start_date: str | None, end_date: str | None) -> tuple[str, list[str]]:
@@ -529,13 +967,13 @@ async def list_recent_messages(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
-    """Return recent processed messages joined with AI results."""
+    """Return recent processed messages joined with AI results and Kafka track reference."""
     msg_where, msg_params = _build_date_clause("a.created_at", start_date, end_date)
     async with get_db() as db:
         cursor = await db.execute(
             f"""
             SELECT
-                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.created_at,
+                m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
                 a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
                 a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at,
                 (SELECT reference_json FROM track_imports i WHERE i.message_id = m.message_id
@@ -556,10 +994,56 @@ async def list_recent_messages(
     for row in rows:
         item = dict(row)
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
         item["guardrail_passed"] = bool(item["guardrail_passed"])
-        item["track"] = json.loads(item["track"]) if item["track"] else None
+        item["track"] = json.loads(item["track"]) if item.get("track") else None
         results.append(item)
     return results
+
+
+@app.get("/api/conversations")
+async def list_conversations(limit: int = Query(default=30, ge=1, le=200)) -> list[dict[str, Any]]:
+    """Return messages grouped by conversation_id ordered by most recently active thread."""
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT
+                    a.id AS result_seq,
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS received_at
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                ORDER BY a.id ASC
+                """
+            )
+        ).fetchall()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    latest_seq: dict[str, int] = {}
+    for row in rows:
+        item = dict(row)
+        seq = item.pop("result_seq")
+        item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
+        item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+        item["guardrail_passed"] = bool(item["guardrail_passed"])
+        conv_id = item["conversation_id"]
+        if conv_id not in grouped:
+            grouped[conv_id] = {
+                "conversation_id": conv_id,
+                "user_id": item["user_id"],
+                "channel": item["channel"],
+                "film_id": item["metadata"].get("film_id"),
+                "messages": [],
+            }
+        elif not grouped[conv_id]["film_id"] and item["metadata"].get("film_id"):
+            grouped[conv_id]["film_id"] = item["metadata"].get("film_id")
+        grouped[conv_id]["messages"].append(item)
+        latest_seq[conv_id] = seq
+
+    threads = sorted(grouped.values(), key=lambda t: latest_seq[t["conversation_id"]], reverse=True)
+    return threads[:limit]
 
 
 @app.get("/api/escalations")
@@ -575,7 +1059,9 @@ async def list_escalations(status: str = Query(default="pending")) -> list[dict[
         JOIN ai_results a ON e.message_id = a.message_id
     """
     params: tuple[Any, ...] = ()
-    if status != "all":
+    if status == "approved":
+        query += " WHERE e.status IN ('approved', 'edited_sent')"
+    elif status != "all":
         query += " WHERE e.status = ?"
         params = (status,)
     query += " ORDER BY e.id DESC"

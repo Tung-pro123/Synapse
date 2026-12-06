@@ -52,6 +52,10 @@ def to_dashboard_result(row):
         "escalation_reason": result.get("escalation_reason") or ("AI xử lý thất bại" if failure else None),
         "delivery_status": "dlq" if failure else None,
         "last_error": result.get("error_type"),
+        "metadata": {
+            "event_id": envelope.get("event_id"), "film_id": payload.get("film_id"),
+            "created_at": payload.get("created_at"), "parent_message_id": payload.get("parent_message_id"),
+        },
     }
     reference = {
         "archive_row_id": row["event_row_id"],
@@ -62,3 +66,69 @@ def to_dashboard_result(row):
         "context_resolution": result.get("trace", {}).get("resolved_context", {}).get("context_resolution"),
     }
     return data, reference
+
+
+async def archive_logs(source: Path, limit: int):
+    empty_stats = dict(
+        total_raw_events=0,
+        analyzed_only_count=0,
+        duplicate_ignored=0,
+        unique_processed=0,
+        latest_sequence_number=0,
+        last_event_time=None,
+    )
+    empty_logs = {"raw_events": [], "processed_events": [], "duplicates_blocked": []}
+    if not source.is_file():
+        return empty_stats, empty_logs
+    async with get_db() as db:
+        await db.execute("ATTACH DATABASE ? AS collector", (str(source),))
+        cursor = await db.execute("""
+            SELECT t.id AS archive_row_id, t.envelope, t.received_at, a.result_json, a.processed_at
+            FROM collector.track_events t LEFT JOIN collector.ai_results a ON a.event_row_id = t.id
+            ORDER BY t.id DESC
+        """)
+        raw, processed, duplicates = [], [], []
+        unique = set()
+        stats = dict(empty_stats)
+        async for row in cursor:
+            envelope = json.loads(row["envelope"])
+            payload = envelope.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            result = json.loads(row["result_json"]) if row["result_json"] else {}
+            business_id = envelope.get("business_event_id") or payload.get("message_id") or envelope.get("event_id")
+            stage = payload.get("pipeline_stage") or envelope.get("pipeline_stage")
+            sequence = envelope.get("sequence_number")
+            stats["total_raw_events"] += 1
+            stats["analyzed_only_count"] += stage == "ANALYZED_ONLY"
+            if isinstance(sequence, int):
+                stats["latest_sequence_number"] = max(stats["latest_sequence_number"], sequence)
+            if stats["last_event_time"] is None:
+                stats["last_event_time"] = row["received_at"]
+            status = "RECEIVED"
+            if result.get("idempotent_hit"):
+                status = "DUPLICATE_IGNORED"
+                stats["duplicate_ignored"] += 1
+            elif result.get("status") == "ignored_stage":
+                status = "SKIPPED_STAGE"
+            elif result.get("status") == "processed":
+                status = "PROCESSED"
+                key = (envelope.get("run_id"), business_id)
+                if key not in unique:
+                    unique.add(key)
+                    if len(processed) < limit:
+                        processed.append({"business_event_id": business_id, "first_event_id": envelope.get("event_id"),
+                                          "processed_at": row["processed_at"]})
+            elif result.get("status") == "failed":
+                status = "FAILED"
+            entry = {
+                "archive_row_id": row["archive_row_id"], "event_id": envelope.get("event_id"),
+                "business_event_id": business_id, "run_id": envelope.get("run_id"),
+                "sequence_number": sequence, "event_time": envelope.get("event_time"),
+                "pipeline_stage": stage, "created_at": row["received_at"], "status": status,
+            }
+            if len(raw) < limit:
+                raw.append(entry)
+            if status == "DUPLICATE_IGNORED" and len(duplicates) < limit:
+                duplicates.append(entry)
+        stats["unique_processed"] = len(unique)
+    return stats, {"raw_events": raw, "processed_events": processed, "duplicates_blocked": duplicates}

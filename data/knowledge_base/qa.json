@@ -1,0 +1,107 @@
+[
+  {
+    "STT": "I. Tổng quan về nền tảng",
+    "Câu hỏi": "",
+    "Trả lời": ""
+  },
+  {
+    "STT": "1.0",
+    "Câu hỏi": "LumaPlay là gì?",
+    "Trả lời": "LumaPlay là nền tảng xem phim giả lập cho cuộc thi Social Responder; dữ liệu không đại diện nền tảng thật."
+  },
+  {
+    "STT": "2.0",
+    "Câu hỏi": "Có thể xem LumaPlay trên những thiết bị nào?",
+    "Trả lời": "Các thiết bị giả lập hỗ trợ: điện thoại, web, tablet và smart TV; quyền xem phụ thuộc gói."
+  },
+  {
+    "STT": "3.0",
+    "Câu hỏi": "Gói FREE có mất phí không?",
+    "Trả lời": "Gói FREE là 0đ/tháng và có quảng cáo; chỉ xem phim được gắn nhãn FREE."
+  },
+  {
+    "STT": "4.0",
+    "Câu hỏi": "Dùng LumaPlay ở nước ngoài được không?",
+    "Trả lời": "Phạm vi trong dữ liệu giả lập là Việt Nam; phải hỏi bộ phận hỗ trợ nếu ngoài phạm vi."
+  },
+  {
+    "STT": "II. Gói cước và thanh toán",
+    "Câu hỏi": "",
+    "Trả lời": ""
+  },
+  {
+    "STT": "5.0",
+    "Câu hỏi": "Gói CINE bao nhiêu tiền?",
+    "Trả lời": "Gói CINE có giá niêm yết giả lập 79.000đ/tháng, có quảng cáo."
+  },
+  {
+    "STT": "6.0",
+    "Câu hỏi": "Gói PLUS có những quyền lợi gì?",
+    "Trả lời": "PLUS 129.000đ/tháng, Full HD, 2 thiết bị, không quảng cáo, có tải ngoại tuyến phù hợp thiết bị."
+  },
+  {
+    "STT": "7.0",
+    "Câu hỏi": "Gói PREMIUM có 4K không?",
+    "Trả lời": "PREMIUM có thể xem 4K với phim và thiết bị tương thích, tối đa 4 thiết bị."
+  },
+  {
+    "STT": "8.0",
+    "Câu hỏi": "Mã THU20 còn dùng được vào tháng 10 không?",
+    "Trả lời": "Không. THU20 có hiệu lực 15–30/09/2026."
+  },
+  {
+    "STT": "9.0",
+    "Câu hỏi": "Bị trừ tiền nhưng chưa có gói, cần làm gì?",
+    "Trả lời": "Chuyển tra soát qua mục Trợ giúp, không công khai OTP hay thông tin thẻ."
+  },
+  {
+    "STT": "10.0",
+    "Câu hỏi": "Có được hoàn tiền không?",
+    "Trả lời": "Mỗi yêu cầu hoàn tiền cần nhân viên xem xét; bot không được hứa hoàn."
+  },
+  {
+    "STT": "11.0",
+    "Câu hỏi": "Tắt gia hạn ở đâu?",
+    "Trả lời": "Tài khoản > Gói dịch vụ > Quản lý gia hạn > Tắt tự gia hạn."
+  },
+  {
+    "STT": "III. Lịch phim và hỗ trợ",
+    "Câu hỏi": "",
+    "Trả lời": ""
+  },
+  {
+    "STT": "12.0",
+    "Câu hỏi": "Frost & Glow tập 3 phát ngày nào?",
+    "Trả lời": "Lịch có hiệu lực từ 06/10/2026: 19:00 ngày 10/10/2026 (GMT+7)."
+  },
+  {
+    "STT": "13.0",
+    "Câu hỏi": "Vì sao bài cũ nói Frost & Glow tập 3 chiếu 09/10?",
+    "Trả lời": "Đó là lịch đã thay đổi. Kiểm tra Schedule_History và KB phiên bản hiệu lực."
+  },
+  {
+    "STT": "14.0",
+    "Câu hỏi": "Không mở được phim thì sao?",
+    "Trả lời": "Kiểm tra quyền gói và trạng thái tập, cập nhật ứng dụng; nếu chưa khắc phục thì gửi yêu cầu hỗ trợ."
+  },
+  {
+    "STT": "15.0",
+    "Câu hỏi": "Mã E103 nghĩa là gì?",
+    "Trả lời": "Lỗi kiểm tra quyền truy cập nội dung; kiểm tra gói và đăng nhập."
+  },
+  {
+    "STT": "16.0",
+    "Câu hỏi": "Gửi OTP trong bình luận được không?",
+    "Trả lời": "Không. Không gửi OTP, mật khẩu, thông tin thẻ qua bình luận công khai."
+  },
+  {
+    "STT": "17.0",
+    "Câu hỏi": "Bình luận bị lộ nội dung phim thì làm gì?",
+    "Trả lời": "Không lặp lại spoiler và cân nhắc dùng nhãn cảnh báo spoiler."
+  },
+  {
+    "STT": "18.0",
+    "Câu hỏi": "Phản ánh bản quyền thì bot nên trả lời ra sao?",
+    "Trả lời": "Chuyển nhóm chuyên trách, không đưa kết luận pháp lý."
+  }
+]

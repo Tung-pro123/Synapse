@@ -1,0 +1,278 @@
+import { useEffect, useState } from 'react';
+import { Database, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { formatDatasetTable } from '@/lib/formatters';
+import { API_BASE_URL, type TrackStatus } from '../types';
+import ExportMenu from './ExportMenu';
+
+interface RawEventRow {
+  event_id: string;
+  run_id: string | null;
+  sequence_number: number | null;
+  business_event_id: string;
+  event_time: string;
+  pipeline_stage: string;
+  status: string;
+  created_at: string;
+}
+
+interface ProcessedEventRow {
+  business_event_id: string;
+  first_event_id: string;
+  processed_at: string;
+}
+
+interface DuplicateRow {
+  event_id: string;
+  sequence_number: number | null;
+  business_event_id: string;
+  pipeline_stage: string;
+  created_at: string;
+}
+
+const WSS_STATUS_LABELS: Record<string, string> = {
+  RECEIVED: 'Đã nhận',
+  FORWARDED: 'Đã chuyển xử lý',
+  QUEUED: 'Đang chờ xử lý',
+  PROCESSED: 'Đã xử lý AI',
+  FAILED: 'Lỗi xử lý AI',
+  DUPLICATE_IGNORED: 'Đã chặn trùng lặp',
+  SKIPPED_STAGE: 'Bỏ qua giai đoạn',
+};
+
+export default function WssIdempotencyLogs() {
+  const [subTab, setSubTab] = useState<'raw' | 'processed' | 'duplicates'>('raw');
+  const [rawEvents, setRawEvents] = useState<RawEventRow[]>([]);
+  const [processedEvents, setProcessedEvents] = useState<ProcessedEventRow[]>([]);
+  const [duplicatesBlocked, setDuplicatesBlocked] = useState<DuplicateRow[]>([]);
+  const [datasetStats, setDatasetStats] = useState<Record<string, number>>({});
+  const [trackStatus, setTrackStatus] = useState<TrackStatus | null>(null);
+
+  const fetchLogs = async () => {
+    try {
+      const [logsRes, dsRes, statusRes] = await Promise.all([
+        fetch(`${API_BASE_URL}/api/wss/logs?limit=100`),
+        fetch(`${API_BASE_URL}/api/dataset/stats`),
+        fetch(`${API_BASE_URL}/api/wss/status`),
+      ]);
+      if (logsRes.ok) {
+        const data = await logsRes.json();
+        setRawEvents(data.raw_events || []);
+        setProcessedEvents(data.processed_events || []);
+        setDuplicatesBlocked(data.duplicates_blocked || []);
+      }
+      if (dsRes.ok) {
+        const ds = await dsRes.json();
+        setDatasetStats(ds.tables || {});
+      }
+      if (statusRes.ok) {
+        const st = await statusRes.json();
+        setTrackStatus(st.track_status || null);
+      }
+    } catch (err) {
+      console.error('Failed to load WSS idempotency logs:', err);
+    }
+  };
+
+  useEffect(() => {
+    fetchLogs();
+  }, []);
+
+  return (
+    <div className="space-y-4">
+      <Card className="border-border shadow-sm">
+        <CardHeader className="pb-2 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="text-sm font-semibold flex items-center gap-2">
+              <Database size={15} /> Dữ liệu LumaPlay đã nạp từ Ban Tổ Chức
+            </CardTitle>
+            <CardDescription className="text-xs">
+              Các bảng phục vụ tra cứu theo thời điểm và thông tin mạng xã hội ẩn danh
+            </CardDescription>
+          </div>
+          <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+            <ShieldCheck size={14} /> Bảo vệ riêng tư: Tách biệt tài khoản hệ thống
+          </span>
+        </CardHeader>
+        {trackStatus?.transport?.mode === 'kafka' && (
+          <div className="mx-6 mb-1 px-3 py-2 rounded-lg border border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium">
+              Cầu nối Kafka: <span className="font-mono">{trackStatus.transport.topic}</span> ({trackStatus.status})
+            </span>
+            <span className="font-mono text-muted-foreground">
+              Đã đẩy broker: {trackStatus.transport.published ?? 0} • Đã xử lý: {trackStatus.transport.processed ?? 0} • Chờ gửi: {trackStatus.transport.pending_publish ?? 0}
+            </span>
+          </div>
+        )}
+        <CardContent className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+          {Object.entries(datasetStats).map(([name, count]) => (
+            <div key={name} className="p-2.5 rounded-lg border border-border bg-muted/20">
+              <p className="text-xs text-muted-foreground">{formatDatasetTable(name)}</p>
+              <p className="text-base font-semibold font-mono mt-0.5">{count.toLocaleString()} dòng</p>
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex rounded-md border border-border bg-muted/40 p-0.5">
+          <button
+            type="button"
+            onClick={() => setSubTab('raw')}
+            className={`px-3 py-1 rounded text-xs font-medium transition ${
+              subTab === 'raw' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
+            }`}
+          >
+            Bản tin gốc ({rawEvents.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('processed')}
+            className={`px-3 py-1 rounded text-xs font-medium transition ${
+              subTab === 'processed' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
+            }`}
+          >
+            Đã xử lý duy nhất ({processedEvents.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('duplicates')}
+            className={`px-3 py-1 rounded text-xs font-medium transition ${
+              subTab === 'duplicates' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
+            }`}
+          >
+            Đã chặn trùng lặp ({duplicatesBlocked.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <ExportMenu
+            filenamePrefix={`lumaplay-wss-${subTab}`}
+            label="Xuất"
+            getRows={() =>
+              subTab === 'raw'
+                ? rawEvents.map((r) => ({ ...r }))
+                : subTab === 'processed'
+                  ? processedEvents.map((p) => ({ ...p }))
+                  : duplicatesBlocked.map((d) => ({ ...d }))
+            }
+          />
+          <Button size="sm" variant="outline" onClick={fetchLogs}>
+            <RefreshCw size={14} className="mr-1.5" /> Làm mới
+          </Button>
+        </div>
+      </div>
+
+      <Card className="border-border shadow-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-semibold">
+            {subTab === 'raw'
+              ? 'Nhật ký bản tin gốc từ WebSocket (bao gồm bản phát lại)'
+              : subTab === 'processed'
+                ? 'Danh sách sự kiện nghiệp vụ đã xử lý duy nhất 1 lần'
+                : 'Danh sách bản tin phát lại đã bị chặn trùng lặp'}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {subTab === 'raw' && (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Mã bản tin phát</TableHead>
+                  <TableHead>Thứ tự</TableHead>
+                  <TableHead>Mã nghiệp vụ</TableHead>
+                  <TableHead>Giai đoạn</TableHead>
+                  <TableHead>Trạng thái</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rawEvents.map((r) => (
+                  <TableRow key={r.event_id}>
+                    <TableCell className="font-mono text-xs">{r.event_id}</TableCell>
+                    <TableCell className="font-mono text-xs">{r.sequence_number ?? '—'}</TableCell>
+                    <TableCell className="font-mono text-xs font-medium">{r.business_event_id}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {r.pipeline_stage === 'ANALYZED_ONLY' ? 'Đã phân tích' : r.pipeline_stage}
+                    </TableCell>
+                    <TableCell className="text-xs font-medium">
+                      {WSS_STATUS_LABELS[r.status] || r.status}
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {rawEvents.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={5} className="py-8 text-center text-xs text-muted-foreground">
+                      Chưa có bản tin WebSocket nào.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          )}
+
+          {subTab === 'processed' && (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Mã nghiệp vụ</TableHead>
+                  <TableHead>Mã bản tin đầu tiên</TableHead>
+                  <TableHead>Thời điểm xử lý</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {processedEvents.map((p) => (
+                  <TableRow key={p.business_event_id}>
+                    <TableCell className="font-mono text-xs font-medium">{p.business_event_id}</TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">{p.first_event_id}</TableCell>
+                    <TableCell className="font-mono text-xs">{p.processed_at}</TableCell>
+                  </TableRow>
+                ))}
+                {processedEvents.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={3} className="py-8 text-center text-xs text-muted-foreground">
+                      Chưa có sự kiện nào được xử lý.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          )}
+
+          {subTab === 'duplicates' && (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Mã bản tin trùng</TableHead>
+                  <TableHead>Thứ tự</TableHead>
+                  <TableHead>Mã nghiệp vụ</TableHead>
+                  <TableHead>Thời điểm chặn</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {duplicatesBlocked.map((d) => (
+                  <TableRow key={d.event_id} className="bg-amber-500/5">
+                    <TableCell className="font-mono text-xs">{d.event_id}</TableCell>
+                    <TableCell className="font-mono text-xs">{d.sequence_number ?? '—'}</TableCell>
+                    <TableCell className="font-mono text-xs font-medium text-amber-600 dark:text-amber-400">
+                      {d.business_event_id}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{d.created_at}</TableCell>
+                  </TableRow>
+                ))}
+                {duplicatesBlocked.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} className="py-8 text-center text-xs text-muted-foreground">
+                      Chưa có bản tin trùng lặp nào bị chặn.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

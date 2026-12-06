@@ -1,37 +1,41 @@
 import { useEffect, useState } from 'react';
 import { Bell, LogOut, Moon, PanelLeft, Sun, User } from 'lucide-react';
 import { toast } from 'sonner';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useWebSocket } from './hooks/useWebSocket';
 import { API_BASE_URL, DEFAULT_PREFERENCES, WS_URL, type AppPreferences, type DashboardStats, type UserProfile } from './types';
 import AuthPage from './components/AuthPage';
+import ConversationsView from './components/ConversationsView';
 import DateRangePicker, { type DateRange } from './components/DateRangePicker';
+import DemoEvaluation from './components/DemoEvaluation';
 import ErrorPage, { DashboardErrorBoundary } from './components/ErrorPage';
 import EscalationQueue from './components/EscalationQueue';
 import ExportMenu, { type ExportRow } from './components/ExportMenu';
 import LiveMetrics from './components/LiveMetrics';
 import ProfileSettings from './components/ProfileSettings';
 import Sidebar, { type NavTab } from './components/Sidebar';
-import SystemHealth from './components/SystemHealth';
+import WssIdempotencyLogs from './components/WssIdempotencyLogs';
 
 const TAB_TITLES: Record<NavTab, string> = {
-  live: 'Dashboard',
-  escalate: 'Escalation Queue',
-  health: 'System Health',
-  profile: 'Settings',
+  live: 'Giám sát trực tiếp',
+  conversations: 'Hội thoại khán giả',
+  escalate: 'Hàng đợi hỗ trợ',
+  logs: 'Nhật ký luồng & Dữ liệu',
+  demo: 'Kiểm thử & Đánh giá',
+  profile: 'Cài đặt',
   err404: 'Error 404',
-  err403: 'Error 403',
   err500: 'Error 500',
 };
 
 function getInitialTab(): NavTab {
   const path = window.location.pathname;
   if (path === '/' || path === '/dashboard') return 'live';
+  if (path === '/conversations') return 'conversations';
   if (path === '/escalations') return 'escalate';
-  if (path === '/health') return 'health';
+  if (path === '/logs') return 'logs';
+  if (path === '/demo') return 'demo';
   if (path === '/profile') return 'profile';
   return 'err404';
 }
@@ -51,7 +55,6 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => !!localStorage.getItem('synapse_token'));
   const [pendingEscalations, setPendingEscalations] = useState(0);
-  const [dlqCount, setDlqCount] = useState(0);
   const [dateRange, setDateRange] = useState<DateRange>(() => {
     const now = new Date();
     return {
@@ -135,9 +138,11 @@ export function App() {
       const res = await fetch(`${API_BASE_URL}/api/escalations?status=all`);
       return res.ok ? await res.json() : [];
     }
-    if (activeTab === 'health') {
-      const res = await fetch(`${API_BASE_URL}/api/delivery-logs?status=all`);
-      return res.ok ? await res.json() : [];
+    if (activeTab === 'logs') {
+      const res = await fetch(`${API_BASE_URL}/api/wss/logs?limit=200`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      return data.raw_events || [];
     }
     const res = await fetch(`${API_BASE_URL}/api/messages?limit=200`);
     return res.ok ? await res.json() : [];
@@ -168,7 +173,7 @@ export function App() {
   if (activeTab === 'err404' || activeTab === 'err500') {
     return (
       <TooltipProvider>
-        <Toaster richColors position="bottom-right" />
+        <Toaster richColors position="top-center" />
         <div className="min-h-screen bg-background flex items-center justify-center">
           <ErrorPage
             code={activeTab === 'err404' ? 404 : 500}
@@ -197,7 +202,6 @@ export function App() {
             activeTab={activeTab}
             onSelectTab={setActiveTab}
             pendingEscalations={pendingEscalations}
-            dlqCount={dlqCount}
             isConnected={isConnected}
             collapsed={sidebarCollapsed && preferences.collapsedSidebar === 'icons'}
             sidebarStyle={preferences.sidebarStyle}
@@ -205,7 +209,6 @@ export function App() {
         )}
 
         <div className="flex-1 flex flex-col min-w-0">
-          {/* Top Header Bar matching Shadcn UI Kit */}
           <header className="h-14 border-b border-border bg-background/95 backdrop-blur px-6 flex items-center justify-between sticky top-0 z-20">
             <div className="flex items-center gap-3">
               <Button
@@ -218,27 +221,26 @@ export function App() {
               </Button>
               <div className="h-4 w-px bg-border" />
               <div className="flex items-center gap-2 text-sm font-medium">
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
-                <span>Synapse Track 2</span>
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                <span>LumaPlay Track 2</span>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              <Badge
-                variant="outline"
-                className={`text-xs font-medium ${
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-medium px-2 ${
                   isConnected
-                    ? 'text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                    : 'text-rose-600 dark:text-rose-400 border-rose-500/30'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
                 }`}
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full mr-1.5 ${
+                  className={`w-1.5 h-1.5 rounded-full ${
                     isConnected ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'
                   }`}
                 />
-                {isConnected ? 'WS Live' : 'Offline'}
-              </Badge>
+                {isConnected ? 'Trực tuyến' : 'Mất kết nối'}
+              </span>
 
               <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => setActiveTab('escalate')}>
                 <Bell size={16} />
@@ -275,19 +277,18 @@ export function App() {
             </div>
           </header>
 
-          {/* Main Content Area */}
           <main
             className={`flex-1 p-6 w-full space-y-5 ${
               preferences.contentWidth === 'centered' ? 'max-w-[1280px] mx-auto' : 'max-w-full'
             }`}
           >
-            {activeTab !== 'err403' && activeTab !== 'profile' && (
+            {activeTab !== 'profile' && (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-bold tracking-tight">{TAB_TITLES[activeTab]}</h1>
                 <div className="flex items-center gap-2">
                   <DateRangePicker value={dateRange} onChange={setDateRange} />
                   <ExportMenu
-                    filenamePrefix={`synapse-${activeTab}-${dateRange.label.toLowerCase().replace(/\s+/g, '-')}`}
+                    filenamePrefix={`lumaplay-${activeTab}-${dateRange.label.toLowerCase().replace(/\s+/g, '-')}`}
                     getRows={fetchGlobalExportRows}
                   />
                 </div>
@@ -301,19 +302,22 @@ export function App() {
                 onNavigateTab={setActiveTab}
                 onStatsChange={(s: DashboardStats) => {
                   setPendingEscalations(s.pending_escalations);
-                  setDlqCount(s.dlq_count);
                 }}
               />
+            )}
+            {activeTab === 'conversations' && (
+              <ConversationsView lastMessage={lastMessage} />
             )}
             {activeTab === 'escalate' && (
               <EscalationQueue
                 lastMessage={lastMessage}
                 dateRange={dateRange}
-                reviewerName={user?.username || 'Nhat_CSKH'}
+                reviewerName={user.username}
               />
             )}
-            {activeTab === 'health' && (
-              <SystemHealth lastMessage={lastMessage} dateRange={dateRange} />
+            {activeTab === 'logs' && <WssIdempotencyLogs />}
+            {activeTab === 'demo' && (
+              <DemoEvaluation onOpenConversations={() => setActiveTab('conversations')} />
             )}
             {activeTab === 'profile' && (
               <ProfileSettings
@@ -328,13 +332,6 @@ export function App() {
                   setToken(null);
                   setUser(null);
                 }}
-              />
-            )}
-            {activeTab === 'err403' && (
-              <ErrorPage
-                code={403}
-                onGoBack={() => setActiveTab('live')}
-                onGoDashboard={goToDashboard}
               />
             )}
           </main>

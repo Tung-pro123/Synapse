@@ -1,0 +1,15 @@
+[
+  {
+    "source_id": "Brand_Policy_1",
+    "promo_code": "THU20",
+    "discount": "20%",
+    "valid_from": "2026-09-01 00:00:00",
+    "valid_to": "2026-09-29 23:59:59",
+    "applicable_packages": ["PLUS", "VIP"]
+  },
+  {
+    "source_id": "Brand_Policy_2",
+    "topic": "refund",
+    "rule": "Hoàn tiền gói cước chỉ áp dụng khi lỗi hệ thống kéo dài trên 24h; mọi yêu cầu hoàn tiền cần chuyển CSKH xác minh."
+  }
+]

@@ -1,0 +1,12 @@
+[
+  {
+    "source_id": "QA_1",
+    "question": "Làm sao để hủy gói?",
+    "answer": "Vào phần Cài đặt -> Quản lý gói cước -> Chọn Hủy gia hạn."
+  },
+  {
+    "source_id": "QA_2",
+    "question": "Xem trên laptop bị giật lag thì làm sao?",
+    "answer": "Kiểm tra tốc độ mạng tối thiểu 15Mbps và chuyển chất lượng phát sang Tự động."
+  }
+]

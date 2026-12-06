@@ -1,0 +1,80 @@
+const TOPIC_LABELS: Record<string, string> = {
+  promotion: 'Khuyến mãi',
+  refund: 'Hoàn tiền',
+  spoiler: 'Tiết lộ nội dung',
+  pricing: 'Gói cước & Giá',
+  subscription: 'Gói cước & Giá',
+  schedule_inquiry: 'Lịch phát sóng',
+  schedule_lookup: 'Lịch phát sóng',
+  knowledge_inquiry: 'Thông tin nền tảng',
+  episode_info: 'Thông tin tập phim',
+  clarification: 'Cần hỏi lại',
+  human_support_reply: 'Hỗ trợ trực tiếp',
+  spam: 'Tin rác',
+  spam_or_noise: 'Tin rác',
+  general_inquiry: 'Câu hỏi chung',
+  lumaplay_pending_ai: 'Đang chờ xử lý',
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  reply: 'Tự động trả lời',
+  ignore: 'Đã bỏ qua',
+  escalate: 'Chờ hỗ trợ',
+};
+
+const TABLE_LABELS: Record<string, string> = {
+  Knowledge: 'Kho tri thức',
+  Schedule_History: 'Lịch phát sóng',
+  Episodes: 'Danh mục tập phim',
+  Films: 'Danh mục phim',
+  QA: 'Hỏi đáp thường gặp',
+  Brand_Policy: 'Chính sách thương hiệu',
+  Automation_Policy: 'Quy tắc tự động',
+  Social_Profiles: 'Hồ sơ mạng xã hội',
+};
+
+export function formatViewerName(userId?: string | null): string {
+  if (!userId || userId === 'unknown' || userId === 'SOC_DEMO_ANON' || userId === 'SOC_ANON') {
+    return 'Khán giả ẩn danh';
+  }
+  if (userId.toUpperCase().startsWith('SOC')) {
+    const code = userId.replace(/^SOC_?/i, '');
+    return code ? `Khán giả #${code}` : 'Khán giả ẩn danh';
+  }
+  if (userId.toLowerCase().includes('admin')) {
+    return 'Nhân viên hỗ trợ';
+  }
+  return userId.replace(/_/g, ' ');
+}
+
+export function formatTopic(intent?: string | null): string {
+  if (!intent) return 'Câu hỏi chung';
+  if (TOPIC_LABELS[intent]) return TOPIC_LABELS[intent];
+  return intent.replace(/_/g, ' ');
+}
+
+export function formatAction(action?: string | null): string {
+  if (!action) return 'Đang xử lý';
+  return ACTION_LABELS[action] || action;
+}
+
+export function formatConversationLabel(convId?: string | null): string {
+  if (!convId) return 'Hội thoại';
+  if (convId.startsWith('POST')) {
+    return `Bài viết #${convId.replace('POST', '')}`;
+  }
+  const tail = convId.split('_').pop() || convId;
+  return `Hội thoại #${tail}`;
+}
+
+export function formatDatasetTable(name: string): string {
+  return TABLE_LABELS[name] || name.replace(/_/g, ' ');
+}
+
+export function formatPlatformName(channel?: string | null): string {
+  const ch = (channel || '').toLowerCase();
+  if (ch.includes('youtube')) return 'YouTube';
+  if (ch.includes('facebook')) return 'Facebook';
+  if (ch.includes('tiktok')) return 'TikTok';
+  return 'Mạng xã hội';
+}

@@ -2,20 +2,29 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Edit3, Search, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { formatPlatformName, formatTopic } from '@/lib/formatters';
 import { API_BASE_URL, type EscalationTicket, type WSMessage } from '../types';
 import type { DateRange } from './DateRangePicker';
 import ExportMenu from './ExportMenu';
+import PlatformLogo from './PlatformLogo';
 
 interface EscalationQueueProps {
   lastMessage: WSMessage | null;
   dateRange?: DateRange;
   reviewerName: string;
 }
+
+const STATUS_LABELS: Record<string, string> = {
+  pending: 'Chờ duyệt',
+  approved: 'Đã duyệt',
+  edited_sent: 'Đã sửa đề xuất',
+  dismissed: 'Đã bỏ qua',
+  all: 'Tất cả',
+};
 
 export default function EscalationQueue({ lastMessage, dateRange, reviewerName }: EscalationQueueProps) {
   const [tickets, setTickets] = useState<EscalationTicket[]>([]);
@@ -76,14 +85,14 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
         setEditingId(null);
         toast.success(
           status === 'dismissed'
-            ? `Đã bỏ qua ca #${ticket.id}`
-            : `Đã duyệt & gửi phản hồi cho ca #${ticket.id}`,
+            ? `Đã bỏ qua yêu cầu #${ticket.id}`
+            : `Đã duyệt và gửi phản hồi cho yêu cầu #${ticket.id}`,
         );
       } else {
-        toast.error('Không thể cập nhật trạng thái ca');
+        toast.error('Không thể cập nhật trạng thái');
       }
     } catch {
-      toast.error('Lỗi kết nối tới Backend');
+      toast.error('Lỗi kết nối tới máy chủ');
     }
   };
 
@@ -98,8 +107,8 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
       const q = searchText.toLowerCase();
       return (
         t.raw_text.toLowerCase().includes(q) ||
-        t.intent.toLowerCase().includes(q) ||
-        t.channel.toLowerCase().includes(q)
+        formatTopic(t.intent).toLowerCase().includes(q) ||
+        formatPlatformName(t.channel).toLowerCase().includes(q)
       );
     }
     return true;
@@ -115,18 +124,18 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter(st)}
-                className={`px-2.5 py-1 rounded text-xs font-medium capitalize transition ${
+                className={`px-2.5 py-1 rounded text-xs font-medium transition ${
                   statusFilter === st
                     ? 'bg-background text-foreground shadow-sm'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                {st}
+                {STATUS_LABELS[st]}
               </button>
             ))}
           </div>
           <span className="text-xs text-muted-foreground font-mono">
-            {filteredTickets.length} tickets
+            {filteredTickets.length} yêu cầu
           </span>
         </div>
 
@@ -136,20 +145,19 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
             <Input
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Lọc nội dung / intent..."
+              placeholder="Tìm nội dung, chủ đề..."
               className="h-8 pl-8 text-xs"
             />
           </div>
           <ExportMenu
-            filenamePrefix={`synapse-escalations-${statusFilter}`}
-            label="Export"
+            filenamePrefix={`lumaplay-ho-tro-${statusFilter}`}
+            label="Xuất"
             getRows={() =>
               filteredTickets.map((t) => ({
                 id: t.id,
-                message_id: t.message_id,
-                channel: t.channel,
-                status: t.status,
-                intent: t.intent,
+                platform: formatPlatformName(t.channel),
+                status: STATUS_LABELS[t.status] || t.status,
+                topic: formatTopic(t.intent),
                 confidence: t.confidence,
                 raw_text: t.raw_text,
                 reason: t.reason,
@@ -163,7 +171,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
       {filteredTickets.length === 0 ? (
         <Card className="border-border shadow-sm">
           <CardContent className="py-12 text-center text-muted-foreground text-sm">
-            Không có ca nào khớp bộ lọc hiện tại.
+            Không có yêu cầu hỗ trợ nào khớp bộ lọc hiện tại.
           </CardContent>
         </Card>
       ) : (
@@ -175,15 +183,14 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                 <CardHeader className="pb-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="font-mono text-xs">
-                        {ticket.channel}
-                      </Badge>
-                      <Badge variant="secondary" className="text-[11px] capitalize">
-                        {ticket.status}
-                      </Badge>
+                      <PlatformLogo channel={ticket.channel} size="sm" />
+                      <span className="text-xs font-medium">{formatPlatformName(ticket.channel)}</span>
+                      <span className="text-xs text-muted-foreground">
+                        • {STATUS_LABELS[ticket.status] || ticket.status}
+                      </span>
                     </div>
                     <span className="text-xs font-mono text-amber-600 dark:text-amber-400">
-                      {ticket.intent} • {(ticket.confidence * 100).toFixed(0)}%
+                      {formatTopic(ticket.intent)} • {(ticket.confidence * 100).toFixed(0)}%
                     </span>
                   </div>
                 </CardHeader>
@@ -196,7 +203,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                   <Alert className="bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-200 py-2">
                     <AlertTriangle size={15} className="text-amber-600 dark:text-amber-400" />
                     <AlertDescription className="text-xs">
-                      <span className="font-semibold">Lý do Escalate:</span> {ticket.reason}
+                      <span className="font-semibold">Lý do chuyển hỗ trợ:</span> {ticket.reason}
                     </AlertDescription>
                   </Alert>
 
@@ -206,12 +213,12 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                       onChange={(e) => setDraftReply(e.target.value)}
                       rows={3}
                       className="text-sm"
-                      placeholder="Nhập câu trả lời của CSKH..."
+                      placeholder="Nhập câu trả lời của nhân viên hỗ trợ..."
                     />
                   ) : (
                     <div className="text-xs text-muted-foreground bg-muted/30 p-2.5 rounded border border-border">
                       <span className="font-semibold text-foreground">AI nháp: </span>
-                      {ticket.ai_draft_reply || '(Chưa có câu nháp — cần CSKH soạn trực tiếp)'}
+                      {ticket.ai_draft_reply || '(Chưa có câu nháp — cần nhân viên soạn trực tiếp)'}
                     </div>
                   )}
                 </CardContent>
@@ -232,10 +239,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                       </>
                     ) : (
                       <>
-                        <Button
-                          size="sm"
-                          onClick={() => handleResolve(ticket, 'approved')}
-                        >
+                        <Button size="sm" onClick={() => handleResolve(ticket, 'approved')}>
                           <CheckCircle2 size={15} className="mr-1.5" /> Duyệt đề xuất
                         </Button>
                         <Button
@@ -245,7 +249,7 @@ export default function EscalationQueue({ lastMessage, dateRange, reviewerName }
                             setEditingId(ticket.id);
                             setDraftReply(
                               ticket.ai_draft_reply ||
-                                'Dạ em xin lỗi anh/chị vì sự cố này, bộ phận CSKH sẽ liên hệ hỗ trợ ngay ạ.',
+                                'Dạ em xin lỗi anh/chị vì sự bất tiện này, bộ phận CSKH LumaPlay sẽ kiểm tra và phản hồi ngay ạ.',
                             );
                           }}
                         >

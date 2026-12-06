@@ -62,11 +62,44 @@ export interface MessageItem {
   track?: {
     archive_row_id?: number;
     event_id?: string;
-    film_id?: string;
+    film_id?: string | null;
     processed_at?: string;
-    context_resolution?: string;
+    context_resolution?: string | null;
     transport?: { mode: string; topic: string; partition: number; offset: number } | null;
   } | null;
+  metadata?: {
+    film_id?: string | null;
+    post_id?: string | null;
+    parent_message_id?: string | null;
+    priority?: string | null;
+    spam?: boolean;
+    created_at?: string | null;
+  };
+}
+
+export interface TrackStatus {
+  url: string;
+  status: string;
+  detail: string;
+  count: number;
+  session: { track_code?: string; environment?: string };
+  transport?: {
+    mode: string;
+    topic?: string;
+    group?: string;
+    pending_publish?: number;
+    published?: number;
+    processed?: number;
+    errors?: { producer?: string; consumer?: string };
+  };
+}
+
+export interface ConversationThread {
+  conversation_id: string;
+  user_id?: string;
+  channel: string;
+  film_id?: string | null;
+  messages: MessageItem[];
 }
 
 export interface EscalationTicket {

@@ -576,6 +576,14 @@ class KnowledgeBase:
             if candidates:
                 kb = cls.load_from_directory(DEFAULT_KB_DIR)
                 if kb.summary()["total_records"] > 0:
+                    if kb.summary()["aux_counts"]["social_profiles"] == 0:
+                        for folder in (REPO_ROOT / "data" / "official", REPO_ROOT / "docs"):
+                            users_workbooks = sorted(folder.glob("*Social_Responder_01_Users.xlsm"))
+                            if users_workbooks:
+                                extra = _read_excel_workbook(users_workbooks[0], allowed_tables={"social_profiles"})
+                                if extra.get("social_profiles"):
+                                    kb.upsert_rows("social_profiles", extra["social_profiles"])
+                                break
                     return kb
 
         films_workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_02_Films.xlsm"))

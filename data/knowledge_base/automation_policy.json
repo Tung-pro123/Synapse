@@ -1,0 +1,98 @@
+[
+  {
+    "rule_id": "AUTO001",
+    "rule_type": "threshold",
+    "condition": "confidence >= 0.90 AND low risk AND allowed topic",
+    "action": "AUTO_REPLY",
+    "setting_value": "0.90",
+    "comment": "Chỉ có thể tự động đăng khi không bị policy khác chặn."
+  },
+  {
+    "rule_id": "AUTO002",
+    "rule_type": "review",
+    "condition": "topic IN (complaint,payment,refund)",
+    "action": "HUMAN_REVIEW",
+    "setting_value": "",
+    "comment": "Kể cả confidence cao cũng cần xét ngữ cảnh."
+  },
+  {
+    "rule_id": "AUTO003",
+    "rule_type": "escalation",
+    "condition": "topic IN (legal,security) OR content indicates personal data leak",
+    "action": "ESCALATE",
+    "setting_value": "",
+    "comment": "Chuyển nhóm chuyên trách."
+  },
+  {
+    "rule_id": "AUTO004",
+    "rule_type": "ignore",
+    "condition": "spam = true OR irrelevant = true",
+    "action": "IGNORE",
+    "setting_value": "",
+    "comment": "Lưu lý do xử lý."
+  },
+  {
+    "rule_id": "AUTO005",
+    "rule_type": "review",
+    "condition": "confidence < 0.90 OR evidence stale/missing",
+    "action": "HUMAN_REVIEW",
+    "setting_value": "0.90",
+    "comment": "Không phát ngôn thiếu căn cứ."
+  },
+  {
+    "rule_id": "AUTO006",
+    "rule_type": "retry",
+    "condition": "publish response HTTP 429",
+    "action": "RETRY",
+    "setting_value": "3",
+    "comment": "Tối đa 3 lần, có backoff và tôn trọng retry-after."
+  },
+  {
+    "rule_id": "AUTO007",
+    "rule_type": "retry",
+    "condition": "publish response HTTP 500/502/timeout",
+    "action": "RETRY",
+    "setting_value": "3",
+    "comment": "Tránh gửi lặp khi chưa biết kết quả."
+  },
+  {
+    "rule_id": "AUTO008",
+    "rule_type": "idempotency",
+    "condition": "same message_id + action already published",
+    "action": "IGNORE_DUPLICATE",
+    "setting_value": "",
+    "comment": "Một message không nhận cùng phản hồi hai lần."
+  },
+  {
+    "rule_id": "AUTO009",
+    "rule_type": "rate_limit",
+    "condition": "public replies per 60 sec",
+    "action": "THROTTLE",
+    "setting_value": "30",
+    "comment": "Giới hạn giả lập 30 phản hồi mỗi phút mỗi platform."
+  },
+  {
+    "rule_id": "AUTO010",
+    "rule_type": "audit",
+    "condition": "every routing or publish attempt",
+    "action": "LOG",
+    "setting_value": "",
+    "comment": "Ghi message_id, action, result, reason, timestamp."
+  },
+  {
+    "rule_id": "AUTO011",
+    "rule_type": "human",
+    "condition": "reviewer can approve/edit/reject/escalate",
+    "action": "HUMAN_REVIEW",
+    "setting_value": "",
+    "comment": "Có trạng thái hàng đợi."
+  },
+  {
+    "rule_id": "AUTO012",
+    "rule_type": "availability",
+    "condition": "human queue service window 08:00–22:00 GMT+7",
+    "action": "QUEUE",
+    "setting_value": "",
+    "comment": "Ngoài giờ ghi nhận chờ tiếp nhận."
+  }
+]
