@@ -1,10 +1,28 @@
 import argparse
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from services.ai_engine import LumaResponseEngine
+from services.ai_engine.kb import KnowledgeBase
+from services.ai_engine.llm_client import RotatingLLMClient
+
 from .track2 import OFFICIAL_URL, TrackReceiver
+
+
+def _load_local_env():
+    path = Path(".env")
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key.isidentifier():
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                os.environ.setdefault(key, value)
 
 
 PAGE = Path(__file__).with_name("track2.html")
@@ -37,6 +55,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_content(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif request.path == "/api/status":
             self.send_json(200, receiver.snapshot())
+        elif request.path == "/api/kb/summary":
+            engine = self.server.engine
+            self.send_json(200, {
+                "kb": engine.kb.summary(),
+                "llm": engine.llm_client.status(),
+            })
         elif request.path == "/api/events":
             query = parse_qs(request.query)
             try:
@@ -74,7 +98,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path not in {"/api/connect", "/api/disconnect"}:
+        if self.path not in {"/api/connect", "/api/disconnect", "/api/respond", "/api/demo/reset"}:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -87,15 +111,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError("Yêu cầu JSON phải từ 1 đến 4096 byte.")
+            max_bytes = 65536 if self.path == "/api/respond" else 4096
+            if not 0 < length <= max_bytes:
+                raise ValueError(f"Yêu cầu JSON phải từ 1 đến {max_bytes} byte.")
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError("Yêu cầu JSON cần là một object.")
             if self.path == "/api/connect":
                 self.server.receiver.start(body.get("url"))
-            else:
+            elif self.path == "/api/disconnect":
                 self.server.receiver.disconnect()
+            elif self.path == "/api/demo/reset":
+                self.server.engine.reset_session(reload_kb=bool(body.get("reload_kb", False)))
+                self.send_json(200, {"reset": True, "kb": self.server.engine.kb.summary()})
+                return
+            elif self.path == "/api/respond":
+                result = self.server.engine.process_envelope(body)
+                self.send_json(200, result)
+                return
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
             return
@@ -106,15 +139,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    _load_local_env()
     parser = argparse.ArgumentParser(description="Synapse Track 2 dashboard")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--url", default=OFFICIAL_URL, help="Prefill the dashboard URL")
     parser.add_argument("--db", type=Path, default=Path("tmp/track2-events.sqlite3"))
+    parser.add_argument("--kb", type=Path, default=None, help="Optional KB JSON/CSV/XLSX path or directory")
+    parser.add_argument("--llm-provider", default=None, help="LLM provider: ollama, local, gemini, openai, none")
+    parser.add_argument("--llm-model", default=None, help="LLM model name (e.g. qwen3:8b)")
+    parser.add_argument("--llm-base-url", default=None, help="Base URL (e.g. http://localhost:11434)")
+    parser.add_argument("--llm-timeout", type=float, default=None, help="LLM HTTP timeout in seconds")
     args = parser.parse_args()
-    receiver = TrackReceiver(args.db, args.url)
+    kb = KnowledgeBase.load_default(args.kb)
+    llm_client = RotatingLLMClient(
+        provider=args.llm_provider,
+        model=args.llm_model,
+        base_url=args.llm_base_url,
+        dashboard_db=args.db,
+        timeout=args.llm_timeout,
+    )
+    engine = LumaResponseEngine(kb=kb, llm_client=llm_client, db_path=args.db)
+    receiver = TrackReceiver(args.db, args.url, engine=engine)
     with ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler) as server:
         server.receiver = receiver
-        print(f"Synapse dashboard · http://127.0.0.1:{server.server_port}", flush=True)
+        server.engine = engine
+        llm_info = f"{llm_client.provider}/{llm_client.model}" if llm_client.is_enabled else "deterministic"
+        print(f"Synapse dashboard · http://127.0.0.1:{server.server_port} · LLM={llm_info}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

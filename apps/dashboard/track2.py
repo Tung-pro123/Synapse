@@ -1,4 +1,5 @@
 import json
+import queue
 import sqlite3
 import threading
 import time
@@ -57,10 +58,11 @@ def validate_url(url):
 
 
 class TrackReceiver:
-    def __init__(self, database, default_url=OFFICIAL_URL):
+    def __init__(self, database, default_url=OFFICIAL_URL, engine=None):
         validate_url(default_url)
         self.database = Path(database)
         self.database.parent.mkdir(parents=True, exist_ok=True)
+        self.engine = engine
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("""
@@ -71,6 +73,14 @@ class TrackReceiver:
                     envelope TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS ai_results (
+                    event_row_id INTEGER PRIMARY KEY,
+                    business_key TEXT,
+                    processed_at TEXT NOT NULL,
+                    result_json TEXT NOT NULL
+                )
+            """)
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.url = default_url
@@ -78,6 +88,11 @@ class TrackReceiver:
         self.detail = ""
         self.session = {}
         self.count = 0
+        self._ai_queue: queue.Queue | None = queue.Queue() if engine is not None else None
+        self._ai_thread: threading.Thread | None = None
+        if self._ai_queue is not None:
+            self._ai_thread = threading.Thread(target=self._ai_worker, daemon=True)
+            self._ai_thread.start()
 
     def snapshot(self):
         with self.lock:
@@ -105,27 +120,50 @@ class TrackReceiver:
             conditions = []
             parameters = []
             if before is not None:
-                conditions.append("id < ?")
+                conditions.append("t.id < ?")
                 parameters.append(before)
             if needle:
-                conditions.append("matches_query(envelope)")
+                conditions.append("matches_query(t.envelope)")
             where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
             rows = db.execute(
-                f"SELECT id, received_at, envelope FROM track_events {where} ORDER BY id DESC LIMIT ?",
+                f"""
+                SELECT t.id, t.received_at, t.envelope, a.result_json
+                FROM track_events t
+                LEFT JOIN ai_results a ON a.event_row_id = t.id
+                {where}
+                ORDER BY t.id DESC LIMIT ?
+                """,
                 (*parameters, PAGE_SIZE + 1),
             ).fetchall()
             total = db.execute("SELECT COUNT(*) FROM track_events").fetchone()[0]
-        events = [event_summary(row_id, received, json.loads(frame))
-                  for row_id, received, frame in rows[:PAGE_SIZE]]
+        events = []
+        for row_id, received, frame, ai_raw in rows[:PAGE_SIZE]:
+            item = event_summary(row_id, received, json.loads(frame))
+            if ai_raw:
+                ai = json.loads(ai_raw)
+                item["recommended_action"] = ai.get("recommended_action")
+                item["confidence"] = ai.get("confidence")
+                item["citations"] = ai.get("citations") or []
+                item["guardrail_passed"] = ai.get("guardrail_passed")
+            events.append(item)
         return {"events": events, "total": total, "more": len(rows) > PAGE_SIZE}
 
     def event(self, row_id):
         with closing(sqlite3.connect(self.database)) as db:
             row = db.execute(
-                "SELECT received_at, envelope FROM track_events WHERE id = ?", (row_id,)
+                """
+                SELECT t.received_at, t.envelope, a.result_json
+                FROM track_events t
+                LEFT JOIN ai_results a ON a.event_row_id = t.id
+                WHERE t.id = ?
+                """,
+                (row_id,),
             ).fetchone()
         if row is not None:
-            return {"id": row_id, "received_at": row[0], "envelope": json.loads(row[1])}
+            data = {"id": row_id, "received_at": row[0], "envelope": json.loads(row[1])}
+            if row[2]:
+                data["ai_result"] = json.loads(row[2])
+            return data
 
     def export_events(self):
         with closing(sqlite3.connect(self.database)) as db:
@@ -162,19 +200,45 @@ class TrackReceiver:
                 if session is not None:
                     self.session = session
 
-    def _persist(self, db, stop, url, frame):
+    def _persist(self, db, stop, url, frame, envelope=None):
         with self.lock:
             if stop.is_set():
                 return
             received_at = datetime.now(timezone.utc).isoformat()
             with db:
-                db.execute(
+                cursor = db.execute(
                     "INSERT INTO track_events (source_url, received_at, envelope) VALUES (?, ?, ?)",
                     (url, received_at, frame),
                 )
+                row_id = cursor.lastrowid
             self.count += 1
             self.status = "receiving"
             self.detail = ""
+        if self._ai_queue is not None and envelope is not None and row_id is not None:
+            self._ai_queue.put((row_id, envelope))
+
+    def _ai_worker(self):
+        while True:
+            item = self._ai_queue.get()
+            if item is None:
+                break
+            row_id, envelope = item
+            try:
+                result = self.engine.process_envelope(envelope)
+                processed_at = datetime.now(timezone.utc).isoformat()
+                business_key = result.get("business_event_id") or result.get("message_id")
+                with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
+                    db.execute(
+                        """
+                        INSERT OR REPLACE INTO ai_results (event_row_id, business_key, processed_at, result_json)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (row_id, business_key, processed_at, json.dumps(result, ensure_ascii=False)),
+                    )
+            except Exception:
+                pass
+            finally:
+                self._ai_queue.task_done()
 
     def _receive(self, url, stop):
         delay = 1
@@ -207,10 +271,12 @@ class TrackReceiver:
                                 elif kind == "event":
                                     if isinstance(frame, bytes):
                                         frame = frame.decode("utf-8-sig")
-                                    self._persist(db, stop, url, frame)
+                                    self._persist(db, stop, url, frame, envelope=envelope)
                                 elif kind == "error":
                                     detail = " ".join(str(envelope.get(field) or "") for field in ("code", "message"))
                                     self._status(stop, "error", detail.strip()[:300])
+                                elif self.engine is not None:
+                                    self.engine.kb.ingest_ws_envelope(envelope)
                     except (WebSocketException, OSError, ValueError) as error:
                         if connected_at is not None and time.monotonic() - connected_at > 20:
                             delay = 1

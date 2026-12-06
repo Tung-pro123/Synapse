@@ -1,0 +1,225 @@
+"""M1 Time-Aware Hybrid Retriever: strict point-in-time filtering + fast pre-indexed BM25."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from .context import ResolvedContext
+from .kb import KnowledgeBase, bm25_rank_cached
+from .text_utils import format_vn_datetime, parse_iso_datetime
+
+INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
+SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint"}
+
+
+@dataclass
+class ExcludedSource:
+    """Record filtered out by temporal or entity constraints, tracked for X-Ray audit."""
+
+    source_id: str
+    source_table: str
+    reason: str
+    detail: str
+    snapshot: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id,
+            "source_table": self.source_table,
+            "reason": self.reason,
+            "detail": self.detail,
+        }
+
+
+@dataclass
+class RetrievalResult:
+    """Output of M1 retrieval: valid time-bounded sources, excluded sources, and brand policies."""
+
+    valid_sources: list[dict[str, Any]] = field(default_factory=list)
+    excluded_sources: list[ExcludedSource] = field(default_factory=list)
+    policies: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid_sources": [
+                {
+                    "source_id": s["source_id"],
+                    "source_table": s["source_table"],
+                    "score": round(float(s.get("_score", 1.0)), 4),
+                    "summary": s.get("_summary") or s.get("title") or s.get("question") or s.get("note") or "",
+                }
+                for s in self.valid_sources
+            ],
+            "excluded_sources": [e.to_dict() for e in self.excluded_sources],
+            "policy_ids": [p["source_id"] for p in self.policies],
+        }
+
+
+def check_temporal_validity(
+    row: dict[str, Any],
+    query_time: datetime,
+    as_of_time: datetime,
+) -> tuple[bool, str | None, str | None]:
+    """Check whether a KB row is announced and still valid at query_time <= as_of_time."""
+    start_dt = parse_iso_datetime(row.get("announced_at") or row.get("effective_from"))
+    end_dt = parse_iso_datetime(row.get("effective_to"))
+    status = str(row.get("status") or "active").strip().lower()
+
+    if start_dt is not None and start_dt > as_of_time:
+        return False, "FUTURE_LEAK", f"Công bố lúc {format_vn_datetime(start_dt)} (sau thời điểm hỏi)"
+    if start_dt is not None and start_dt > query_time:
+        return False, "FUTURE_LEAK", f"Có hiệu lực từ {format_vn_datetime(start_dt)} (sau mốc hỏi)"
+    if status in INACTIVE_STATUSES:
+        return False, "EXPIRED", f"Bản ghi ở trạng thái '{status}'"
+    if end_dt is not None and end_dt <= query_time:
+        return False, "EXPIRED", f"Hết hiệu lực từ {format_vn_datetime(end_dt)}"
+    return True, None, None
+
+
+def _retrieve_schedules(ctx: ResolvedContext, kb: KnowledgeBase) -> tuple[list[dict[str, Any]], list[ExcludedSource]]:
+    valid_candidates: list[dict[str, Any]] = []
+    excluded: list[ExcludedSource] = []
+
+    candidate_rows = kb.get_schedules(
+        film_id=ctx.film_id,
+        episode_number=ctx.episode_number,
+        episode_id=ctx.episode_id,
+    )
+    for row in candidate_rows:
+        if ctx.episode_id and row.get("episode_id") and row.get("episode_id") != ctx.episode_id:
+            continue
+        if ctx.episode_number is not None and row.get("episode_number") is not None:
+            if row.get("episode_number") != ctx.episode_number:
+                continue
+
+        is_valid, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
+        if not is_valid:
+            excluded.append(
+                ExcludedSource(
+                    source_id=row["source_id"],
+                    source_table="schedule_history",
+                    reason=reason or "INVALID",
+                    detail=detail or "",
+                    snapshot=row,
+                )
+            )
+            continue
+
+        enriched = dict(row)
+        enriched["_score"] = 10.0
+        enriched["_summary"] = f"Tập {row.get('episode_number')} lúc {format_vn_datetime(row.get('air_time'))}"
+        valid_candidates.append(enriched)
+
+    by_episode: dict[tuple[str | None, int | None], list[dict[str, Any]]] = {}
+    for cand in valid_candidates:
+        key = (cand.get("film_id"), cand.get("episode_number"))
+        by_episode.setdefault(key, []).append(cand)
+
+    final_valid: list[dict[str, Any]] = []
+    for group in by_episode.values():
+        group.sort(
+            key=lambda r: (
+                parse_iso_datetime(r.get("announced_at") or r.get("effective_from")) or datetime.min.replace(tzinfo=ctx.as_of_time.tzinfo),
+                r["source_id"],
+            ),
+            reverse=True,
+        )
+        final_valid.append(group[0])
+        for older in group[1:]:
+            excluded.append(
+                ExcludedSource(
+                    source_id=older["source_id"],
+                    source_table="schedule_history",
+                    reason="SUPERSEDED",
+                    detail=f"Bị thay thế bởi phiên bản mới hơn ({group[0]['source_id']})",
+                    snapshot=older,
+                )
+            )
+
+    final_valid.sort(key=lambda r: (r.get("episode_number") or 0, r["source_id"]))
+    return final_valid, excluded
+
+
+def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
+    """Execute time-aware retrieval over all LumaPlay tables (M1)."""
+    policies: list[dict[str, Any]] = []
+    excluded: list[ExcludedSource] = []
+
+    for pol in kb.get_table("brand_policy"):
+        ok, reason, detail = check_temporal_validity(pol, ctx.as_of_time, ctx.as_of_time)
+        if ok:
+            policies.append(pol)
+        else:
+            excluded.append(
+                ExcludedSource(
+                    source_id=pol["source_id"],
+                    source_table="brand_policy",
+                    reason=reason or "INVALID",
+                    detail=detail or "",
+                    snapshot=pol,
+                )
+            )
+
+    if ctx.is_brand_account or ctx.needs_clarification or ctx.intent in SHORT_CIRCUIT_INTENTS:
+        return RetrievalResult(valid_sources=[], excluded_sources=excluded, policies=policies)
+
+    valid_sources: list[dict[str, Any]] = []
+
+    # 1. Structured Schedule Lookup when schedule intent or film+episode resolved
+    if ctx.intent == "schedule" or (ctx.film_id is not None and ctx.episode_number is not None):
+        sched_valid, sched_excluded = _retrieve_schedules(ctx, kb)
+        valid_sources.extend(sched_valid)
+        excluded.extend(sched_excluded)
+
+    # 2. Film Information Lookup (catalog/film_information)
+    if ctx.intent == "film_info" and ctx.film_id:
+        for row in kb.get_catalog_knowledge(ctx.film_id):
+            if row.get("topic") == "film_information":
+                ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
+                if ok:
+                    enriched = dict(row)
+                    enriched["_score"] = 9.0
+                    enriched["_summary"] = row.get("title") or "Thông tin phim"
+                    valid_sources.append(enriched)
+                else:
+                    excluded.append(
+                        ExcludedSource(
+                            source_id=row["source_id"],
+                            source_table=row["source_table"],
+                            reason=reason or "INVALID",
+                            detail=detail or "",
+                            snapshot=row,
+                        )
+                    )
+
+    # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info"}) or ctx.intent in {
+        "pricing", "promo", "technical_support", "qa", "general",
+    }:
+        rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()
+        ranked = bm25_rank_cached(
+            ctx.rewritten_query, rows, doc_tokens, doc_lengths, df, avg_len, ctx.intent
+        )
+        for _score, row in ranked:
+            ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
+            if not ok:
+                excluded.append(
+                    ExcludedSource(
+                        source_id=row["source_id"],
+                        source_table=row["source_table"],
+                        reason=reason or "INVALID",
+                        detail=detail or "",
+                        snapshot=row,
+                    )
+                )
+                continue
+            row["_summary"] = row.get("title") or row.get("question") or ""
+            valid_sources.append(row)
+
+    return RetrievalResult(
+        valid_sources=valid_sources[:5],
+        excluded_sources=excluded,
+        policies=policies,
+    )

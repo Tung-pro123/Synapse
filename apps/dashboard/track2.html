@@ -48,7 +48,19 @@
   details { margin-top: .8rem; }
   summary { cursor: pointer; color: #83d5e2; font-size: .86rem; }
   pre { max-height: 26rem; overflow: auto; padding: .85rem; background: #0a121d; border-radius: .45rem; font-size: .82rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-  @media (max-width: 850px) { .workspace { grid-template-columns: 1fr; gap: 0; } }
+  .badge { display: inline-block; padding: .22rem .55rem; border-radius: 99px; font-size: .78rem; font-weight: 650; border: 1px solid #344a64; }
+  .badge-auto_reply, .badge-pass { color: #87e5b4; border-color: #316c54; background: #0f2920; }
+  .badge-clarify { color: #ffcb83; border-color: #845a33; background: #2c2010; }
+  .badge-handoff, .badge-fail { color: #ffa69e; border-color: #8b3b36; background: #2c1414; }
+  .xray-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: .9rem; }
+  .xray-box { background: #0a121d; border: 1px solid #25364a; border-radius: .55rem; padding: .85rem; }
+  .pill { display: inline-block; font-family: ui-monospace, monospace; font-size: .78rem; padding: .2rem .5rem; border-radius: .35rem; margin: .2rem .25rem 0 0; }
+  .pill-ok { background: #103224; color: #87e5b4; border: 1px solid #2f6c52; }
+  .pill-drop { background: #331717; color: #ffa69e; border: 1px solid #7d3636; text-decoration: line-through; }
+  .presets { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .75rem; }
+  .presets button { font-size: .8rem; padding: .42rem .65rem; }
+  textarea { width: 100%; min-height: 4.5rem; background: #0a121d; color: inherit; border: 1px solid #344a64; border-radius: .45rem; padding: .6rem .75rem; font: inherit; resize: vertical; }
+  @media (max-width: 850px) { .workspace, .xray-grid { grid-template-columns: 1fr; gap: .75rem; } }
 </style>
 </head>
 <body>
@@ -95,11 +107,69 @@
     <section>
       <h2>Bản tin đã chọn</h2>
       <p id="message">Chọn một bình luận để xem dữ liệu.</p>
+      <div id="event-ai-box" class="xray-box" hidden style="margin-bottom:.85rem">
+        <div class="section-head" style="margin-bottom:.45rem">
+          <strong>Phản hồi AI Engine (M1–M4)</strong>
+          <span id="event-ai-badge" class="badge"></span>
+        </div>
+        <p id="event-ai-answer" style="margin-bottom:.5rem"></p>
+        <div id="event-ai-meta" style="font-size:.82rem;color:#aebdd0"></div>
+      </div>
       <dl id="fields"></dl>
       <details id="history-panel" hidden><summary>Lịch sử hội thoại</summary><pre id="history"></pre></details>
       <details id="raw-panel" hidden><summary>JSON gốc</summary><pre id="payload"></pre></details>
     </section>
   </div>
+
+  <section id="demo-engine">
+    <div class="section-head" style="margin-bottom:.75rem">
+      <div>
+        <h2>AI Response Engine · Demo 3 ca BTC &amp; X-Ray M1–M4</h2>
+        <p id="kb-status" style="color:#aebdd0;font-size:.83rem;margin-top:.25rem">Đang tải trạng thái kho tri thức…</p>
+      </div>
+      <button id="demo-reset" type="button">Reset hội thoại</button>
+    </div>
+    <div class="presets">
+      <button type="button" data-preset="sched_before">Ca 1a · Frost &amp; Glow tập 3 (17:59)</button>
+      <button type="button" data-preset="followup_after">Ca 1b · Nối tiếp "tập đó" (18:05)</button>
+      <button type="button" data-preset="pricing_plus">Ca 2 · Giá gói PLUS</button>
+      <button type="button" data-preset="promo_thu20">Ca 3 · Mã THU20 tháng 10</button>
+      <button type="button" data-preset="clarify_ambig">Ca 4 · Thiếu ngữ cảnh (Clarify)</button>
+      <button type="button" data-preset="handoff_refund">Ca 5 · Hoàn tiền (Handoff)</button>
+    </div>
+    <form id="demo-form">
+      <textarea id="demo-content" required placeholder="Nhập câu hỏi khán giả hoặc dán JSON event..."></textarea>
+      <div class="row">
+        <input id="demo-conv" placeholder="conversation_id (vd: conv_demo_1)" value="conv_demo_1">
+        <input id="demo-time" placeholder="event_time ISO (vd: 2026-10-06T17:59:00+07:00)" value="2026-10-06T17:59:00+07:00">
+        <input id="demo-film" placeholder="film_id (tuỳ chọn)" style="flex:0 1 11rem">
+        <button class="primary" id="demo-submit" type="submit">Chạy Engine M1–M4</button>
+      </div>
+    </form>
+    <div id="xray-result" class="xray-grid" hidden>
+      <div class="xray-box">
+        <div class="section-head" style="margin-bottom:.5rem">
+          <strong>Kết quả phản hồi (M2 &amp; M4)</strong>
+          <span id="xray-action" class="badge"></span>
+        </div>
+        <p id="xray-answer" style="line-height:1.5;margin-bottom:.6rem"></p>
+        <p id="xray-conf" style="font-size:.83rem;color:#aebdd0"></p>
+        <div style="margin-top:.6rem">
+          <div style="font-size:.82rem;color:#aebdd0">Nguồn trích dẫn hợp lệ (Citations):</div>
+          <div id="xray-citations"></div>
+        </div>
+        <div style="margin-top:.6rem">
+          <div style="font-size:.82rem;color:#aebdd0">Nguồn bị loại theo thời điểm / trạng thái:</div>
+          <div id="xray-excluded"></div>
+        </div>
+      </div>
+      <div class="xray-box">
+        <strong>X-Ray Ngữ cảnh (M3) &amp; Kiểm chứng (M4)</strong>
+        <dl id="xray-meta" style="margin-top:.6rem"></dl>
+        <div id="xray-checks" style="margin-top:.6rem;font-size:.82rem"></div>
+      </div>
+    </div>
+  </section>
 </main>
 <script>
   const el = id => document.getElementById(id);
@@ -130,14 +200,22 @@
       button.setAttribute('aria-pressed', Number(button.dataset.id) === id);
     }
     el('fields').replaceChildren();
-    el('history-panel').hidden = el('raw-panel').hidden = true;
+    el('history-panel').hidden = el('raw-panel').hidden = el('event-ai-box').hidden = true;
     el('message').textContent = id === null ? 'Chọn một bình luận để xem dữ liệu.' : 'Đang đọc bản tin…';
     if (id === null) return;
     try {
       const response = await fetch(`/api/events/${id}`);
       if (!response.ok) throw new Error();
-      const {envelope, received_at} = await response.json();
+      const {envelope, received_at, ai_result} = await response.json();
       if (selected !== id) return;
+      if (ai_result && ai_result.status === 'processed') {
+        el('event-ai-box').hidden = false;
+        el('event-ai-badge').className = `badge badge-${ai_result.recommended_action}`;
+        el('event-ai-badge').textContent = `${ai_result.recommended_action} · ${(ai_result.confidence * 100).toFixed(0)}%`;
+        el('event-ai-answer').textContent = ai_result.answer;
+        const cites = (ai_result.citations || []).join(', ') || 'Không có';
+        el('event-ai-meta').textContent = `Citations: ${cites} · M4 Verifier: ${ai_result.guardrail_passed ? 'PASS' : 'FALLBACK'}`;
+      }
       const p = envelope.payload ?? {};
       el('message').textContent = p.content ?? p.text ?? 'Bản tin chưa có trường nội dung.';
       const fields = [
@@ -282,6 +360,175 @@
     cursors.pop();
     updatePage();
   });
+  const DEMO_PRESETS = {
+    sched_before: {
+      content: 'Frost & Glow tập 3 chiếu lúc mấy giờ?',
+      conversation_id: 'conv_demo_1',
+      event_time: '2026-10-06T17:59:00+07:00',
+      film_id: ''
+    },
+    followup_after: {
+      content: 'Vậy tập đó chiếu mấy giờ?',
+      conversation_id: 'conv_demo_1',
+      event_time: '2026-10-06T18:05:00+07:00',
+      film_id: ''
+    },
+    pricing_plus: {
+      content: 'Gói PLUS giá bao nhiêu và có tải ngoại tuyến không?',
+      conversation_id: 'conv_demo_2',
+      event_time: '2026-10-06T18:10:00+07:00',
+      film_id: ''
+    },
+    promo_thu20: {
+      content: 'Mã THU20 còn dùng được trong tháng 10 không?',
+      conversation_id: 'conv_demo_3',
+      event_time: '2026-10-05T10:00:00+07:00',
+      film_id: ''
+    },
+    clarify_ambig: {
+      content: 'Tập đó chiếu mấy giờ vậy?',
+      conversation_id: 'conv_demo_ambig_' + Math.floor(Math.random() * 1000),
+      event_time: '2026-10-06T18:15:00+07:00',
+      film_id: ''
+    },
+    handoff_refund: {
+      content: 'Mình bị trừ tiền gói PLUS mà chưa kích hoạt, hoàn tiền giúp mình!',
+      conversation_id: 'conv_demo_refund',
+      event_time: '2026-10-06T18:20:00+07:00',
+      film_id: ''
+    }
+  };
+
+  async function loadKbSummary() {
+    try {
+      const res = await fetch('/api/kb/summary');
+      if (!res.ok) return;
+      const data = await res.json();
+      const c = data.kb.counts;
+      const errNote = data.llm.last_error ? ` · Fallback (${data.llm.last_error})` : '';
+      el('kb-status').textContent =
+        `KB: ${data.kb.total_records} bản ghi (Films:${c.films} · Ep:${c.episodes} · Sch:${c.schedule_history} · KB:${c.knowledge} · QA:${c.qa} · Policy:${c.brand_policy}) · LLM: ${data.llm.enabled ? data.llm.provider + '/' + data.llm.model + errNote : 'Deterministic Grounded'}`;
+    } catch (_) {}
+  }
+
+  function renderXray(res) {
+    el('xray-result').hidden = false;
+    el('xray-action').className = `badge badge-${res.recommended_action}`;
+    el('xray-action').textContent = res.recommended_action;
+    el('xray-answer').textContent = res.answer || '(Không có nội dung)';
+    el('xray-conf').textContent = `Độ tin cậy: ${(res.confidence * 100).toFixed(0)}% · Độ trễ: ${res.latency_ms} ms · Mode: ${res.trace?.generation_mode || 'n/a'}`;
+
+    const citesEl = el('xray-citations');
+    citesEl.replaceChildren();
+    if (res.citations && res.citations.length) {
+      for (const cid of res.citations) {
+        const span = document.createElement('span');
+        span.className = 'pill pill-ok';
+        span.textContent = cid;
+        citesEl.append(span);
+      }
+    } else {
+      citesEl.innerHTML = '<span style="font-size:.8rem;color:#aebdd0">Không trích dẫn nguồn nào</span>';
+    }
+
+    const exclEl = el('xray-excluded');
+    exclEl.replaceChildren();
+    const excluded = res.trace?.retrieval?.excluded_sources || [];
+    if (excluded.length) {
+      for (const item of excluded) {
+        const span = document.createElement('span');
+        span.className = 'pill pill-drop';
+        span.title = item.detail || '';
+        span.textContent = `${item.source_id} (${item.reason})`;
+        exclEl.append(span);
+      }
+    } else {
+      exclEl.innerHTML = '<span style="font-size:.8rem;color:#aebdd0">Không có nguồn bị loại</span>';
+    }
+
+    const ctx = res.trace?.resolved_context || {};
+    const metaEl = el('xray-meta');
+    metaEl.replaceChildren();
+    const pairs = [
+      ['Ý định (Intent)', ctx.intent],
+      ['Query viết lại', ctx.rewritten_query],
+      ['Phim', ctx.film_title ? `${ctx.film_title} (${ctx.film_id})` : '—'],
+      ['Tập', ctx.episode_number ?? '—'],
+      ['Dùng lịch sử', ctx.used_history ? 'Có' : 'Không'],
+      ['Mốc thời gian tra', ctx.effective_query_time ? timeLabel(ctx.effective_query_time) : '—']
+    ];
+    for (const [k, v] of pairs) {
+      const dt = document.createElement('dt'); dt.textContent = k;
+      const dd = document.createElement('dd'); dd.textContent = String(v);
+      metaEl.append(dt, dd);
+    }
+
+    const v = res.verification || {};
+    const checks = v.checks || {};
+    const checkHtml = Object.entries(checks)
+      .map(([k, ok]) => `<span class="badge ${ok ? 'badge-pass' : 'badge-fail'}" style="margin:.2rem .25rem 0 0">${ok ? '✓' : '✕'} ${k}</span>`)
+      .join('');
+    el('xray-checks').innerHTML = `<div>M4 Verifier: <strong>${v.passed ? 'PASS' : 'FAIL → FALLBACK'}</strong></div><div style="margin-top:.3rem">${checkHtml}</div>`;
+  }
+
+  for (const btn of document.querySelectorAll('[data-preset]')) {
+    btn.addEventListener('click', () => {
+      const p = DEMO_PRESETS[btn.dataset.preset];
+      el('demo-content').value = p.content;
+      el('demo-conv').value = p.conversation_id;
+      el('demo-time').value = p.event_time;
+      el('demo-film').value = p.film_id;
+    });
+  }
+
+  el('demo-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const raw = el('demo-content').value.trim();
+    let payload;
+    if (raw.startsWith('{')) {
+      try {
+        payload = JSON.parse(raw);
+      } catch (e) {
+        alert('JSON không hợp lệ: ' + e.message);
+        return;
+      }
+    } else {
+      payload = {
+        content: raw,
+        conversation_id: el('demo-conv').value.trim() || 'conv_demo_1',
+        event_time: el('demo-time').value.trim() || undefined,
+        film_id: el('demo-film').value.trim() || undefined
+      };
+    }
+    el('demo-submit').disabled = true;
+    try {
+      const res = await fetch('/api/respond', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Lỗi API');
+      renderXray(data);
+      loadKbSummary();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      el('demo-submit').disabled = false;
+    }
+  });
+
+  el('demo-reset').addEventListener('click', async () => {
+    await fetch('/api/demo/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reload_kb: false })
+    });
+    el('xray-result').hidden = true;
+    loadKbSummary();
+  });
+
+  loadKbSummary();
   refresh();
 </script>
 </body>
