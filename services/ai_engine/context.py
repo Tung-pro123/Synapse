@@ -14,7 +14,7 @@ from typing import Any
 
 from .kb import KnowledgeBase
 from .llm_client import RotatingLLMClient
-from .text_utils import VN_TZ, parse_iso_datetime, strip_accents
+from .text_utils import VN_TZ, mask_pii, parse_iso_datetime, strip_accents
 
 EPISODE_RE = re.compile(r"(?:\btập\b|\btap\b|\bep\.?)\s*(\d+)", re.IGNORECASE | re.UNICODE)
 TIME_RE = re.compile(r"\b(\d{1,2})[:h](\d{2})\b")
@@ -337,8 +337,8 @@ def _resolve_episode_with_llm(content, history, films, episode_number, kb, llm_c
         return None
     titles = {film_id: (kb.get_record(film_id) or {}).get("title") for film_id in films}
     request = {
-        "question": content[:1200],
-        "history": [{**turn, "content": str(turn.get("content") or "")[:600]} for turn in history[-8:]],
+        "question": mask_pii(content)[:1200],
+        "history": [{**turn, "content": mask_pii(str(turn.get("content") or ""))[:600]} for turn in history[-8:]],
         "episodes": [
             {"episode_id": key, "film": titles.get(row["film_id"]), "season": row.get("season"),
              "number": row["episode_number"], "title": row.get("title")}

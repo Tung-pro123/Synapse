@@ -54,7 +54,7 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
   const [duplicatesBlocked, setDuplicatesBlocked] = useState<DuplicateRow[]>([]);
   const [datasetStats, setDatasetStats] = useState<Record<string, number>>({});
   const [validationChecks, setValidationChecks] = useState<
-    { id: string; label: string; issues: number; status: 'PASS' | 'WARN' | 'FAIL'; detail: string }[]
+    { id: string; label: string; issues: number; status: 'PASS' | 'WARN' | 'FAIL' | 'INFO'; detail: string; samples?: string[] }[]
   >([]);
   const [trackStatus, setTrackStatus] = useState<TrackStatus | null>(null);
   const [reloadingExcel, setReloadingExcel] = useState(false);
@@ -181,19 +181,26 @@ export default function WssIdempotencyLogs({ lastMessage }: WssIdempotencyLogsPr
           {validationChecks.map((chk) => (
             <div
               key={chk.id}
-              className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border bg-muted/15"
+              className="flex items-start justify-between gap-3 p-3 rounded-lg border border-border bg-muted/15"
             >
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs font-medium text-foreground">{chk.label}</p>
                 <p className="text-[11px] text-muted-foreground mt-0.5">{chk.detail}</p>
+                {chk.samples && chk.samples.length > 0 && (
+                  <p className="text-[10px] font-mono text-muted-foreground mt-1 truncate">
+                    Mẫu: {chk.samples.join(', ')}
+                  </p>
+                )}
               </div>
               <span
                 className={`text-xs font-mono font-semibold shrink-0 ${
                   chk.status === 'PASS'
                     ? 'text-emerald-600 dark:text-emerald-400'
-                    : chk.status === 'WARN'
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-rose-600 dark:text-rose-400'
+                    : chk.status === 'INFO'
+                      ? 'text-blue-600 dark:text-blue-400'
+                      : chk.status === 'WARN'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-rose-600 dark:text-rose-400'
                 }`}
               >
                 {chk.status}

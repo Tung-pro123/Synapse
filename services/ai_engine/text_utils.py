@@ -10,6 +10,21 @@ VN_TZ = timezone(timedelta(hours=7))
 
 _PUNCT_SPACE_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[\s-]?){12,18}\d(?!\d)")
+_CCCD_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
+_VN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)")
+
+
+def mask_pii(text: str | None) -> str:
+    """Mask sensitive personal data (email, bank card, 12-digit CCCD, VN phone) without mutating prices/dates/IDs."""
+    if not text:
+        return "" if text == "" else ""
+    masked = _EMAIL_RE.sub("[email]", str(text))
+    masked = _CARD_RE.sub("[số thẻ]", masked)
+    masked = _CCCD_RE.sub("[cccd]", masked)
+    masked = _VN_PHONE_RE.sub("[sđt]", masked)
+    return masked
 
 
 def normalize_vi(text: str | None) -> str:

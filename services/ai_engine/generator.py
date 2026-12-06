@@ -10,7 +10,7 @@ from .context import ResolvedContext
 from .kb import KnowledgeBase
 from .llm_client import RotatingLLMClient
 from .retriever import RetrievalResult
-from .text_utils import format_vn_datetime, strip_accents
+from .text_utils import format_vn_datetime, mask_pii, strip_accents
 
 MAX_PUBLIC_REPLY_CHARS = 350
 
@@ -111,7 +111,7 @@ def _build_llm_prompts(
         '{"answer": string, "citations": [string], "confidence": number, "recommended_action": "auto_reply"|"clarify"|"handoff"}.'
     )
     user_payload = {
-        "question": ctx.rewritten_query,
+        "question": mask_pii(ctx.rewritten_query),
         "as_of_time": ctx.effective_query_time.isoformat(),
         "brand_policies": [{"source_id": p["source_id"], "rule": p.get("rule")} for p in policies],
         "valid_evidence": [

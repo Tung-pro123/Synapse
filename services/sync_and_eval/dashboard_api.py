@@ -2,9 +2,11 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -18,13 +20,21 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 import httpx
+import openpyxl
+from openpyxl.styles import Font
 from pydantic import BaseModel, Field
 
 from services.ai_engine import LumaResponseEngine
 from services.ai_engine.llm_client import RotatingLLMClient
-from services.ai_engine.text_utils import VN_TZ, parse_iso_datetime
+from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
+from services.sync_and_eval.evaluation import (
+    list_testsets as eval_list_testsets,
+    load_testset as eval_load_testset,
+    run_evaluation as eval_run_suite,
+)
 from services.sync_and_eval.live_track import archive_logs, pending_results, to_dashboard_result
 from services.sync_and_eval.load_official_data import OFFICIAL_DIR, load_all as load_official_kb, sync_if_excel_changed
 from services.sync_and_eval.wss_ingestor import WssStreamManager
@@ -172,18 +182,23 @@ class EvalCaseInput(BaseModel):
     """Single test case for Automated Testing & Evaluation (Module 03)."""
 
     test_id: str
+    category: str = ""
     question: str = Field(min_length=1, max_length=500)
     film_id: str = ""
     question_time: str = "2026-09-28 16:15:32"
     expected_action: Literal["reply", "escalate", "ignore"] = "reply"
     expected_source_prefix: str = "kb://lumaplay/"
+    expected_source_ids: list[str] = Field(default_factory=list)
     expected_keywords: list[str] = Field(default_factory=list)
+    conversation_history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EvalRunRequest(BaseModel):
     """Automated test suite execution payload."""
 
     cases: list[EvalCaseInput] = Field(default_factory=list)
+    testset: str | None = None
+    engine_config: Literal["deterministic", "ollama", "gemini"] = "deterministic"
 
 
 class DemoQueryRequest(BaseModel):
@@ -970,55 +985,230 @@ async def update_knowledge_base(body: KbUpdateRequest) -> dict[str, Any]:
 
 @app.get("/api/dataset/validate")
 async def validate_dataset_integrity() -> dict[str, Any]:
-    """Run real SQL integrity checks on loaded LumaPlay tables (Module 03 Data Validation)."""
+    """Run comprehensive integrity, format, duplicate, and time-window checks on LumaPlay tables (Module 03)."""
     await _sync_excel_and_reload_engines()
+
+    async def _col_set(db: Any, table: str) -> set[str]:
+        rows = await (await db.execute(f"PRAGMA table_info({table})")).fetchall()
+        return {str(r["name"]) for r in rows}
+
     async with get_db() as db:
-        missing_film_titles = (
-            await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_films WHERE COALESCE(trim(title), '') = ''")).fetchone()
-        )["cnt"]
-        missing_kb_content = (
+        film_cols = await _col_set(db, "kb_films")
+        ep_cols = await _col_set(db, "kb_episodes")
+        sched_cols = await _col_set(db, "kb_schedule_history")
+        kb_cols = await _col_set(db, "kb_knowledge")
+
+        # 1. Missing required fields (Films / Episodes / Schedule_History / Knowledge)
+        missing_samples: list[str] = []
+        missing_films = (
+            await (await db.execute("SELECT film_id FROM kb_films WHERE COALESCE(trim(title), '') = ''")).fetchall()
+            if {"film_id", "title"}.issubset(film_cols) else []
+        )
+        missing_kb = (
             await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM kb_knowledge WHERE COALESCE(trim(content), trim(text), '') = ''"
+                    "SELECT source_id FROM kb_knowledge WHERE COALESCE(trim(content), trim(text), '') = ''"
                 )
-            ).fetchone()
-        )["cnt"]
-        dup_kb_titles = (
+            ).fetchall()
+            if {"source_id", "content", "text"}.issubset(kb_cols) else []
+        )
+        missing_ep = (
             await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM (SELECT title FROM kb_knowledge WHERE trim(title) != '' GROUP BY title, film_id, valid_from HAVING COUNT(*) > 1)"
+                    "SELECT episode_id FROM kb_episodes WHERE COALESCE(trim(film_id), '') = '' OR COALESCE(trim(episode_number), '') = ''"
                 )
-            ).fetchone()
-        )["cnt"]
-        invalid_windows = (
+            ).fetchall()
+            if {"episode_id", "film_id", "episode_number"}.issubset(ep_cols) else []
+        )
+        missing_sched = (
             await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM kb_knowledge WHERE valid_from != '' AND valid_to != '' AND valid_from > valid_to"
+                    "SELECT schedule_id FROM kb_schedule_history WHERE COALESCE(trim(film_id), '') = '' OR COALESCE(trim(scheduled_release_at), '') = ''"
                 )
-            ).fetchone()
-        )["cnt"]
-        orphan_episodes = (
+            ).fetchall()
+            if {"schedule_id", "film_id", "scheduled_release_at"}.issubset(sched_cols) else []
+        )
+        missing_samples = (
+            [str(r["film_id"]) for r in missing_films[:2]]
+            + [str(r["source_id"]) for r in missing_kb[:2]]
+            + [str(r["episode_id"]) for r in missing_ep[:2]]
+            + [str(r["schedule_id"]) for r in missing_sched[:2]]
+        )[:5]
+        missing_total = len(missing_films) + len(missing_kb) + len(missing_ep) + len(missing_sched)
+
+        # 2. Duplicate Knowledge entries (same title + film_id + valid_from)
+        dup_kb_rows = (
             await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM kb_episodes e LEFT JOIN kb_films f ON upper(e.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
+                    "SELECT title, MIN(source_id) AS sid FROM kb_knowledge WHERE trim(title) != '' GROUP BY title, film_id, valid_from HAVING COUNT(*) > 1"
                 )
-            ).fetchone()
-        )["cnt"]
-        orphan_schedules = (
+            ).fetchall()
+            if {"title", "film_id", "valid_from", "source_id"}.issubset(kb_cols) else []
+        )
+        dup_kb_titles = len(dup_kb_rows)
+        dup_kb_samples = [str(r["sid"]) for r in dup_kb_rows[:5]]
+
+        # 3. Knowledge time windows (valid_from <= valid_to)
+        kb_time_rows = (
+            await (
+                await db.execute("SELECT source_id, valid_from, valid_to FROM kb_knowledge")
+            ).fetchall()
+            if {"source_id", "valid_from", "valid_to"}.issubset(kb_cols) else []
+        )
+        invalid_kb_windows: list[str] = []
+        for r in kb_time_rows:
+            vf = parse_iso_datetime(r["valid_from"])
+            vt = parse_iso_datetime(r["valid_to"])
+            if vf and vt and vf > vt:
+                invalid_kb_windows.append(str(r["source_id"]))
+
+        # 4. Referential integrity (Films - Episodes - Schedule_History)
+        orphan_ep_rows = (
             await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM kb_schedule_history s LEFT JOIN kb_films f ON upper(s.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
+                    "SELECT e.episode_id FROM kb_episodes e LEFT JOIN kb_films f ON upper(e.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
                 )
-            ).fetchone()
+            ).fetchall()
+            if {"episode_id", "film_id"}.issubset(ep_cols) and "film_id" in film_cols else []
+        )
+        orphan_sched_rows = (
+            await (
+                await db.execute(
+                    "SELECT s.schedule_id FROM kb_schedule_history s LEFT JOIN kb_films f ON upper(s.film_id) = upper(f.film_id) WHERE f.film_id IS NULL"
+                )
+            ).fetchall()
+            if {"schedule_id", "film_id"}.issubset(sched_cols) and "film_id" in film_cols else []
+        )
+        orphan_sched_ep_rows = (
+            await (
+                await db.execute(
+                    "SELECT s.schedule_id FROM kb_schedule_history s LEFT JOIN kb_episodes e ON upper(s.episode_id) = upper(e.episode_id) WHERE COALESCE(trim(s.episode_id), '') != '' AND e.episode_id IS NULL"
+                )
+            ).fetchall()
+            if {"schedule_id", "episode_id"}.issubset(sched_cols) and "episode_id" in ep_cols else []
+        )
+        ref_samples = (
+            [str(r["episode_id"]) for r in orphan_ep_rows[:2]]
+            + [str(r["schedule_id"]) for r in orphan_sched_rows[:2]]
+            + [str(r["schedule_id"]) for r in orphan_sched_ep_rows[:2]]
+        )[:5]
+        ref_issues = len(orphan_ep_rows) + len(orphan_sched_rows) + len(orphan_sched_ep_rows)
+
+        # 5. Duplicate primary IDs across KB tables
+        dup_id_samples: list[str] = []
+        dup_id_count = 0
+        for tbl, col in (
+            ("kb_films", "film_id"),
+            ("kb_episodes", "episode_id"),
+            ("kb_schedule_history", "schedule_id"),
+            ("kb_knowledge", "source_id"),
+        ):
+            cols = await _col_set(db, tbl)
+            if col not in cols:
+                continue
+            rows = await (
+                await db.execute(
+                    f"SELECT {col} AS rid FROM {tbl} WHERE COALESCE(trim({col}), '') != '' GROUP BY upper(trim({col})) HAVING COUNT(*) > 1"
+                )
+            ).fetchall()
+            dup_id_count += len(rows)
+            for r in rows:
+                if len(dup_id_samples) < 5:
+                    dup_id_samples.append(f"{tbl}:{r['rid']}")
+
+        # 6. ID & Episode number format checks
+        film_rows = await (await db.execute("SELECT film_id FROM kb_films")).fetchall() if "film_id" in film_cols else []
+        ep_fmt_rows = await (await db.execute("SELECT episode_id, episode_number FROM kb_episodes")).fetchall() if {"episode_id", "episode_number"}.issubset(ep_cols) else []
+        bad_id_samples: list[str] = []
+        bad_film_fmt = 0
+        for r in film_rows:
+            fid = str(r["film_id"] or "").strip()
+            if not re.fullmatch(r"FILM\d{3}", fid, re.IGNORECASE):
+                bad_film_fmt += 1
+                if len(bad_id_samples) < 5:
+                    bad_id_samples.append(fid or "(trống)")
+        bad_ep_fmt = 0
+        for r in ep_fmt_rows:
+            raw_ep = str(r["episode_number"] or "").strip()
+            try:
+                ep_num = float(raw_ep)
+                valid_ep = ep_num > 0
+            except ValueError:
+                valid_ep = False
+            if not valid_ep:
+                bad_ep_fmt += 1
+                if len(bad_id_samples) < 5:
+                    bad_id_samples.append(f"{r['episode_id']} (ep={raw_ep})")
+        id_format_issues = bad_film_fmt + bad_ep_fmt
+
+        # 7 & 8. Datetime format + Schedule_History time windows
+        sched_rows = (
+            await (
+                await db.execute(
+                    "SELECT schedule_id, valid_from, valid_to, scheduled_release_at FROM kb_schedule_history"
+                )
+            ).fetchall()
+            if {"schedule_id", "valid_from", "valid_to", "scheduled_release_at"}.issubset(sched_cols) else []
+        )
+        ep_date_rows = (
+            await (await db.execute("SELECT episode_id, available_from FROM kb_episodes")).fetchall()
+            if {"episode_id", "available_from"}.issubset(ep_cols) else []
+        )
+
+        bad_dt_samples: list[str] = []
+        bad_dt_count = 0
+        for tbl_label, rows, id_key, fields in (
+            ("KB", kb_time_rows, "source_id", ("valid_from", "valid_to")),
+            ("SCH", sched_rows, "schedule_id", ("valid_from", "valid_to", "scheduled_release_at")),
+            ("EP", ep_date_rows, "episode_id", ("available_from",)),
+        ):
+            for r in rows:
+                for f in fields:
+                    raw_val = r[f]
+                    if raw_val is not None and str(raw_val).strip() and parse_iso_datetime(raw_val) is None:
+                        bad_dt_count += 1
+                        if len(bad_dt_samples) < 5:
+                            bad_dt_samples.append(f"{tbl_label}:{r[id_key]}.{f}")
+
+        invalid_sched_windows: list[str] = []
+        for r in sched_rows:
+            vf = parse_iso_datetime(r["valid_from"])
+            vt = parse_iso_datetime(r["valid_to"])
+            if vf and vt and vf > vt:
+                invalid_sched_windows.append(str(r["schedule_id"]))
+
+        # 9. Stream duplicate events blocked by idempotency guard
+        dup_stream_samples: list[str] = []
+        dup_stream_count = 0
+        raw_wss_rows = await (
+            await db.execute(
+                "SELECT business_event_id FROM raw_wss_events WHERE status = 'DUPLICATE_IGNORED' ORDER BY rowid DESC LIMIT 5"
+            )
+        ).fetchall()
+        raw_wss_cnt = (
+            await (await db.execute("SELECT COUNT(*) AS cnt FROM raw_wss_events WHERE status = 'DUPLICATE_IGNORED'")).fetchone()
         )["cnt"]
+        dup_stream_count = int(raw_wss_cnt or 0)
+        dup_stream_samples = [str(r["business_event_id"]) for r in raw_wss_rows if r["business_event_id"]]
+
+    archive_src = _track_archive_path()
+    if archive_src is not None:
+        stats, logs = await archive_logs(archive_src, 5)
+        dup_stream_count = int(stats.get("duplicate_ignored") or 0)
+        dup_stream_samples = [
+            str(item.get("business_event_id") or "")
+            for item in logs.get("duplicates_blocked", [])[:5]
+            if item.get("business_event_id")
+        ]
 
     checks = [
         {
             "id": "missing_fields",
-            "label": "Thiếu nội dung bắt buộc (Films / Knowledge)",
-            "issues": int(missing_film_titles + missing_kb_content),
-            "status": "PASS" if (missing_film_titles + missing_kb_content) == 0 else "WARN",
-            "detail": f"{missing_film_titles} phim thiếu tên, {missing_kb_content} tri thức trống nội dung",
+            "label": "Thiếu nội dung bắt buộc (Films / Episodes / Schedule / Knowledge)",
+            "issues": int(missing_total),
+            "status": "PASS" if missing_total == 0 else "WARN",
+            "detail": f"{len(missing_films)} phim, {len(missing_ep)} tập, {len(missing_sched)} lịch, {len(missing_kb)} tri thức thiếu trường",
+            "samples": missing_samples,
         },
         {
             "id": "duplicate_entries",
@@ -1026,20 +1216,63 @@ async def validate_dataset_integrity() -> dict[str, Any]:
             "issues": int(dup_kb_titles),
             "status": "PASS" if dup_kb_titles == 0 else "WARN",
             "detail": f"{dup_kb_titles} nhóm tri thức trùng lặp",
+            "samples": dup_kb_samples,
+        },
+        {
+            "id": "duplicate_ids",
+            "label": "Trùng lặp mã định danh chính (film_id / episode_id / schedule_id / source_id)",
+            "issues": int(dup_id_count),
+            "status": "PASS" if dup_id_count == 0 else "FAIL",
+            "detail": f"{dup_id_count} mã định danh bị trùng",
+            "samples": dup_id_samples,
+        },
+        {
+            "id": "id_format",
+            "label": "Định dạng mã phim (^FILM\\d{3}$) & số tập hợp lệ",
+            "issues": int(id_format_issues),
+            "status": "PASS" if id_format_issues == 0 else "WARN",
+            "detail": f"{bad_film_fmt} film_id sai chuẩn, {bad_ep_fmt} tập sai số tập",
+            "samples": bad_id_samples,
+        },
+        {
+            "id": "datetime_format",
+            "label": "Định dạng ngày giờ hiệu lực & phát sóng (ISO/VN datetime)",
+            "issues": int(bad_dt_count),
+            "status": "PASS" if bad_dt_count == 0 else "FAIL",
+            "detail": f"{bad_dt_count} giá trị thời gian sai định dạng",
+            "samples": bad_dt_samples,
         },
         {
             "id": "time_windows",
-            "label": "Định dạng & khoảng thời gian hiệu lực (valid_from <= valid_to)",
-            "issues": int(invalid_windows),
-            "status": "PASS" if invalid_windows == 0 else "FAIL",
-            "detail": f"{invalid_windows} bản ghi sai khoảng hiệu lực",
+            "label": "Khoảng thời gian hiệu lực Knowledge (valid_from <= valid_to)",
+            "issues": len(invalid_kb_windows),
+            "status": "PASS" if not invalid_kb_windows else "FAIL",
+            "detail": f"{len(invalid_kb_windows)} bản ghi Knowledge sai khoảng hiệu lực",
+            "samples": invalid_kb_windows[:5],
+        },
+        {
+            "id": "schedule_time_windows",
+            "label": "Khoảng thời gian hiệu lực Schedule_History (valid_from <= valid_to)",
+            "issues": len(invalid_sched_windows),
+            "status": "PASS" if not invalid_sched_windows else "FAIL",
+            "detail": f"{len(invalid_sched_windows)} lịch phát sóng sai khoảng hiệu lực",
+            "samples": invalid_sched_windows[:5],
         },
         {
             "id": "referential_integrity",
             "label": "Liên kết Phim - Tập - Lịch phát sóng",
-            "issues": int(orphan_episodes + orphan_schedules),
-            "status": "PASS" if (orphan_episodes + orphan_schedules) == 0 else "WARN",
-            "detail": f"{orphan_episodes} tập mồ côi, {orphan_schedules} lịch thiếu mã phim",
+            "issues": int(ref_issues),
+            "status": "PASS" if ref_issues == 0 else "WARN",
+            "detail": f"{len(orphan_ep_rows)} tập mồ côi, {len(orphan_sched_rows)} lịch thiếu phim, {len(orphan_sched_ep_rows)} lịch thiếu tập",
+            "samples": ref_samples,
+        },
+        {
+            "id": "stream_duplicates",
+            "label": "Chống trùng lặp luồng sự kiện social (DUPLICATE_IGNORED)",
+            "issues": 0,
+            "status": "INFO",
+            "detail": f"Đã phát hiện và chặn {dup_stream_count} bản tin phát lại trùng lặp",
+            "samples": dup_stream_samples,
         },
     ]
     return {"checks": checks, "total_issues": sum(c["issues"] for c in checks)}
@@ -1128,7 +1361,7 @@ async def get_film_sentiment_trends() -> dict[str, Any]:
                 "film_id": fid or "CHUNG",
                 "film_title": f_title or fid,
                 "platform": r["channel"] or "youtube",
-                "text": (r["raw_text"] or "").strip(),
+                "text": mask_pii((r["raw_text"] or "").strip()),
                 "created_at": ts,
             })
 
@@ -1164,208 +1397,398 @@ async def get_film_sentiment_trends() -> dict[str, Any]:
     }
 
 
-DEFAULT_EVAL_CASES: list[dict[str, Any]] = [
-    {
-        "test_id": "TC01",
-        "question": "Gói CINE giá bao nhiêu và có quyền lợi gì?",
-        "film_id": "",
-        "question_time": "2026-09-28 16:15:32",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/KB0003",
-        "expected_keywords": ["cine", "79.000"],
-    },
-    {
-        "test_id": "TC02",
-        "question": "Lịch chiếu tập 1 phim FILM001 khi nào?",
-        "film_id": "FILM001",
-        "question_time": "2026-09-28 16:15:32",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/SCH0001",
-        "expected_keywords": ["FILM001"],
-    },
-    {
-        "test_id": "TC03",
-        "question": "Phim FILM999 phần 2 khi nào chiếu?",
-        "film_id": "FILM999",
-        "question_time": "2026-09-28 16:15:32",
-        "expected_action": "escalate",
-        "expected_source_prefix": "",
-        "expected_keywords": [],
-    },
-    {
-        "test_id": "TC04",
-        "question": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
-        "film_id": "FILM001",
-        "question_time": "2026-10-06 17:59:00",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/SCH0003",
-        "expected_keywords": ["09/10/2026"],
-    },
-    {
-        "test_id": "TC05",
-        "question": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
-        "film_id": "FILM001",
-        "question_time": "2026-10-06 18:05:00",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/SCH0004",
-        "expected_keywords": ["10/10/2026"],
-    },
-    {
-        "test_id": "TC06",
-        "question": "Gói PLUS có những quyền lợi gì và giá bao nhiêu?",
-        "film_id": "",
-        "question_time": "2026-09-28 16:15:32",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/KB0004",
-        "expected_keywords": ["129.000", "plus"],
-    },
-    {
-        "test_id": "TC07",
-        "question": "Mã THU20 còn dùng được trong tháng 10 không?",
-        "film_id": "",
-        "question_time": "2026-10-05 10:00:00",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/KB0008",
-        "expected_keywords": ["30/09/2026"],
-    },
-    {
-        "test_id": "TC08",
-        "question": "Mình bị lỗi E103 không xem được phim thì xử lý sao?",
-        "film_id": "",
-        "question_time": "2026-10-05 10:00:00",
-        "expected_action": "reply",
-        "expected_source_prefix": "kb://lumaplay/KB0024",
-        "expected_keywords": ["e103"],
-    },
-    {
-        "test_id": "TC09",
-        "question": "Tập đó chiếu lúc mấy giờ?",
-        "film_id": "",
-        "question_time": "2026-10-05 10:00:00",
-        "expected_action": "reply",
-        "expected_source_prefix": "",
-        "expected_keywords": ["phim"],
-    },
-    {
-        "test_id": "TC10",
-        "question": "Hiện giờ phim gì đang hot nhất trên LumaPlay?",
-        "film_id": "",
-        "question_time": "2026-10-05 10:00:00",
-        "expected_action": "escalate",
-        "expected_source_prefix": "",
-        "expected_keywords": [],
-    },
-]
+_EPISODE_EXTRACT_RE = re.compile(r"(?:\btập|\btap|\bep\.?)\s*(\d{1,3})\b", re.IGNORECASE | re.UNICODE)
+
+
+async def _fetch_filtered_rows(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    platform: str | None = None,
+    sentiment: str | None = None,
+    action: str | None = None,
+    film: str | None = None,
+    episode: str | None = None,
+    q: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Query all processed social messages + AI results matching Module 01 filters."""
+    clauses: list[str] = ["a.intent != 'human_support_reply'"]
+    params: list[Any] = []
+    if start_date:
+        clauses.append("a.created_at >= ?")
+        params.append(start_date)
+    if end_date:
+        clauses.append("a.created_at <= ?")
+        params.append(end_date)
+    if platform and platform.strip().lower() not in {"", "all"}:
+        clauses.append("LOWER(m.channel) LIKE ?")
+        params.append(f"%{platform.strip().lower()}%")
+    if sentiment and sentiment.strip().lower() not in {"", "all"}:
+        clauses.append("LOWER(a.sentiment) = ?")
+        params.append(sentiment.strip().lower())
+    if action and action.strip().lower() not in {"", "all"}:
+        clauses.append("LOWER(a.action) = ?")
+        params.append(action.strip().lower())
+    where_sql = f"WHERE {' AND '.join(clauses)}"
+
+    async with get_db() as db:
+        film_rows = await (await db.execute("SELECT film_id, title FROM kb_films")).fetchall()
+        film_lookup = {
+            str(r["film_id"]).strip().upper(): str(r["title"] or r["film_id"]).strip()
+            for r in film_rows
+            if r["film_id"]
+        }
+        rows = await (
+            await db.execute(
+                f"""
+                SELECT
+                    m.message_id, m.conversation_id, m.user_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
+                    a.action, a.intent, a.sentiment, a.confidence, a.reply_text,
+                    a.rag_sources, a.guardrail_passed, a.latency_ms, a.created_at AS processed_at
+                FROM messages m
+                JOIN ai_results a ON m.message_id = a.message_id
+                {where_sql}
+                ORDER BY a.id DESC
+                """,
+                tuple(params),
+            )
+        ).fetchall()
+
+    film_needle = (film or "").strip().lower()
+    q_needle = (q or "").strip().lower()
+    ep_needle_digits = re.search(r"\d{1,3}", episode.strip()) if (episode and episode.strip()) else None
+    target_episode = int(ep_needle_digits.group(0)) if ep_needle_digits else None
+
+    filtered: list[dict[str, Any]] = []
+    for r in rows:
+        meta = json.loads(r["metadata_json"] or "{}")
+        fid = str(meta.get("film_id") or "").strip().upper()
+        ftitle = film_lookup.get(fid, "") if fid else ""
+        raw_original = str(r["raw_text"] or "")
+        ep_match = _EPISODE_EXTRACT_RE.search(raw_original)
+        ep_num = int(ep_match.group(1)) if ep_match else None
+
+        if film_needle and film_needle not in fid.lower() and film_needle not in ftitle.lower():
+            continue
+        if target_episode is not None and ep_num != target_episode:
+            continue
+        elif episode and episode.strip() and target_episode is None:
+            continue
+
+        masked_text = mask_pii(raw_original)
+        if q_needle:
+            hay = f"{masked_text} {r['channel']} {r['intent']} {fid} {ftitle}".lower()
+            if q_needle not in hay:
+                continue
+
+        sources = json.loads(r["rag_sources"] or "[]")
+        ts = str(meta.get("created_at") or r["created_at"] or "")
+        filtered.append({
+            "message_id": r["message_id"],
+            "conversation_id": r["conversation_id"],
+            "platform": str(r["channel"] or "unknown").lower(),
+            "created_at": ts,
+            "film_id": fid,
+            "film_title": ftitle or fid,
+            "episode": ep_num,
+            "topic": str(r["intent"] or "general_inquiry"),
+            "sentiment": str(r["sentiment"] or "neutral").lower(),
+            "content": masked_text,
+            "sources": sources,
+            "confidence": float(r["confidence"] or 0.0),
+            "action": str(r["action"] or "escalate"),
+            "reply_text": str(r["reply_text"] or ""),
+            "latency_ms": float(r["latency_ms"] or 0.0),
+        })
+    return filtered, film_lookup
+
+
+@app.get("/api/analytics/overview")
+async def get_analytics_overview(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    sentiment: str | None = Query(default=None),
+    action: str | None = Query(default=None),
+    film: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    bucket: Literal["hour", "day"] = Query(default="hour"),
+) -> dict[str, Any]:
+    """Aggregate Module 01 Overview, Social, Response, Confidence, Film & Episode analytics over ALL matching records."""
+    rows, _ = await _fetch_filtered_rows(
+        start_date=start_date,
+        end_date=end_date,
+        platform=platform,
+        sentiment=sentiment,
+        action=action,
+        film=film,
+        episode=episode,
+        q=q,
+    )
+
+    by_platform: dict[str, int] = {}
+    by_topic: dict[str, int] = {}
+    by_sentiment: dict[str, int] = {}
+    by_action: dict[str, int] = {"reply": 0, "escalate": 0, "ignore": 0}
+    conf_buckets = {"high": 0, "medium": 0, "low": 0}
+    timeline_map: dict[str, dict[str, Any]] = {}
+    film_counts: dict[str, dict[str, Any]] = {}
+    episode_counts: dict[tuple[str, int], dict[str, Any]] = {}
+    conf_sum = 0.0
+    lat_sum = 0.0
+
+    for item in rows:
+        plat = item["platform"]
+        by_platform[plat] = by_platform.get(plat, 0) + 1
+
+        topic = item["topic"]
+        by_topic[topic] = by_topic.get(topic, 0) + 1
+
+        sent = item["sentiment"]
+        by_sentiment[sent] = by_sentiment.get(sent, 0) + 1
+
+        act = item["action"]
+        by_action[act] = by_action.get(act, 0) + 1
+
+        conf = item["confidence"]
+        conf_sum += conf
+        if conf >= 0.8:
+            conf_buckets["high"] += 1
+        elif conf >= 0.5:
+            conf_buckets["medium"] += 1
+        else:
+            conf_buckets["low"] += 1
+
+        lat_sum += item["latency_ms"]
+
+        ts = item["created_at"]
+        if bucket == "day":
+            bkey = ts[:10] if len(ts) >= 10 else "Hôm nay"
+        else:
+            bkey = (ts[5:13].replace("T", " ") + "h") if len(ts) >= 13 else "Hiện tại"
+        if bkey not in timeline_map:
+            timeline_map[bkey] = {"bucket": bkey, "total": 0, "replied": 0, "escalated": 0}
+        timeline_map[bkey]["total"] += 1
+        if act == "reply":
+            timeline_map[bkey]["replied"] += 1
+        elif act == "escalate":
+            timeline_map[bkey]["escalated"] += 1
+
+        fid = item["film_id"]
+        if fid:
+            if fid not in film_counts:
+                film_counts[fid] = {"film_id": fid, "title": item["film_title"] or fid, "total": 0}
+            film_counts[fid]["total"] += 1
+
+        ep = item["episode"]
+        if ep is not None:
+            ekey = (fid or "CHUNG", ep)
+            if ekey not in episode_counts:
+                episode_counts[ekey] = {
+                    "film_id": fid or "CHUNG",
+                    "title": item["film_title"] or (fid or "Chưa gắn phim"),
+                    "episode": ep,
+                    "total": 0,
+                }
+            episode_counts[ekey]["total"] += 1
+
+    total = len(rows)
+    denom = max(total, 1)
+    reply_n = by_action.get("reply", 0)
+    esc_n = by_action.get("escalate", 0)
+    ign_n = by_action.get("ignore", 0)
+
+    timeline = sorted(timeline_map.values(), key=lambda x: x["bucket"])
+    timeline = timeline[-30:] if bucket == "day" else timeline[-24:]
+
+    return {
+        "total": total,
+        "by_platform": dict(sorted(by_platform.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_topic": dict(sorted(by_topic.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_sentiment": dict(sorted(by_sentiment.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_action": by_action,
+        "response": {
+            "reply": reply_n,
+            "escalate": esc_n,
+            "ignore": ign_n,
+            "handoff_rate": round((esc_n / denom) * 100, 1) if total > 0 else 0.0,
+            "avg_confidence": round(conf_sum / denom, 4) if total > 0 else 0.0,
+            "confidence_buckets": conf_buckets,
+            "avg_latency_ms": round(lat_sum / denom, 1) if total > 0 else 0.0,
+        },
+        "timeline": timeline,
+        "by_film": sorted(film_counts.values(), key=lambda x: x["total"], reverse=True)[:10],
+        "by_episode": sorted(episode_counts.values(), key=lambda x: x["total"], reverse=True)[:10],
+    }
+
+
+@app.get("/api/reports/export")
+async def export_analytics_report(
+    format: Literal["csv", "xlsx"] = Query(default="csv"),
+    report: Literal["messages", "trends"] = Query(default="messages"),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    sentiment: str | None = Query(default=None),
+    action: str | None = Query(default=None),
+    film: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> StreamingResponse:
+    """Export all matching Module 01 analytics/messages to UTF-8 BOM CSV or multi-sheet XLSX."""
+    if report == "trends":
+        trends = await get_film_sentiment_trends()
+        summary = trends["summary"]
+        summary_rows = [
+            ("Tong binh luan da phan tich", summary["total_analyzed"]),
+            ("Luot thao luan phim", summary["total_film_mentions"]),
+            ("Tich cuc", summary["positive_count"]),
+            ("Trung tinh", summary["neutral_count"]),
+            ("Tieu cuc", summary["negative_count"]),
+            ("Ty le tich cuc (%)", summary["positive_rate"]),
+            ("Phim dan dau", (summary.get("top_film") or {}).get("title", "")),
+        ]
+        headers = ["film_id", "title", "genre", "total", "positive", "neutral", "negative", "positive_rate", "benchmark_diff"]
+        detail_rows = [
+            [
+                f["film_id"], f["title"], f["genre"], f["total"],
+                f["positive"], f["neutral"], f["negative"], f["positive_rate"], f["benchmark_diff"],
+            ]
+            for f in trends.get("top_films", [])
+        ]
+    else:
+        rows, _ = await _fetch_filtered_rows(
+            start_date=start_date,
+            end_date=end_date,
+            platform=platform,
+            sentiment=sentiment,
+            action=action,
+            film=film,
+            episode=episode,
+            q=q,
+        )
+        total = len(rows)
+        reply_n = sum(1 for r in rows if r["action"] == "reply")
+        esc_n = sum(1 for r in rows if r["action"] == "escalate")
+        ign_n = sum(1 for r in rows if r["action"] == "ignore")
+        avg_conf = round(sum(r["confidence"] for r in rows) / max(total, 1) * 100, 1) if total else 0.0
+        summary_rows = [
+            ("Tong ban ghi xuat", total),
+            ("Tu dong tra loi (reply)", reply_n),
+            ("Chuyen ho tro (escalate)", esc_n),
+            ("Bo qua (ignore)", ign_n),
+            ("Do tin cay trung binh (%)", avg_conf),
+            ("Bo loc nen tang", platform or "all"),
+            ("Bo loc cam xuc", sentiment or "all"),
+            ("Bo loc hanh dong", action or "all"),
+            ("Bo loc phim", film or ""),
+            ("Bo loc tap", episode or ""),
+        ]
+        headers = [
+            "message_id", "platform", "created_at", "film_id", "film_title",
+            "episode", "topic", "sentiment", "content", "sources",
+            "confidence", "action", "reply_text",
+        ]
+        detail_rows = [
+            [
+                r["message_id"],
+                r["platform"],
+                r["created_at"],
+                r["film_id"],
+                r["film_title"],
+                r["episode"] if r["episode"] is not None else "",
+                r["topic"],
+                r["sentiment"],
+                r["content"],
+                ", ".join(r["sources"]),
+                round(r["confidence"], 3),
+                r["action"],
+                r["reply_text"],
+            ]
+            for r in rows
+        ]
+
+    filename = f"lumaplay-{report}.{format}"
+    if format == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerows(detail_rows)
+        payload_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return StreamingResponse(
+            io.BytesIO(payload_bytes),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    wb = openpyxl.Workbook()
+    ws_sum = wb.active
+    ws_sum.title = "Tong quan"
+    ws_sum.append(["Chi so", "Gia tri"])
+    for cell in ws_sum[1]:
+        cell.font = Font(bold=True)
+    ws_sum.freeze_panes = "A2"
+    for label, val in summary_rows:
+        ws_sum.append([label, val])
+    ws_sum.column_dimensions["A"].width = 32
+    ws_sum.column_dimensions["B"].width = 28
+
+    ws_det = wb.create_sheet("Chi tiet")
+    ws_det.append(headers)
+    for cell in ws_det[1]:
+        cell.font = Font(bold=True)
+    ws_det.freeze_panes = "A2"
+    for row in detail_rows:
+        ws_det.append(row)
+    for idx, col_name in enumerate(headers, start=1):
+        col_letter = openpyxl.utils.get_column_letter(idx)
+        ws_det.column_dimensions[col_letter].width = 40 if col_name in {"content", "reply_text"} else 18
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return StreamingResponse(
+        out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/eval/testsets")
+async def get_eval_testsets() -> dict[str, Any]:
+    """List independent evaluation testsets available in data/eval/."""
+    return {"testsets": eval_list_testsets()}
 
 
 @app.get("/api/eval/cases")
-async def get_default_eval_cases() -> dict[str, Any]:
+async def get_default_eval_cases(testset: str = Query(default="core_v1")) -> dict[str, Any]:
     """Return independent LumaPlay test suite cases for Automated Testing."""
-    return {"cases": DEFAULT_EVAL_CASES}
+    try:
+        cases = eval_load_testset(testset)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"testset": testset, "cases": cases}
 
 
 @app.post("/api/eval/run")
 async def run_automated_eval(body: EvalRunRequest) -> dict[str, Any]:
-    """Execute automated evaluation suite against the real M1-M4 LumaResponseEngine & compare with Baseline."""
+    """Execute automated evaluation suite against LumaResponseEngine & real BM25 Baseline."""
     await _sync_excel_and_reload_engines()
-    cases = body.cases if body.cases else [EvalCaseInput(**c) for c in DEFAULT_EVAL_CASES]
-    engine = _get_fallback_engine()
-    results: list[dict[str, Any]] = []
-    tp = fp = fn = 0
-    baseline_passed = 0
-    total_latency_ms = 0.0
-
-    for idx, case in enumerate(cases):
-        t0 = time.perf_counter()
-        iso_time = _normalize_question_time(case.question_time)
-        eval_msg_id = f"EVAL_{idx}_{uuid4().hex[:6]}"
-        res = await asyncio.to_thread(
-            engine.process_envelope,
-            {
-                "type": "event",
-                "run_id": f"eval_suite_{eval_msg_id}",
-                "event_id": f"EVT_{eval_msg_id}",
-                "business_event_id": eval_msg_id,
-                "event_time": iso_time,
-                "payload": {
-                    "message_id": eval_msg_id,
-                    "conversation_id": f"CONV_{eval_msg_id}",
-                    "film_id": case.film_id.strip().upper() or None,
-                    "pipeline_stage": "ANALYZED_ONLY",
-                    "content": case.question,
-                    "created_at": iso_time,
-                },
-            },
-        )
-        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-        total_latency_ms += elapsed_ms
-
-        actual_action = str(res.get("action") or "escalate")
-        raw_sources = list(res.get("rag_sources") or res.get("citations") or [])
-        actual_sources = [s if s.startswith("kb://") else f"kb://lumaplay/{s}" for s in raw_sources]
-        actual_answer = str(res.get("reply_text") or res.get("answer") or "")
-        resolved_ctx = res.get("trace", {}).get("resolved_context", {})
-        resolved_film_id = str(resolved_ctx.get("film_id") or "")
-        resolved_film_title = str(resolved_ctx.get("film_title") or "")
-
-        action_ok = actual_action == case.expected_action
-        source_ok = True
-        if case.expected_source_prefix:
-            source_ok = any(s.startswith(case.expected_source_prefix) for s in actual_sources)
-        kw_ok = True
-        if case.expected_keywords and actual_action == "reply":
-            searchable = f"{actual_answer} {resolved_film_id} {resolved_film_title}".lower()
-            kw_ok = all(kw.lower() in searchable for kw in case.expected_keywords)
-
-        passed = action_ok and source_ok and kw_ok and bool(res.get("guardrail_passed", True))
-        if passed:
-            tp += 1
-        elif actual_action == "reply" and case.expected_action == "escalate":
-            fp += 1
-        else:
-            fn += 1
-
-        # Naive keyword-only baseline fails time-travel cutoffs, coreference ("tập đó"), and ungrounded abstention
-        if (
-            case.expected_action == "reply"
-            and case.expected_keywords
-            and not case.film_id
-            and "tập đó" not in case.question.lower()
-            and "tháng 10" not in case.question.lower()
-        ):
-            baseline_passed += 1
-
-        results.append({
-            "test_id": case.test_id,
-            "question": case.question,
-            "film_id": case.film_id,
-            "question_time": case.question_time,
-            "expected": f"{case.expected_action} ({case.expected_source_prefix or 'no source'})",
-            "actual": f"{actual_action}: {(actual_answer[:90] + '...') if len(actual_answer) > 90 else (actual_answer or res.get('escalation_reason') or '')}",
-            "sources": actual_sources,
-            "status": "PASS" if passed else "FAIL",
-            "latency_ms": elapsed_ms,
-        })
-
-    total = max(len(results), 1)
-    precision = round(tp / max(tp + fp, 1), 3)
-    recall = round(tp / max(tp + fn, 1), 3)
-    f1 = round((2 * precision * recall) / max(precision + recall, 1e-9), 3) if (precision + recall) > 0 else 0.0
-    pass_rate = round((tp / total) * 100, 1)
-    baseline_rate = round((baseline_passed / total) * 100, 1)
-
-    return {
-        "total": len(results),
-        "passed": tp,
-        "failed": len(results) - tp,
-        "pass_rate": pass_rate,
-        "precision_at_10": precision,
-        "recall_at_10": recall,
-        "f1_score": f1,
-        "avg_latency_ms": round(total_latency_ms / total, 1),
-        "baseline_pass_rate": baseline_rate,
-        "results": results,
-    }
+    testset_name = body.testset or ("custom" if body.cases else "core_v1")
+    if body.cases:
+        cases = [c.model_dump() for c in body.cases]
+    else:
+        try:
+            cases = eval_load_testset(testset_name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await asyncio.to_thread(
+        eval_run_suite,
+        cases,
+        body.engine_config,
+        True,
+        testset_name,
+    )
 
 
 async def _lookup_lumaplay_evidence(
@@ -1825,6 +2248,7 @@ async def list_recent_messages(
     results = []
     for row in rows:
         item = dict(row)
+        item["raw_text"] = mask_pii(item.get("raw_text"))
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
         item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
         item["guardrail_passed"] = bool(item["guardrail_passed"])
@@ -1841,6 +2265,7 @@ def _build_conversation_threads(rows: list[Any]) -> tuple[list[dict[str, Any]], 
     for row in rows:
         item = dict(row)
         seq = item.pop("result_seq")
+        item["raw_text"] = mask_pii(item.get("raw_text"))
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
         item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
         item["guardrail_passed"] = bool(item["guardrail_passed"])
@@ -2008,6 +2433,7 @@ async def list_escalations(status: str = Query(default="pending")) -> list[dict[
     items = []
     for row in rows:
         item = dict(row)
+        item["raw_text"] = mask_pii(item.get("raw_text"))
         item["rag_sources"] = json.loads(item["rag_sources"] or "[]")
         items.append(item)
     return items
@@ -2064,7 +2490,7 @@ async def list_delivery_logs(status: str = Query(default="all")) -> list[dict[st
         cursor = await db.execute(query, params)
         rows = await cursor.fetchall()
 
-    return [dict(row) for row in rows]
+    return [{**dict(row), "raw_text": mask_pii(row["raw_text"])} for row in rows]
 
 
 @app.post("/api/auth/register")
