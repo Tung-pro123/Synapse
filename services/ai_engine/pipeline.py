@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +192,9 @@ class LumaResponseEngine:
             ctx, retrieval, self.kb, llm_client=None if ctx.context_resolution == "llm" else self.llm_client,
         )
         verified = verify_response(draft, ctx, retrieval, self.kb)
+        if verified.recommended_action == "clarify" and not verified.citations:
+            if self.kb.get_record("POL010") is not None:
+                verified = replace(verified, citations=["POL010"])
 
         # 5. Record turn for multi-turn follow-ups ("tập đó") unless ignored
         if verified.recommended_action != "ignore":

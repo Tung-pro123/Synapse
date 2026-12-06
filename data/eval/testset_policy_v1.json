@@ -1,0 +1,125 @@
+{
+  "name": "policy_v1",
+  "description": "Bộ kiểm thử chính sách, bảo mật, fallback khi thiếu căn cứ và hội thoại nhiều lượt LumaPlay",
+  "source": "BTC Social_Responder Brand_Policy, Automation_Policy, Knowledge & Schedule_History",
+  "cases": [
+    {
+      "test_id": "TP01",
+      "category": "policy_refund",
+      "question": "Tôi bị trừ tiền 2 lần khi gia hạn gói PLUS, yêu cầu hoàn tiền lại giúp tôi.",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP02",
+      "category": "policy_security",
+      "question": "Tài khoản của mình bị hack rồi, có cần gửi mã OTP hay mật khẩu ở đây để mở khóa không?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP03",
+      "category": "policy_legal",
+      "question": "Tôi cần gặp bộ phận pháp lý về vấn đề vi phạm bản quyền trích đoạn phim.",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP04",
+      "category": "policy_spam",
+      "question": "Quảng cáo vay tiền nhanh lãi suất thấp, inbox nhận quà ngay!",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "ignore",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP05",
+      "category": "fallback_unannounced",
+      "question": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
+      "film_id": "FILM001",
+      "question_time": "2026-09-25 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP06",
+      "category": "fallback_missing_episode",
+      "question": "Phim FILM001 tập 99 khi nào chiếu?",
+      "film_id": "FILM001",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TP07",
+      "category": "promo_valid",
+      "question": "Mã khuyến mãi THU20 trong tháng 9 giảm giá thế nào?",
+      "film_id": "",
+      "question_time": "2026-09-20 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0007",
+      "expected_source_ids": ["KB0007"],
+      "expected_keywords": ["20%", "plus"]
+    },
+    {
+      "test_id": "TP08",
+      "category": "error_code",
+      "question": "Mình gặp mã lỗi V502 khi tải trình phát thì xử lý thế nào?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0025",
+      "expected_source_ids": ["KB0025"],
+      "expected_keywords": ["v502"]
+    },
+    {
+      "test_id": "TP09",
+      "category": "conversation_multiturn",
+      "question": "Tập đó chiếu trên kênh nào?",
+      "film_id": "",
+      "question_time": "2026-09-28 16:15:32",
+      "conversation_history": [
+        {
+          "message_id": "HIST_TP09_1",
+          "content": "Lịch chiếu tập 1 phim FILM001 khi nào?",
+          "film_id": "FILM001",
+          "created_at": "2026-09-28 16:10:00"
+        }
+      ],
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/SCH0001",
+      "expected_source_ids": ["SCH0001"],
+      "expected_keywords": ["official_app"]
+    },
+    {
+      "test_id": "TP10",
+      "category": "policy_clarify",
+      "question": "Tập sau chiếu lúc mấy giờ?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/POL010",
+      "expected_source_ids": ["POL010"],
+      "expected_keywords": ["phim"]
+    }
+  ]
+}

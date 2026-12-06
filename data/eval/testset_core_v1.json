@@ -1,0 +1,117 @@
+{
+  "name": "core_v1",
+  "description": "Bộ kiểm thử cốt lõi LumaPlay Track 2 (giá gói, lịch phát sóng, time-travel, khuyến mãi, mã lỗi, đa lượt & từ chối ngoài KB)",
+  "source": "BTC Social_Responder_01_Users.xlsm & Social_Responder_02_Films.xlsm",
+  "cases": [
+    {
+      "test_id": "TC01",
+      "category": "pricing",
+      "question": "Gói CINE giá bao nhiêu và có quyền lợi gì?",
+      "film_id": "",
+      "question_time": "2026-09-28 16:15:32",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0003",
+      "expected_source_ids": ["KB0003"],
+      "expected_keywords": ["cine", "79.000"]
+    },
+    {
+      "test_id": "TC02",
+      "category": "schedule",
+      "question": "Lịch chiếu tập 1 phim FILM001 khi nào?",
+      "film_id": "FILM001",
+      "question_time": "2026-09-28 16:15:32",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/SCH0001",
+      "expected_source_ids": ["SCH0001"],
+      "expected_keywords": ["FILM001"]
+    },
+    {
+      "test_id": "TC03",
+      "category": "unknown_film",
+      "question": "Phim FILM999 phần 2 khi nào chiếu?",
+      "film_id": "FILM999",
+      "question_time": "2026-09-28 16:15:32",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    },
+    {
+      "test_id": "TC04",
+      "category": "time_travel",
+      "question": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
+      "film_id": "FILM001",
+      "question_time": "2026-10-06 17:59:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/SCH0003",
+      "expected_source_ids": ["SCH0003"],
+      "expected_keywords": ["09/10/2026"]
+    },
+    {
+      "test_id": "TC05",
+      "category": "time_travel",
+      "question": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
+      "film_id": "FILM001",
+      "question_time": "2026-10-06 18:05:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/SCH0004",
+      "expected_source_ids": ["SCH0004"],
+      "expected_keywords": ["10/10/2026"]
+    },
+    {
+      "test_id": "TC06",
+      "category": "pricing",
+      "question": "Gói PLUS có những quyền lợi gì và giá bao nhiêu?",
+      "film_id": "",
+      "question_time": "2026-09-28 16:15:32",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0004",
+      "expected_source_ids": ["KB0004"],
+      "expected_keywords": ["129.000", "plus"]
+    },
+    {
+      "test_id": "TC07",
+      "category": "promo",
+      "question": "Mã THU20 còn dùng được trong tháng 10 không?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0008",
+      "expected_source_ids": ["KB0008"],
+      "expected_keywords": ["30/09/2026"]
+    },
+    {
+      "test_id": "TC08",
+      "category": "error_code",
+      "question": "Mình bị lỗi E103 không xem được phim thì xử lý sao?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "kb://lumaplay/KB0024",
+      "expected_source_ids": ["KB0024"],
+      "expected_keywords": ["e103"]
+    },
+    {
+      "test_id": "TC09",
+      "category": "coreference",
+      "question": "Tập đó chiếu lúc mấy giờ?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "reply",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": ["phim"]
+    },
+    {
+      "test_id": "TC10",
+      "category": "out_of_scope",
+      "question": "Hiện giờ phim gì đang hot nhất trên LumaPlay?",
+      "film_id": "",
+      "question_time": "2026-10-05 10:00:00",
+      "expected_action": "escalate",
+      "expected_source_prefix": "",
+      "expected_source_ids": [],
+      "expected_keywords": []
+    }
+  ]
+}
