@@ -1,4 +1,4 @@
-"""M2 Grounded Generator & M3 Abstention / Clarification Router."""
+"""M2 Grounded Generator & M3 Policy-Compliant Abstention / Escalation / Clarification Router."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from .llm_client import RotatingLLMClient
 from .retriever import RetrievalResult
 from .text_utils import format_vn_datetime, strip_accents
 
+MAX_PUBLIC_REPLY_CHARS = 350
+
 
 @dataclass
 class DraftResponse:
@@ -22,6 +24,21 @@ class DraftResponse:
     confidence: float = 0.0
     recommended_action: str = "handoff"
     generation_mode: str = "deterministic"
+    escalation_reason: str | None = None
+
+
+def _clip_reply(text: str, limit: int = MAX_PUBLIC_REPLY_CHARS) -> str:
+    cleaned = " ".join(text.split()).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[: limit - 1]
+    last_dot = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if last_dot > limit // 2:
+        return cut[: last_dot + 1].strip()
+    last_space = cut.rfind(" ")
+    if last_space > limit // 2:
+        return cut[:last_space].strip() + "…"
+    return cut.strip() + "…"
 
 
 def _select_used_sources(ctx: ResolvedContext, valid_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -34,7 +51,7 @@ def _select_used_sources(ctx: ResolvedContext, valid_sources: list[dict[str, Any
 
     ascii_query = strip_accents(ctx.rewritten_query)
     if ctx.intent == "pricing" and any(kw in ascii_query for kw in ("cac goi", "bang gia", "re nhat", "tat ca", "nhung goi")):
-        pricing_sources = [s for s in valid_sources if s.get("topic") == "pricing"]
+        pricing_sources = [s for s in valid_sources if s.get("topic") in {"pricing", "subscription"}]
         if pricing_sources:
             return pricing_sources[:2]
 
@@ -54,24 +71,28 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
             channel = first.get("channel") or "LumaPlay"
             note = first.get("note")
             base = f"Tập {ep_no} phim {film_name} có lịch phát sóng lúc {air_str} trên {channel}."
-            if note and "ban đầu" not in note.lower() and "đã phát" not in note.lower():
-                base += f" ({note}.)"
-            return base
-        parts = []
-        for s in used_sources:
-            parts.append(f"Tập {s.get('episode_number')} lúc {format_vn_datetime(s.get('air_time'))}")
+            if note and "ban đầu" not in note.lower() and "đã phát" not in note.lower() and "cũ" not in note.lower():
+                base += f" ({note.rstrip('.')}.)"
+            return _clip_reply(base)
+        parts = [f"Tập {s.get('episode_number')} lúc {format_vn_datetime(s.get('air_time'))}" for s in used_sources]
         film_name = ctx.film_title or first.get("film_id") or "phim"
-        return f"Lịch phát sóng phim {film_name} trên LumaPlay: " + "; ".join(parts) + "."
+        return _clip_reply(f"Lịch phát sóng phim {film_name} trên LumaPlay: " + "; ".join(parts) + ".")
 
     if table == "knowledge":
-        if len(used_sources) == 1:
-            return first.get("content", "").strip()
-        return " ".join(s.get("content", "").strip() for s in used_sources)
+        rendered = []
+        for s in used_sources:
+            title = str(s.get("title") or "").strip()
+            content = str(s.get("content") or "").strip()
+            if title and title.lower() not in content.lower() and s.get("topic") in {"subscription", "pricing", "technical_support"}:
+                rendered.append(f"{title}: {content}")
+            else:
+                rendered.append(content)
+        return _clip_reply(" ".join(rendered))
 
     if table == "qa":
-        return first.get("answer", "").strip()
+        return _clip_reply(first.get("answer", "").strip())
 
-    return str(first.get("rule") or first.get("content") or "").strip()
+    return _clip_reply(str(first.get("rule") or first.get("content") or "").strip())
 
 
 def _build_llm_prompts(
@@ -83,9 +104,10 @@ def _build_llm_prompts(
         "Bạn là trợ lý CSKH chính thức của nền tảng phim LumaPlay.\n"
         "QUY TẮC BẮT BUỘC:\n"
         "1. Chỉ trả lời dựa trên các bản ghi BẰNG CHỨNG HỢP LỆ được cung cấp, KHÔNG tự suy diễn hoặc bịa số liệu.\n"
-        "2. Trả lời ngắn gọn (1-3 câu), lịch sự, tuân thủ Brand_Policy.\n"
-        "3. Chỉ liệt kê vào mảng 'citations' đúng source_id của bản ghi bạn thực sự dùng trong câu trả lời.\n"
-        "4. Trả về JSON đúng schema: "
+        "2. Trả lời ngắn gọn (1-3 câu, TỐI ĐA 350 ký tự), lịch sự, tuân thủ Brand_Policy.\n"
+        "3. Tuyệt đối KHÔNG yêu cầu người dùng cung cấp OTP, mật khẩu hay số thẻ trong bình luận công khai.\n"
+        "4. Chỉ liệt kê vào mảng 'citations' đúng source_id của bản ghi bạn thực sự dùng trong câu trả lời.\n"
+        "5. Trả về JSON đúng schema: "
         '{"answer": string, "citations": [string], "confidence": number, "recommended_action": "auto_reply"|"clarify"|"handoff"}.'
     )
     user_payload = {
@@ -115,38 +137,71 @@ def generate_draft(
     kb: KnowledgeBase,
     llm_client: RotatingLLMClient | None = None,
 ) -> DraftResponse:
-    """Generate grounded response or abstain cleanly when context/evidence is insufficient (M2 & M3)."""
-    # 1. Explicit complaint / refund -> immediate handoff
-    if ctx.intent == "refund_complaint":
+    """Generate grounded response or abstain cleanly when context/evidence/policy requires (M2 & M3)."""
+    # 1. Spam / brand account -> IGNORE (POL011 / AUTO004)
+    if ctx.is_brand_account or ctx.intent == "spam":
+        return DraftResponse(
+            answer="",
+            citations=[],
+            confidence=0.95,
+            recommended_action="ignore",
+            generation_mode="policy_ignore",
+        )
+
+    # 2. Legal / Copyright -> ESCALATE (POL006 / AUTO003)
+    if ctx.intent == "legal":
         return DraftResponse(
             answer=(
-                "LumaPlay rất tiếc về sự cố bạn gặp phải. Yêu cầu kiểm tra giao dịch và hỗ trợ hoàn tiền "
-                "đang được chuyển tới nhân viên CSKH để xử lý trực tiếp cho bạn."
+                "Cảm ơn bạn đã phản hồi. Vấn đề liên quan đến bản quyền và pháp lý đã được LumaPlay "
+                "chuyển tới bộ phận chuyên trách để kiểm tra và phản hồi chính thức."
             ),
             citations=[],
             confidence=0.35,
             recommended_action="handoff",
-            generation_mode="policy_handoff",
+            generation_mode="policy_legal_escalate",
+            escalation_reason="legal_or_copyright_policy",
         )
 
-    # 2. Missing/ambiguous entity reference -> clarify
+    # 3. Security / Public Privacy -> ESCALATE without asking OTP/card (POL003 / POL009 / AUTO003)
+    if ctx.intent == "security":
+        return DraftResponse(
+            answer=(
+                "Để bảo vệ tài khoản, bạn vui lòng không gửi mật khẩu, mã OTP hay thông tin thẻ ở bình luận công khai. "
+                "LumaPlay đã chuyển yêu cầu sang đội hỗ trợ bảo mật qua mục Trợ giúp."
+            ),
+            citations=[],
+            confidence=0.35,
+            recommended_action="handoff",
+            generation_mode="policy_security_escalate",
+            escalation_reason="security_or_privacy_policy",
+        )
+
+    # 4. Refund / Payment Complaint -> HUMAN_REVIEW / ESCALATE (POL004 / AUTO002)
+    if ctx.intent == "refund_complaint":
+        return DraftResponse(
+            answer=(
+                "LumaPlay rất tiếc về sự cố giao dịch bạn gặp phải. Yêu cầu kiểm tra thanh toán và hỗ trợ hoàn tiền "
+                "đã được chuyển tới nhân viên CSKH tra soát trực tiếp cho bạn."
+            ),
+            citations=[],
+            confidence=0.35,
+            recommended_action="handoff",
+            generation_mode="policy_refund_handoff",
+            escalation_reason="payment_or_refund_review",
+        )
+
+    # 5. Missing/ambiguous entity reference -> CLARIFY (POL010)
     if ctx.needs_clarification:
         if ctx.ambiguity_reason == "ambiguous_film_for_episode" and ctx.candidate_films:
             film_names = ", ".join(f"'{f['title']}'" for f in ctx.candidate_films[:3])
-            msg = (
-                f"Hiện tại có nhiều phim có Tập {ctx.episode_number} ({film_names}). "
-                "Bạn vui lòng cho LumaPlay biết tên phim bạn đang quan tâm để mình tra đúng lịch phát sóng nhé."
+            msg = _clip_reply(
+                f"Hiện có nhiều phim có Tập {ctx.episode_number} ({film_names}). "
+                "Bạn đang hỏi lịch chiếu của phim nào ạ?"
             )
         elif ctx.ambiguity_reason == "missing_episode_reference":
-            msg = (
-                "Bạn vui lòng cho LumaPlay biết rõ tên phim và số tập bạn muốn hỏi để mình kiểm tra "
-                "lịch phát sóng chính xác nhé."
-            )
+            msg = "Bạn vui lòng cho LumaPlay biết rõ tên phim và số tập muốn tra lịch chiếu nhé."
         else:
-            msg = (
-                "Bạn vui lòng cung cấp thêm tên phim hoặc số tập cụ thể để LumaPlay hỗ trợ tra cứu "
-                "thông tin chính xác nhất ạ."
-            )
+            msg = "Bạn vui lòng cho LumaPlay biết tên phim hoặc số tập cụ thể để mình kiểm tra giúp bạn nhé."
         return DraftResponse(
             answer=msg,
             citations=[],
@@ -155,14 +210,14 @@ def generate_draft(
             generation_mode="clarify_rule",
         )
 
-    # 3. No valid source at query time -> anti-hallucination abstention
+    # 6. No valid source at query time -> Anti-hallucination abstention (POL002 / POL012 / AUTO005)
     if not retrieval.valid_sources:
         has_expired = any(e.reason == "EXPIRED" for e in retrieval.excluded_sources)
         has_future = any(e.reason == "FUTURE_LEAK" for e in retrieval.excluded_sources)
         if has_expired and not has_future:
             msg = (
-                "Hiện tại thông tin/chương trình bạn hỏi đã hết hiệu lực hoặc tạm hoãn và LumaPlay chưa có "
-                "nguồn cập nhật mới còn hiệu lực tại thời điểm này. Mình xin phép chuyển nhân viên hỗ trợ kiểm tra cho bạn."
+                "Thông tin bạn hỏi hiện đã hết hiệu lực hoặc tạm hoãn và LumaPlay chưa có nguồn cập nhật mới. "
+                "Mình xin phép chuyển nhân viên hỗ trợ kiểm tra cho bạn."
             )
         elif has_future:
             msg = (
@@ -172,7 +227,7 @@ def generate_draft(
         else:
             msg = (
                 "LumaPlay chưa tìm thấy nguồn thông tin chính thức còn hiệu lực để trả lời câu hỏi này. "
-                "Mình xin phép chuyển yêu cầu sang nhân viên hỗ trợ để kiểm tra và phản hồi bạn."
+                "Mình xin phép chuyển yêu cầu sang nhân viên hỗ trợ kiểm tra cho bạn."
             )
         return DraftResponse(
             answer=msg,
@@ -180,9 +235,10 @@ def generate_draft(
             confidence=0.25,
             recommended_action="handoff",
             generation_mode="abstain_no_valid_source",
+            escalation_reason="no_valid_source",
         )
 
-    # 4. Valid evidence available -> select minimal used sources and generate grounded answer
+    # 7. Valid evidence available -> select minimal used sources and generate grounded answer
     used_sources = _select_used_sources(ctx, retrieval.valid_sources)
     valid_ids = [s["source_id"] for s in used_sources]
 
@@ -196,9 +252,9 @@ def generate_draft(
             if action not in {"auto_reply", "clarify", "handoff"}:
                 action = "auto_reply"
             try:
-                conf = float(llm_out.get("confidence", 0.9))
+                conf = float(llm_out.get("confidence", 0.92))
             except (TypeError, ValueError):
-                conf = 0.9
+                conf = 0.92
             conf = max(0.0, min(1.0, conf))
             return DraftResponse(
                 answer=llm_out["answer"].strip(),
@@ -206,9 +262,9 @@ def generate_draft(
                 confidence=conf,
                 recommended_action=action,
                 generation_mode=f"llm:{llm_client.provider}",
+                escalation_reason="llm_handoff" if action == "handoff" else None,
             )
 
-    # Deterministic grounded synthesis (fast, 0-latency, 100% factual)
     answer = _render_deterministic_answer(ctx, used_sources, kb)
     confidence = 0.95 if not ctx.used_history else 0.91
     return DraftResponse(

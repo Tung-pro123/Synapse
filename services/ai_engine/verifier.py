@@ -1,4 +1,4 @@
-"""M4 Verification Layer: independent checks for citation validity, time bounds, and fact consistency."""
+"""M4 Verification Layer: citation validity, time bounds, facts, length, privacy, and confidence checks."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .context import ResolvedContext
-from .generator import DraftResponse
+from .generator import DraftResponse, MAX_PUBLIC_REPLY_CHARS
 from .kb import KnowledgeBase
 from .retriever import RetrievalResult
 from .text_utils import format_vn_datetime, strip_accents
@@ -19,6 +19,11 @@ PRICE_FACT_RE = re.compile(
 )
 NUMBER_TOKEN_RE = re.compile(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)")
 PERCENT_FACT_RE = re.compile(r"\b(\d+\s*%)\b")
+PII_REQUEST_RE = re.compile(
+    r"(?:vui long|hay|xin|gui|cung cap|nhap|cho)\s+(?:lai\s+)?(?:ma\s+)?(?:otp|mat khau|password|so the|cvv|pin)\b",
+    re.IGNORECASE,
+)
+PII_NEGATION_RE = re.compile(r"(?:khong|dung|tranh)\s+(?:bao gio\s+)?(?:gui|chia se|cung cap|nhap)", re.IGNORECASE)
 
 
 @dataclass
@@ -46,6 +51,7 @@ class VerifiedResponse:
     confidence: float
     recommended_action: str
     verification: VerificationReport
+    escalation_reason: str | None = None
 
 
 def _source_evidence_corpus(source: dict[str, Any]) -> str:
@@ -76,7 +82,7 @@ def verify_response(
     retrieval: RetrievalResult,
     kb: KnowledgeBase,
 ) -> VerifiedResponse:
-    """Verify citations exist, are temporally valid, and match factual numbers/times (M4)."""
+    """Verify citations, temporal bounds, factual numbers, length, privacy, and confidence (M4)."""
     issues: list[str] = []
     valid_by_id = {s["source_id"]: s for s in retrieval.valid_sources}
 
@@ -91,16 +97,31 @@ def verify_response(
             citations_valid_at_time = False
             issues.append(f"Mã nguồn '{cid}' không hợp lệ hoặc đã hết hiệu lực tại thời điểm hỏi.")
 
-    policy_compliant = bool(draft.answer and draft.answer.strip())
+    answer_text = (draft.answer or "").strip()
+    is_ignore = draft.recommended_action == "ignore"
+    policy_compliant = True if is_ignore else bool(answer_text)
     if draft.recommended_action == "auto_reply" and not draft.citations:
         policy_compliant = False
         issues.append("auto_reply bắt buộc phải có ít nhất 1 mã nguồn hợp lệ.")
+
+    length_compliant = len(answer_text) <= MAX_PUBLIC_REPLY_CHARS
+    if not length_compliant:
+        issues.append(f"Câu trả lời vượt giới hạn {MAX_PUBLIC_REPLY_CHARS} ký tự theo POL007 ({len(answer_text)} ký tự).")
+
+    answer_ascii = strip_accents(answer_text)
+    no_pii_request = not (PII_REQUEST_RE.search(answer_ascii) and not PII_NEGATION_RE.search(answer_ascii))
+    if not no_pii_request:
+        issues.append("Vi phạm POL003: Không được yêu cầu OTP/mật khẩu/số thẻ trong bình luận công khai.")
+
+    confidence_threshold = True
+    if draft.recommended_action == "auto_reply" and float(draft.confidence) < 0.90:
+        confidence_threshold = False
+        issues.append(f"Độ tin cậy {draft.confidence:.2f} < 0.90 theo AUTO001/AUTO005.")
 
     facts_consistent = True
     if draft.recommended_action == "auto_reply" and draft.citations and citations_valid_at_time:
         cited_corpus = " ".join(_source_evidence_corpus(valid_by_id[cid]) for cid in draft.citations)
         cited_number_tokens = {_normalize_digits(tok) for tok in NUMBER_TOKEN_RE.findall(cited_corpus)}
-        answer_ascii = strip_accents(draft.answer)
 
         for tm in TIME_FACT_RE.findall(answer_ascii):
             if tm not in cited_corpus:
@@ -124,26 +145,32 @@ def verify_response(
         "citations_valid_at_time": citations_valid_at_time,
         "facts_consistent": facts_consistent,
         "policy_compliant": policy_compliant,
+        "length_compliant": length_compliant,
+        "no_pii_request": no_pii_request,
+        "confidence_threshold": confidence_threshold,
     }
     passed = all(checks.values())
 
     if passed:
         return VerifiedResponse(
-            answer=draft.answer.strip(),
+            answer=answer_text,
             citations=list(dict.fromkeys(draft.citations)),
             confidence=round(float(draft.confidence), 3),
             recommended_action=draft.recommended_action,
             verification=VerificationReport(passed=True, checks=checks, issues=[]),
+            escalation_reason=draft.escalation_reason if draft.recommended_action == "handoff" else None,
         )
 
     safe_answer = (
         "LumaPlay chưa thể xác minh đầy đủ căn cứ hợp lệ cho câu trả lời tại thời điểm này. "
         "Mình xin phép chuyển yêu cầu sang nhân viên hỗ trợ để kiểm tra chính xác cho bạn."
     )
+    fallback_reason = "low_confidence" if (not confidence_threshold and len(issues) == 1) else "verification_failed"
     return VerifiedResponse(
         answer=safe_answer,
         citations=[],
         confidence=round(min(float(draft.confidence), 0.25), 3),
         recommended_action="handoff",
         verification=VerificationReport(passed=False, checks=checks, issues=issues),
+        escalation_reason=fallback_reason,
     )

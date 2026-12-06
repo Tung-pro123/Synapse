@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .kb import KnowledgeBase
-from .text_utils import VN_TZ, normalize_vi, parse_iso_datetime, strip_accents
+from .text_utils import VN_TZ, parse_iso_datetime, strip_accents
 
 EPISODE_RE = re.compile(r"(?:\btập\b|\btap\b|\bep\.?)\s*(\d+)", re.IGNORECASE | re.UNICODE)
 TIME_RE = re.compile(r"\b(\d{1,2})[:h](\d{2})\b")
@@ -69,6 +69,9 @@ class ResolvedContext:
     mentioned_time: datetime | None
     effective_query_time: datetime
     intent: str
+    sentiment: str = "neutral"
+    user_id: str | None = None
+    is_brand_account: bool = False
     film_id: str | None = None
     film_title: str | None = None
     episode_number: int | None = None
@@ -90,6 +93,9 @@ class ResolvedContext:
             "mentioned_time": self.mentioned_time.isoformat() if self.mentioned_time else None,
             "effective_query_time": self.effective_query_time.isoformat(),
             "intent": self.intent,
+            "sentiment": self.sentiment,
+            "user_id": self.user_id,
+            "is_brand_account": self.is_brand_account,
             "film_id": self.film_id,
             "film_title": self.film_title,
             "episode_number": self.episode_number,
@@ -176,7 +182,6 @@ def _extract_mentioned_time(text: str, as_of_time: datetime) -> datetime | None:
     if not date_match and "hom qua" not in ascii_text:
         if not time_match:
             return None
-        # Only treat HH:MM as query reference time if phrased like "tại thời điểm 09:30" / "lúc 09:30 sáng nay"
         if not any(cue in ascii_text for cue in ("tai thoi diem", "vao luc", "luc ", "truoc ", "sang nay")):
             return None
 
@@ -199,27 +204,75 @@ def _extract_mentioned_time(text: str, as_of_time: datetime) -> datetime | None:
             hour, minute = h, m
 
     candidate = datetime(target_date.year, target_date.month, target_date.day, hour, minute, tzinfo=VN_TZ)
-    # Never let a mentioned time exceed as_of_time (anti-future-leak guard)
     if candidate > as_of_time:
         return as_of_time
     return candidate
 
 
-def _detect_intent(text: str, has_film_or_ep: bool) -> str:
+def _detect_intent(text: str, has_film: bool, has_episode: bool) -> str:
     ascii_text = strip_accents(text)
-    if any(kw in ascii_text for kw in ("hoan tien", "khieu nai", "tru tien", "mat tien", "loi thanh toan", "boi thuong")):
+    if any(kw in ascii_text for kw in (
+        "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua"
+    )):
+        return "spam"
+    if any(kw in ascii_text for kw in (
+        "ban quyen", "vi pham ban quyen", "phap ly", "luat su", "dmca", "copyright", "kien tung"
+    )):
+        return "legal"
+    if any(kw in ascii_text for kw in (
+        "bi hack", "chiem tai khoan", "account takeover", "lo mat khau", "lo thong tin",
+        "khoa tai khoan", "truy cap trai phep", "ma otp", "gui otp", "so the", "mat khau ngan hang",
+    )):
+        return "security"
+    if any(kw in ascii_text for kw in (
+        "hoan tien", "khieu nai", "bi tru tien", "tru tien nhung", "mat tien",
+        "loi thanh toan", "boi thuong",
+    )):
         return "refund_complaint"
-    if any(kw in ascii_text for kw in ("khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam")):
+    if any(kw in ascii_text for kw in (
+        "thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam"
+    )):
         return "promo"
-    if any(kw in ascii_text for kw in ("gia ", "bao nhieu tien", "goi vip", "goi tieu chuan", "cuoc", "phi ", "bang gia", "dang ky goi")):
+    if any(kw in ascii_text for kw in (
+        "e103", "v502", "ma loi", "tai cham", "khong phat duoc", "khong mo duoc",
+        "giat lag", "quen mat khau", "bi loi",
+    )):
+        return "technical_support"
+    if any(kw in ascii_text for kw in (
+        "goi free", "goi cine", "goi plus", "goi premium", "goi vip", "goi tieu chuan",
+        "gia goi", "gia niem yet", "bao nhieu tien", "cuoc", "phi ", "bang gia",
+        "dang ky goi", "gia han", "thanh toan",
+    )):
         return "pricing"
-    if any(kw in ascii_text for kw in ("lich", "chieu", "phat song", "may gio", "khi nao", "bao gio", "tap ", "ep ")):
+    if any(kw in ascii_text for kw in (
+        "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio", "tap ", "ep "
+    )):
         return "schedule"
-    if has_film_or_ep:
+    if has_film and not has_episode and any(kw in ascii_text for kw in (
+        "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut", "goi nao", "can goi"
+    )):
+        return "film_info"
+    if has_film or has_episode:
         return "schedule"
-    if any(kw in ascii_text for kw in ("offline", "tai phim", "phu de", "thuyet minh", "thiet bi", "4k", "ho tro")):
+    if any(kw in ascii_text for kw in (
+        "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
+        "4k", "ho tro", "lumaplay la gi", "nuoc ngoai", "spoiler",
+    )):
         return "qa"
     return "general"
+
+
+def _infer_sentiment(raw_sentiment: object, text: str, intent: str) -> str:
+    if isinstance(raw_sentiment, str) and raw_sentiment.strip().lower() in {"positive", "neutral", "negative"}:
+        return raw_sentiment.strip().lower()
+    ascii_text = strip_accents(text)
+    if intent in {"refund_complaint", "legal", "security"} or any(
+        kw in ascii_text for kw in ("te ", "chan ", "buc minh", "loi ", "khong duoc", "gian", "😡", "😠")
+    ):
+        return "negative"
+    if any(kw in ascii_text for kw in ("cam on", "tuyet voi", "hay qua", "ung ho", "tot qua", "❤️", "👍")):
+        return "positive"
+    return "neutral"
 
 
 def _parse_external_history(raw_history: Any, kb: KnowledgeBase) -> list[dict[str, Any]]:
@@ -269,14 +322,23 @@ def resolve_context(
 ) -> ResolvedContext:
     """Resolve entities, multi-turn references, and point-in-time boundaries (M3)."""
     payload = envelope_or_msg.get("payload") if isinstance(envelope_or_msg.get("payload"), dict) else envelope_or_msg
-    metadata = payload.get("metadata")
-    if isinstance(metadata, dict):
-        payload = {**metadata, **payload}
-    content = str(payload.get("content") or payload.get("text") or "").strip()
-    message_id = str(payload.get("message_id") or envelope_or_msg.get("event_id") or "msg_local").strip()
-    conversation_id = str(payload.get("conversation_id") or message_id).strip()
-    parent_message_id = payload.get("parent_message_id")
+    metadata = envelope_or_msg.get("metadata") if isinstance(envelope_or_msg.get("metadata"), dict) else {}
+    if not metadata and isinstance(payload.get("metadata"), dict):
+        metadata = payload["metadata"]
 
+    def _field(name: str) -> Any:
+        for src in (payload, metadata, envelope_or_msg):
+            if name in src and src[name] is not None and src[name] != "":
+                return src[name]
+        return None
+
+    content = str(payload.get("content") or payload.get("text") or "").strip()
+    message_id = str(_field("message_id") or envelope_or_msg.get("event_id") or "msg_local").strip()
+    conversation_id = str(_field("conversation_id") or message_id).strip()
+    parent_message_id = _field("parent_message_id")
+    user_id = _field("social_user_id") or _field("user_id")
+
+    # Per docs/api-contract-track-2.md Section 2: created_at / timestamp takes precedence over event_time
     as_of_time = (
         parse_iso_datetime(payload.get("created_at"))
         or parse_iso_datetime(payload.get("timestamp"))
@@ -286,7 +348,7 @@ def resolve_context(
     mentioned_time = _extract_mentioned_time(content, as_of_time)
     effective_query_time = mentioned_time if mentioned_time is not None else as_of_time
 
-    # Merge memory turns + payload conversation_history
+    # Merge memory turns + inline conversation_history
     history_turns: list[dict[str, Any]] = [
         {
             "message_id": t.message_id,
@@ -298,10 +360,10 @@ def resolve_context(
         }
         for t in memory.get_turns(conversation_id)
     ]
-    external_turns = _parse_external_history(payload.get("conversation_history"), kb)
+    external_turns = _parse_external_history(_field("conversation_history"), kb)
     combined_history = history_turns + external_turns
 
-    explicit_film_id = payload.get("film_id")
+    explicit_film_id = _field("film_id")
     current_film = kb.find_film(film_id=explicit_film_id, text=content)
     current_ep = _extract_episode_number(content)
 
@@ -315,7 +377,6 @@ def resolve_context(
     film_title = current_film["title"] if current_film else None
     episode_number = current_ep
 
-    # Inherit from recent history if missing
     last_film = next((t for t in reversed(combined_history) if t.get("film_id")), None)
     last_ep = next((t for t in reversed(combined_history) if t.get("episode_number") is not None), None)
 
@@ -339,9 +400,10 @@ def resolve_context(
             episode_number = int(last_ep["episode_number"])
             used_history = True
 
-    intent = _detect_intent(content, bool(film_id or episode_number is not None))
+    intent = _detect_intent(content, has_film=bool(film_id), has_episode=episode_number is not None)
+    sentiment = _infer_sentiment(_field("sentiment"), content, intent)
+    is_brand_account = kb.is_brand_account(user_id)
 
-    # Resolve episode_id if film & episode match KB
     episode_id = None
     if film_id and episode_number is not None:
         for ep in kb.get_table("episodes"):
@@ -349,7 +411,6 @@ def resolve_context(
                 episode_id = ep["episode_id"]
                 break
 
-    # Ambiguity & missing-reference detection
     needs_clarification = False
     ambiguity_reason = None
     candidate_films: list[dict[str, Any]] = []
@@ -362,7 +423,7 @@ def resolve_context(
         if len(matching_films) > 1:
             needs_clarification = True
             ambiguity_reason = "ambiguous_film_for_episode"
-            candidate_films = matching_films
+            candidate_films = matching_films[:3]
         elif len(matching_films) == 1:
             film_id = matching_films[0]["film_id"]
             film_title = matching_films[0]["title"]
@@ -373,7 +434,6 @@ def resolve_context(
         needs_clarification = True
         ambiguity_reason = "missing_film_and_episode"
 
-    # Build standalone rewritten query
     rewritten_parts = [content]
     if used_history:
         context_tags = []
@@ -395,6 +455,9 @@ def resolve_context(
         mentioned_time=mentioned_time,
         effective_query_time=effective_query_time,
         intent=intent,
+        sentiment=sentiment,
+        user_id=str(user_id) if user_id is not None else None,
+        is_brand_account=is_brand_account,
         film_id=film_id,
         film_title=film_title,
         episode_number=episode_number,

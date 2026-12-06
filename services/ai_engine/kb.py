@@ -1,15 +1,18 @@
-"""Knowledge Base loader for LumaPlay's 6 tables + live WebSocket KB ingestion."""
+"""Knowledge Base loader for LumaPlay's 6 core tables + auxiliary policy/user tables + live WS ingestion."""
 
 from __future__ import annotations
 
 import csv
 import json
+import math
 import os
+import re
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .text_utils import normalize_vi, strip_accents
+from .text_utils import normalize_vi, strip_accents, tokenize
 
 TABLE_NAMES = (
     "films",
@@ -19,6 +22,13 @@ TABLE_NAMES = (
     "qa",
     "brand_policy",
 )
+
+AUX_TABLE_NAMES = (
+    "automation_policy",
+    "social_profiles",
+)
+
+ALL_TABLE_NAMES = TABLE_NAMES + AUX_TABLE_NAMES
 
 TABLE_ALIASES = {
     "film": "films",
@@ -39,6 +49,11 @@ TABLE_ALIASES = {
     "brandpolicy": "brand_policy",
     "policy": "brand_policy",
     "policies": "brand_policy",
+    "automation_policy": "automation_policy",
+    "automationpolicy": "automation_policy",
+    "social_profile": "social_profiles",
+    "social_profiles": "social_profiles",
+    "socialprofiles": "social_profiles",
 }
 
 PRIMARY_ID_FIELD = {
@@ -48,6 +63,8 @@ PRIMARY_ID_FIELD = {
     "knowledge": "knowledge_id",
     "qa": "qa_id",
     "brand_policy": "policy_id",
+    "automation_policy": "rule_id",
+    "social_profiles": "social_user_id",
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -90,13 +107,26 @@ def _parse_int(value: Any) -> int | None:
         return None
     if isinstance(value, float):
         return int(value) if value.is_integer() else None
-    try:
-        return int(str(value).strip())
-    except ValueError:
+    raw = str(value).strip()
+    if not raw:
         return None
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            fval = float(raw)
+            return int(fval) if fval.is_integer() else None
+        except ValueError:
+            return None
 
 
-def _normalize_row(table: str, raw: dict[str, Any], fallback_idx: int = 0) -> dict[str, Any]:
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes", "y"}
+
+
+def _normalize_row(table: str, raw: dict[str, Any], fallback_idx: int = 0) -> dict[str, Any] | None:
     row = dict(raw)
     id_field = PRIMARY_ID_FIELD[table]
     record_id = _first_present(
@@ -131,38 +161,182 @@ def _normalize_row(table: str, raw: dict[str, Any], fallback_idx: int = 0) -> di
         row["film_id"] = str(_first_present(row, "film_id", "movie_id") or "").strip()
         row["episode_id"] = str(_first_present(row, "episode_id") or "").strip()
         row["episode_number"] = _parse_int(_first_present(row, "episode_number", "ep_number", "episode_no"))
-        row["air_time"] = _first_present(row, "scheduled_release_at", "air_time", "air_at", "broadcast_time", "showtime", "release_time")
-        row["announced_at"] = _first_present(row, "announced_at", "effective_from", "updated_at", "created_at")
+        row["air_time"] = _first_present(
+            row, "scheduled_release_at", "air_time", "air_at", "broadcast_time", "showtime", "release_time"
+        )
+        row["announced_at"] = _first_present(row, "announced_at", "effective_from", "valid_from", "updated_at", "created_at")
         row["channel"] = str(_first_present(row, "channel", "platform") or "LumaPlay").strip()
         row["note"] = str(_first_present(row, "note", "reason", "description") or "").strip()
     elif table == "knowledge":
+        row["category"] = str(_first_present(row, "category") or "general").strip().lower()
         row["topic"] = str(_first_present(row, "topic", "category", "tag") or "general").strip().lower()
+        row["film_id"] = str(_first_present(row, "film_id", "movie_id") or "").strip() or None
         row["title"] = str(_first_present(row, "title", "name", "subject") or "").strip()
+        row["sub_title"] = str(_first_present(row, "sub_title", "subtitle") or "").strip()
         row["content"] = str(_first_present(row, "content", "body", "text", "description", "answer") or "").strip()
     elif table == "qa":
         row["topic"] = str(_first_present(row, "topic", "category", "tag") or "qa").strip().lower()
         row["question"] = str(_first_present(row, "question", "Câu hỏi", "q", "title") or "").strip()
         row["answer"] = str(_first_present(row, "answer", "Trả lời", "a", "content", "response") or "").strip()
+        # Skip section header rows in BTC QA sheet (e.g., "I. Tổng quan về nền tảng")
+        if not row["question"] and not row["answer"]:
+            return None
     elif table == "brand_policy":
-        row["title"] = str(_first_present(row, "title", "name", "policy_name") or "").strip()
+        row["policy_group"] = str(_first_present(row, "policy_group", "group") or "general").strip().lower()
+        row["title"] = str(_first_present(row, "title", "name", "policy_name", "policy_group") or "").strip()
         row["rule"] = str(_first_present(row, "rule", "content", "description", "guideline", "text") or "").strip()
+    elif table == "automation_policy":
+        row["rule_type"] = str(_first_present(row, "rule_type") or "").strip().lower()
+        row["action"] = str(_first_present(row, "action") or "").strip().upper()
+    elif table == "social_profiles":
+        row["is_brand_account"] = _parse_bool(_first_present(row, "is_brand_account"))
     return row
 
 
+def _read_excel_workbook(file_path: Path, allowed_tables: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Read matching tables from an .xlsx or .xlsm workbook."""
+    import openpyxl
+
+    extracted: dict[str, list[dict[str, Any]]] = {}
+    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        for sheet_name in wb.sheetnames:
+            table = _canonical_table(sheet_name)
+            if not table or (allowed_tables is not None and table not in allowed_tables):
+                continue
+            ws = wb[sheet_name]
+            rows_iter = ws.iter_rows(values_only=True)
+            headers = next(rows_iter, None)
+            if not headers:
+                continue
+            clean_headers = [str(h).strip() if h is not None else "" for h in headers]
+            bucket = extracted.setdefault(table, [])
+            for values in rows_iter:
+                if all(v is None or str(v).strip() == "" for v in values):
+                    continue
+                bucket.append({
+                    clean_headers[i]: values[i]
+                    for i in range(min(len(clean_headers), len(values)))
+                    if clean_headers[i]
+                })
+    finally:
+        wb.close()
+    return extracted
+
+
+def _doc_text(row: dict[str, Any]) -> str:
+    table = row.get("source_table")
+    if table == "knowledge":
+        return f"{row.get('topic', '')} {row.get('title', '')} {row.get('sub_title', '')} {row.get('content', '')}"
+    if table == "qa":
+        return f"{row.get('topic', '')} {row.get('question', '')} {row.get('answer', '')}"
+    return " ".join(str(v) for v in row.values() if isinstance(v, (str, int, float)))
+
+
 class KnowledgeBase:
-    """Thread-safe container for the 6 LumaPlay lookup tables."""
+    """Thread-safe container and fast inverted index for LumaPlay tables."""
 
     def __init__(self, tables: dict[str, list[dict[str, Any]]] | None = None, source_label: str = "empty") -> None:
         self._lock = threading.RLock()
-        self.tables: dict[str, list[dict[str, Any]]] = {t: [] for t in TABLE_NAMES}
+        self.tables: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_TABLE_NAMES}
         self.source_label = source_label
         self._records_by_id: dict[str, dict[str, Any]] = {}
+        self._films_by_id: dict[str, dict[str, Any]] = {}
+        self._film_patterns: list[tuple[int, str, str, re.Pattern[str] | None, re.Pattern[str] | None, dict[str, Any]]] = []
+        self._episodes_by_id: dict[str, dict[str, Any]] = {}
+        self._schedules_by_film: dict[str, list[dict[str, Any]]] = {}
+        self._schedules_by_film_ep: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._films_by_ep_num: dict[int, list[dict[str, Any]]] = {}
+        self._general_and_qa_rows: list[dict[str, Any]] = []
+        self._general_doc_tokens: list[Counter[str]] = []
+        self._general_doc_lengths: list[int] = []
+        self._general_df: Counter[str] = Counter()
+        self._general_avg_len: float = 1.0
+        self._catalog_knowledge_by_film: dict[str, list[dict[str, Any]]] = {}
+        self._social_profiles_by_id: dict[str, dict[str, Any]] = {}
         if tables:
             self.replace_tables(tables, source_label=source_label)
 
+    def _rebuild_indexes_locked(self) -> None:
+        self._films_by_id = {f["film_id"].casefold(): f for f in self.tables["films"] if f.get("film_id")}
+        self._episodes_by_id = {e["episode_id"]: e for e in self.tables["episodes"] if e.get("episode_id")}
+
+        # Precompute film title/alias matching patterns for fast O(N) scan with boundary safety
+        patterns = []
+        for film in self.tables["films"]:
+            for cand in [film.get("title", ""), film.get("film_id", ""), *film.get("aliases", [])]:
+                c_norm = normalize_vi(cand)
+                c_ascii = strip_accents(cand)
+                if len(c_ascii) < 2:
+                    continue
+                use_boundary = len(c_ascii) < 12 or " " not in c_ascii
+                re_norm = re.compile(rf"(?<!\w){re.escape(c_norm)}(?!\w)") if (use_boundary and c_norm) else None
+                re_ascii = re.compile(rf"(?<!\w){re.escape(c_ascii)}(?!\w)") if (use_boundary and c_ascii) else None
+                patterns.append((len(c_ascii), c_norm, c_ascii, re_norm, re_ascii, film))
+        patterns.sort(key=lambda item: item[0], reverse=True)
+        self._film_patterns = patterns
+
+        # Backfill episode_number on schedule_history via episode_id join & index schedules
+        self._schedules_by_film = {}
+        self._schedules_by_film_ep = {}
+        ep_num_film_ids: dict[int, set[str]] = {}
+        for ep in self.tables["episodes"]:
+            ep_num = ep.get("episode_number")
+            fid = ep.get("film_id")
+            if ep_num is not None and fid:
+                ep_num_film_ids.setdefault(ep_num, set()).add(fid)
+
+        for sch in self.tables["schedule_history"]:
+            ep_id = sch.get("episode_id")
+            if sch.get("episode_number") is None and ep_id and ep_id in self._episodes_by_id:
+                sch["episode_number"] = self._episodes_by_id[ep_id].get("episode_number")
+            fid = sch.get("film_id")
+            if not fid and ep_id and ep_id in self._episodes_by_id:
+                fid = self._episodes_by_id[ep_id].get("film_id") or ""
+                sch["film_id"] = fid
+            ep_num = sch.get("episode_number")
+            if fid:
+                self._schedules_by_film.setdefault(fid, []).append(sch)
+            if fid and ep_num is not None:
+                self._schedules_by_film_ep.setdefault((fid, ep_num), []).append(sch)
+                ep_num_film_ids.setdefault(ep_num, set()).add(fid)
+
+        self._films_by_ep_num = {
+            ep_num: [self._films_by_id[fid.casefold()] for fid in sorted(fids) if fid.casefold() in self._films_by_id]
+            for ep_num, fids in ep_num_film_ids.items()
+        }
+
+        # Split Knowledge into fast general+QA index vs per-film catalog index
+        self._general_and_qa_rows = []
+        self._catalog_knowledge_by_film = {}
+        for row in self.tables["knowledge"]:
+            fid = row.get("film_id")
+            if fid:
+                self._catalog_knowledge_by_film.setdefault(fid, []).append(row)
+            else:
+                self._general_and_qa_rows.append(row)
+        self._general_and_qa_rows.extend(self.tables["qa"])
+
+        self._general_doc_tokens = []
+        self._general_doc_lengths = []
+        self._general_df = Counter()
+        for row in self._general_and_qa_rows:
+            toks = tokenize(_doc_text(row), include_ascii=True)
+            counts = Counter(toks)
+            self._general_doc_tokens.append(counts)
+            self._general_doc_lengths.append(len(toks))
+            self._general_df.update(counts.keys())
+        self._general_avg_len = (
+            sum(self._general_doc_lengths) / max(len(self._general_doc_lengths), 1)
+        )
+
+        self._social_profiles_by_id = {
+            p["source_id"]: p for p in self.tables["social_profiles"] if p.get("source_id")
+        }
+
     def replace_tables(self, raw_tables: dict[str, list[dict[str, Any]]], source_label: str = "custom") -> None:
         with self._lock:
-            self.tables = {t: [] for t in TABLE_NAMES}
+            self.tables = {t: [] for t in ALL_TABLE_NAMES}
             self._records_by_id = {}
             self.source_label = source_label
             for raw_name, rows in raw_tables.items():
@@ -171,9 +345,12 @@ class KnowledgeBase:
                     for idx, row in enumerate(rows):
                         if isinstance(row, dict):
                             self._upsert_locked(table, row, idx)
+            self._rebuild_indexes_locked()
 
-    def _upsert_locked(self, table: str, raw_row: dict[str, Any], fallback_idx: int = 0) -> dict[str, Any]:
+    def _upsert_locked(self, table: str, raw_row: dict[str, Any], fallback_idx: int = 0) -> dict[str, Any] | None:
         norm = _normalize_row(table, raw_row, fallback_idx=fallback_idx)
+        if norm is None:
+            return None
         rec_id = norm["source_id"]
         rows = self.tables[table]
         for idx, existing in enumerate(rows):
@@ -193,8 +370,10 @@ class KnowledgeBase:
             count = 0
             for idx, row in enumerate(rows):
                 if isinstance(row, dict):
-                    self._upsert_locked(canonical, row, fallback_idx=len(self.tables[canonical]) + idx)
-                    count += 1
+                    if self._upsert_locked(canonical, row, fallback_idx=len(self.tables[canonical]) + idx) is not None:
+                        count += 1
+            if count:
+                self._rebuild_indexes_locked()
             return count
 
     def ingest_ws_envelope(self, envelope: dict[str, Any]) -> dict[str, Any] | None:
@@ -252,51 +431,79 @@ class KnowledgeBase:
         with self._lock:
             return [dict(r) for r in self.tables.get(table, [])]
 
+    def get_schedules(
+        self,
+        film_id: str | None = None,
+        episode_number: int | None = None,
+        episode_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if film_id and episode_number is not None:
+                rows = self._schedules_by_film_ep.get((film_id, episode_number), [])
+                return [dict(r) for r in rows]
+            if film_id:
+                rows = self._schedules_by_film.get(film_id, [])
+                if episode_id:
+                    return [dict(r) for r in rows if r.get("episode_id") == episode_id]
+                return [dict(r) for r in rows]
+            if episode_id:
+                return [dict(r) for r in self.tables["schedule_history"] if r.get("episode_id") == episode_id]
+            return [dict(r) for r in self.tables["schedule_history"]]
+
+    def get_catalog_knowledge(self, film_id: str | None) -> list[dict[str, Any]]:
+        if not film_id:
+            return []
+        with self._lock:
+            return [dict(r) for r in self._catalog_knowledge_by_film.get(film_id, [])]
+
+    def get_general_and_qa_index(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[Counter[str]], list[int], Counter[str], float]:
+        with self._lock:
+            return (
+                self._general_and_qa_rows,
+                self._general_doc_tokens,
+                self._general_doc_lengths,
+                self._general_df,
+                self._general_avg_len,
+            )
+
+    def is_brand_account(self, social_user_id: str | None) -> bool:
+        if not social_user_id:
+            return False
+        with self._lock:
+            profile = self._social_profiles_by_id.get(str(social_user_id).strip())
+            return bool(profile and profile.get("is_brand_account"))
+
     def find_film(self, film_id: str | None = None, text: str | None = None) -> dict[str, Any] | None:
         """Find a film by explicit film_id or by title/alias match in text (accent-aware & accent-free)."""
         with self._lock:
-            films = self.tables["films"]
             if film_id:
-                target = film_id.strip().casefold()
-                for film in films:
-                    if film["film_id"].casefold() == target:
-                        return dict(film)
+                found = self._films_by_id.get(film_id.strip().casefold())
+                if found is not None:
+                    return dict(found)
             if not text:
                 return None
             norm_text = normalize_vi(text)
             ascii_text = strip_accents(text)
-            best: tuple[int, dict[str, Any]] | None = None
-            for film in films:
-                candidates = [film.get("title", ""), film.get("film_id", ""), *film.get("aliases", [])]
-                for cand in candidates:
-                    c_norm = normalize_vi(cand)
-                    c_ascii = strip_accents(cand)
-                    if len(c_ascii) < 2:
-                        continue
-                    if (c_norm and c_norm in norm_text) or (c_ascii and c_ascii in ascii_text):
-                        score = len(c_ascii)
-                        if best is None or score > best[0]:
-                            best = (score, dict(film))
-            return best[1] if best else None
+            for _length, c_norm, c_ascii, re_norm, re_ascii, film in self._film_patterns:
+                matched_norm = bool(re_norm.search(norm_text)) if re_norm else (bool(c_norm) and c_norm in norm_text)
+                matched_ascii = bool(re_ascii.search(ascii_text)) if re_ascii else (bool(c_ascii) and c_ascii in ascii_text)
+                if matched_norm or matched_ascii:
+                    return dict(film)
+            return None
 
     def films_with_episode(self, episode_number: int) -> list[dict[str, Any]]:
         """Return distinct films that contain the given episode_number."""
         with self._lock:
-            film_ids = {
-                ep["film_id"]
-                for ep in self.tables["episodes"]
-                if ep.get("episode_number") == episode_number and ep.get("film_id")
-            }
-            for sch in self.tables["schedule_history"]:
-                if sch.get("episode_number") == episode_number and sch.get("film_id"):
-                    film_ids.add(sch["film_id"])
-            return [dict(f) for f in self.tables["films"] if f["film_id"] in film_ids]
+            return [dict(f) for f in self._films_by_ep_num.get(episode_number, [])]
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "source": self.source_label,
                 "counts": {t: len(self.tables[t]) for t in TABLE_NAMES},
+                "aux_counts": {t: len(self.tables[t]) for t in AUX_TABLE_NAMES},
                 "total_records": sum(len(self.tables[t]) for t in TABLE_NAMES),
             }
 
@@ -311,7 +518,7 @@ class KnowledgeBase:
     @classmethod
     def load_from_directory(cls, directory: Path | str) -> "KnowledgeBase":
         dir_path = Path(directory)
-        raw_tables: dict[str, list[dict[str, Any]]] = {t: [] for t in TABLE_NAMES}
+        raw_tables: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_TABLE_NAMES}
         files = sorted(
             f for f in dir_path.iterdir()
             if f.is_file() and not f.name.startswith(".") and not f.name.startswith("~$")
@@ -319,31 +526,8 @@ class KnowledgeBase:
         for file_path in files:
             suffix = file_path.suffix.lower()
             if suffix in {".xlsx", ".xlsm"}:
-                import openpyxl
-
-                wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-                try:
-                    for sheet_name in wb.sheetnames:
-                        table = _canonical_table(sheet_name)
-                        if not table:
-                            continue
-                        ws = wb[sheet_name]
-                        rows_iter = ws.iter_rows(values_only=True)
-                        headers = next(rows_iter, None)
-                        if not headers:
-                            continue
-                        clean_headers = [str(h).strip() if h is not None else "" for h in headers]
-                        for values in rows_iter:
-                            if all(v is None or str(v).strip() == "" for v in values):
-                                continue
-                            row = {
-                                clean_headers[i]: values[i]
-                                for i in range(min(len(clean_headers), len(values)))
-                                if clean_headers[i]
-                            }
-                            raw_tables[table].append(row)
-                finally:
-                    wb.close()
+                for table, rows in _read_excel_workbook(file_path).items():
+                    raw_tables[table].extend(rows)
             elif suffix == ".json":
                 loaded = json.loads(file_path.read_text(encoding="utf-8-sig"))
                 if isinstance(loaded, dict):
@@ -381,34 +565,7 @@ class KnowledgeBase:
                 return cls.load_from_directory(target)
             if target.is_file():
                 if target.suffix.lower() in {".xlsx", ".xlsm"}:
-                    # Load single workbook using parent logic on a single-file scan
-                    kb = cls(source_label=str(target))
-                    import openpyxl
-                    wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
-                    try:
-                        for sheet_name in wb.sheetnames:
-                            table = _canonical_table(sheet_name)
-                            if not table:
-                                continue
-                            ws = wb[sheet_name]
-                            rows_iter = ws.iter_rows(values_only=True)
-                            headers = next(rows_iter, None)
-                            if not headers:
-                                continue
-                            clean_headers = [str(h).strip() if h is not None else "" for h in headers]
-                            rows = []
-                            for values in rows_iter:
-                                if all(v is None or str(v).strip() == "" for v in values):
-                                    continue
-                                rows.append({
-                                    clean_headers[i]: values[i]
-                                    for i in range(min(len(clean_headers), len(values)))
-                                    if clean_headers[i]
-                                })
-                            kb.upsert_rows(table, rows)
-                    finally:
-                        wb.close()
-                    return kb
+                    return cls(_read_excel_workbook(target), source_label=str(target))
                 return cls.load_from_json(target)
 
         if DEFAULT_KB_DIR.is_dir():
@@ -421,11 +578,82 @@ class KnowledgeBase:
                 if kb.summary()["total_records"] > 0:
                     return kb
 
-        workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_02_Films.xlsm"))
-        if workbooks:
-            return cls.load_default(workbooks[0])
+        films_workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_02_Films.xlsm"))
+        if films_workbooks:
+            tables = _read_excel_workbook(films_workbooks[0])
+            users_workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_01_Users.xlsm"))
+            if users_workbooks:
+                tables.update(_read_excel_workbook(users_workbooks[0], allowed_tables={"social_profiles"}))
+            return cls(tables, source_label=str(films_workbooks[0]))
 
         if DEFAULT_MOCK_KB.is_file():
             return cls.load_from_json(DEFAULT_MOCK_KB)
 
         return cls(source_label="empty")
+
+
+def bm25_rank_cached(
+    query_text: str,
+    rows: list[dict[str, Any]],
+    doc_tokens: list[Counter[str]],
+    doc_lengths: list[int],
+    df: Counter[str],
+    avg_len: float,
+    intent: str,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Score pre-tokenized rows with Vietnamese BM25 + LumaPlay intent/tier boosting."""
+    if not rows:
+        return []
+    query_tokens = set(tokenize(query_text, include_ascii=True))
+    if not query_tokens:
+        return []
+    n_docs = len(rows)
+    ascii_query = strip_accents(query_text)
+    scored: list[tuple[float, dict[str, Any]]] = []
+
+    for row, counts, length in zip(rows, doc_tokens, doc_lengths):
+        if not length:
+            continue
+        score = 0.0
+        for term in query_tokens.intersection(counts):
+            freq_df = df[term]
+            idf = math.log1p((n_docs - freq_df + 0.5) / (freq_df + 0.5))
+            tf = counts[term]
+            score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / max(avg_len, 1.0)))
+
+        if score <= 0:
+            continue
+
+        topic = str(row.get("topic") or "").lower()
+        doc_ascii = strip_accents(_doc_text(row))
+        if intent == "promo" and topic not in {"promo", "promotion"}:
+            continue
+        if (intent == topic) or (intent == "promo" and topic == "promotion") or (intent == "pricing" and topic == "subscription"):
+            score += 1.5
+        if row.get("source_table") == "knowledge":
+            score += 0.8
+
+        title_ascii = strip_accents(row.get("title") or row.get("question") or "")
+        requested_tiers = [t for t in ("free", "cine", "plus", "premium", "vip", "tieu chuan") if re.search(rf"(?<!\w){t}(?!\w)", ascii_query)]
+        if requested_tiers:
+            if any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in requested_tiers):
+                score += 6.0
+            elif any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in ("free", "cine", "plus", "premium", "vip", "tieu chuan")):
+                # Document is explicitly titled for a DIFFERENT subscription tier
+                continue
+            elif any(re.search(rf"(?<!\w){t}(?!\w)", doc_ascii) for t in requested_tiers):
+                score += 2.0
+        if "thu20" in ascii_query and "thu20" in doc_ascii:
+            score += 3.0
+        if "e103" in ascii_query and "e103" in doc_ascii:
+            score += 4.0
+        if "v502" in ascii_query and "v502" in doc_ascii:
+            score += 4.0
+
+        if score >= 0.6:
+            enriched = dict(row)
+            enriched["_score"] = score
+            scored.append((score, enriched))
+
+    scored.sort(key=lambda item: (-item[0], item[1]["source_id"]))
+    return scored

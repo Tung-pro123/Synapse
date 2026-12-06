@@ -1,18 +1,17 @@
-"""M1 Time-Aware Hybrid Retriever: strict point-in-time SQL-like filtering + Vietnamese BM25."""
+"""M1 Time-Aware Hybrid Retriever: strict point-in-time filtering + fast pre-indexed BM25."""
 
 from __future__ import annotations
 
-import math
-from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from .context import ResolvedContext
-from .kb import KnowledgeBase
-from .text_utils import format_vn_datetime, parse_iso_datetime, strip_accents, tokenize
+from .kb import KnowledgeBase, bm25_rank_cached
+from .text_utils import format_vn_datetime, parse_iso_datetime
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
+SHORT_CIRCUIT_INTENTS = {"spam", "legal", "security", "refund_complaint"}
 
 
 @dataclass
@@ -64,9 +63,7 @@ def check_temporal_validity(
     as_of_time: datetime,
 ) -> tuple[bool, str | None, str | None]:
     """Check whether a KB row is announced and still valid at query_time <= as_of_time."""
-    announced_dt = parse_iso_datetime(row.get("announced_at"))
-    effective_dt = parse_iso_datetime(row.get("effective_from"))
-    start_dt = max((dt for dt in (announced_dt, effective_dt) if dt is not None), default=None)
+    start_dt = parse_iso_datetime(row.get("announced_at") or row.get("effective_from"))
     end_dt = parse_iso_datetime(row.get("effective_to"))
     status = str(row.get("status") or "active").strip().lower()
 
@@ -81,83 +78,21 @@ def check_temporal_validity(
     return True, None, None
 
 
-def _doc_text(row: dict[str, Any]) -> str:
-    table = row.get("source_table")
-    if table == "knowledge":
-        return f"{row.get('topic', '')} {row.get('title', '')} {row.get('content', '')}"
-    if table == "qa":
-        return f"{row.get('topic', '')} {row.get('question', '')} {row.get('answer', '')}"
-    return " ".join(str(v) for v in row.values() if isinstance(v, (str, int, float)))
-
-
-def _bm25_rank(query_text: str, rows: list[dict[str, Any]], intent: str) -> list[tuple[float, dict[str, Any]]]:
-    if not rows:
-        return []
-    query_tokens = set(tokenize(query_text, include_ascii=True))
-    if not query_tokens:
-        return []
-
-    docs_tokens: list[list[str]] = [tokenize(_doc_text(r), include_ascii=True) for r in rows]
-    df: Counter[str] = Counter()
-    for toks in docs_tokens:
-        df.update(set(toks))
-    avg_len = sum(len(t) for t in docs_tokens) / max(len(docs_tokens), 1)
-    n_docs = len(rows)
-
-    ascii_query = strip_accents(query_text)
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for row, toks in zip(rows, docs_tokens):
-        if not toks:
-            continue
-        tf_counts = Counter(toks)
-        score = 0.0
-        for term in query_tokens.intersection(tf_counts):
-            freq_df = df[term]
-            idf = math.log1p((n_docs - freq_df + 0.5) / (freq_df + 0.5))
-            tf = tf_counts[term]
-            score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len(toks) / max(avg_len, 1.0)))
-
-        # Topic and tier boosts for crisp ranking
-        topic = str(row.get("topic") or "").lower()
-        if intent == "promo" and topic != "promo":
-            # Do not fall back to regular pricing docs when user specifically asks about a promo/voucher
-            continue
-        if intent == topic and score > 0:
-            score += 1.5
-        doc_ascii = strip_accents(_doc_text(row))
-        if "vip" in ascii_query and "vip" in doc_ascii and score > 0:
-            score += 1.8
-        if ("tieu chuan" in ascii_query or "basic" in ascii_query) and "tieu chuan" in doc_ascii and score > 0:
-            score += 1.8
-
-        if score >= 0.6:
-            enriched = dict(row)
-            enriched["_score"] = score
-            scored.append((score, enriched))
-
-    scored.sort(key=lambda item: (-item[0], item[1]["source_id"]))
-    return scored
-
-
 def _retrieve_schedules(ctx: ResolvedContext, kb: KnowledgeBase) -> tuple[list[dict[str, Any]], list[ExcludedSource]]:
     valid_candidates: list[dict[str, Any]] = []
     excluded: list[ExcludedSource] = []
-    episode_numbers = {row["episode_id"]: row.get("episode_number") for row in kb.get_table("episodes")}
 
-    for row in kb.get_table("schedule_history"):
-        episode_number = row.get("episode_number")
-        if episode_number is None:
-            episode_number = episode_numbers.get(row.get("episode_id"))
-        film_match = ctx.film_id is None or row.get("film_id") == ctx.film_id
-        if ctx.episode_id and row.get("episode_id"):
-            ep_match = row.get("episode_id") == ctx.episode_id
-        elif ctx.episode_number is not None:
-            ep_match = episode_number == ctx.episode_number
-        else:
-            ep_match = ctx.film_id is not None
-
-        if not (film_match and ep_match):
+    candidate_rows = kb.get_schedules(
+        film_id=ctx.film_id,
+        episode_number=ctx.episode_number,
+        episode_id=ctx.episode_id,
+    )
+    for row in candidate_rows:
+        if ctx.episode_id and row.get("episode_id") and row.get("episode_id") != ctx.episode_id:
             continue
+        if ctx.episode_number is not None and row.get("episode_number") is not None:
+            if row.get("episode_number") != ctx.episode_number:
+                continue
 
         is_valid, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
         if not is_valid:
@@ -173,15 +108,13 @@ def _retrieve_schedules(ctx: ResolvedContext, kb: KnowledgeBase) -> tuple[list[d
             continue
 
         enriched = dict(row)
-        enriched["episode_number"] = episode_number
         enriched["_score"] = 10.0
         enriched["_summary"] = f"Tập {row.get('episode_number')} lúc {format_vn_datetime(row.get('air_time'))}"
         valid_candidates.append(enriched)
 
-    # Keep only the latest effective version per episode_id / (film_id, episode_number)
-    by_episode: dict[tuple[str | None, str | int | None], list[dict[str, Any]]] = {}
+    by_episode: dict[tuple[str | None, int | None], list[dict[str, Any]]] = {}
     for cand in valid_candidates:
-        key = (cand.get("film_id"), cand.get("episode_id") or cand.get("episode_number"))
+        key = (cand.get("film_id"), cand.get("episode_number"))
         by_episode.setdefault(key, []).append(cand)
 
     final_valid: list[dict[str, Any]] = []
@@ -210,7 +143,7 @@ def _retrieve_schedules(ctx: ResolvedContext, kb: KnowledgeBase) -> tuple[list[d
 
 
 def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
-    """Execute time-aware retrieval over all 6 LumaPlay tables (M1)."""
+    """Execute time-aware retrieval over all LumaPlay tables (M1)."""
     policies: list[dict[str, Any]] = []
     excluded: list[ExcludedSource] = []
 
@@ -229,7 +162,7 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
                 )
             )
 
-    if ctx.needs_clarification or ctx.intent == "refund_complaint":
+    if ctx.is_brand_account or ctx.needs_clarification or ctx.intent in SHORT_CIRCUIT_INTENTS:
         return RetrievalResult(valid_sources=[], excluded_sources=excluded, policies=policies)
 
     valid_sources: list[dict[str, Any]] = []
@@ -240,11 +173,36 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
         valid_sources.extend(sched_valid)
         excluded.extend(sched_excluded)
 
-    # 2. Hybrid BM25 + Temporal Filter on Knowledge & QA when not purely answered by schedule
-    if (not valid_sources and ctx.intent != "schedule") or ctx.intent in {"pricing", "promo", "qa", "general"}:
-        text_pool = kb.get_table("knowledge") + kb.get_table("qa")
-        ranked = _bm25_rank(ctx.rewritten_query, text_pool, ctx.intent)
-        for score, row in ranked:
+    # 2. Film Information Lookup (catalog/film_information)
+    if ctx.intent == "film_info" and ctx.film_id:
+        for row in kb.get_catalog_knowledge(ctx.film_id):
+            if row.get("topic") == "film_information":
+                ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
+                if ok:
+                    enriched = dict(row)
+                    enriched["_score"] = 9.0
+                    enriched["_summary"] = row.get("title") or "Thông tin phim"
+                    valid_sources.append(enriched)
+                else:
+                    excluded.append(
+                        ExcludedSource(
+                            source_id=row["source_id"],
+                            source_table=row["source_table"],
+                            reason=reason or "INVALID",
+                            detail=detail or "",
+                            snapshot=row,
+                        )
+                    )
+
+    # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info"}) or ctx.intent in {
+        "pricing", "promo", "technical_support", "qa", "general",
+    }:
+        rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()
+        ranked = bm25_rank_cached(
+            ctx.rewritten_query, rows, doc_tokens, doc_lengths, df, avg_len, ctx.intent
+        )
+        for _score, row in ranked:
             ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
             if not ok:
                 excluded.append(

@@ -130,17 +130,18 @@
       <button id="demo-reset" type="button">Reset hội thoại</button>
     </div>
     <div class="presets">
-      <button type="button" data-preset="sched_0930">Ca 1a · Lịch tập 5 (09:30)</button>
-      <button type="button" data-preset="followup_1030">Ca 1b · Nối tiếp "tập đó" (10:30)</button>
-      <button type="button" data-preset="pricing_vip">Ca 2 · Giá gói VIP</button>
-      <button type="button" data-preset="expired_promo">Ca 3 · Nguồn hết hạn</button>
+      <button type="button" data-preset="sched_before">Ca 1a · Frost &amp; Glow tập 3 (17:59)</button>
+      <button type="button" data-preset="followup_after">Ca 1b · Nối tiếp "tập đó" (18:05)</button>
+      <button type="button" data-preset="pricing_plus">Ca 2 · Giá gói PLUS</button>
+      <button type="button" data-preset="promo_thu20">Ca 3 · Mã THU20 tháng 10</button>
       <button type="button" data-preset="clarify_ambig">Ca 4 · Thiếu ngữ cảnh (Clarify)</button>
+      <button type="button" data-preset="handoff_refund">Ca 5 · Hoàn tiền (Handoff)</button>
     </div>
     <form id="demo-form">
       <textarea id="demo-content" required placeholder="Nhập câu hỏi khán giả hoặc dán JSON event..."></textarea>
       <div class="row">
         <input id="demo-conv" placeholder="conversation_id (vd: conv_demo_1)" value="conv_demo_1">
-        <input id="demo-time" placeholder="event_time ISO (vd: 2026-12-06T09:30:00+07:00)" value="2026-12-06T09:30:00+07:00">
+        <input id="demo-time" placeholder="event_time ISO (vd: 2026-10-06T17:59:00+07:00)" value="2026-10-06T17:59:00+07:00">
         <input id="demo-film" placeholder="film_id (tuỳ chọn)" style="flex:0 1 11rem">
         <button class="primary" id="demo-submit" type="submit">Chạy Engine M1–M4</button>
       </div>
@@ -360,34 +361,40 @@
     updatePage();
   });
   const DEMO_PRESETS = {
-    sched_0930: {
-      content: 'Tập 5 phim Ánh Sáng Cuối Mùa chiếu lúc mấy giờ?',
+    sched_before: {
+      content: 'Frost & Glow tập 3 chiếu lúc mấy giờ?',
       conversation_id: 'conv_demo_1',
-      event_time: '2026-12-06T09:30:00+07:00',
+      event_time: '2026-10-06T17:59:00+07:00',
       film_id: ''
     },
-    followup_1030: {
+    followup_after: {
       content: 'Vậy tập đó chiếu mấy giờ?',
       conversation_id: 'conv_demo_1',
-      event_time: '2026-12-06T10:30:00+07:00',
+      event_time: '2026-10-06T18:05:00+07:00',
       film_id: ''
     },
-    pricing_vip: {
-      content: 'Gói LumaPlay VIP giá bao nhiêu một tháng?',
+    pricing_plus: {
+      content: 'Gói PLUS giá bao nhiêu và có tải ngoại tuyến không?',
       conversation_id: 'conv_demo_2',
-      event_time: '2026-12-06T11:00:00+07:00',
+      event_time: '2026-10-06T18:10:00+07:00',
       film_id: ''
     },
-    expired_promo: {
-      content: 'Ưu đãi Black Friday giảm 50% gói VIP còn áp dụng không?',
+    promo_thu20: {
+      content: 'Mã THU20 còn dùng được trong tháng 10 không?',
       conversation_id: 'conv_demo_3',
-      event_time: '2026-12-06T11:05:00+07:00',
+      event_time: '2026-10-05T10:00:00+07:00',
       film_id: ''
     },
     clarify_ambig: {
       content: 'Tập đó chiếu mấy giờ vậy?',
       conversation_id: 'conv_demo_ambig_' + Math.floor(Math.random() * 1000),
-      event_time: '2026-12-06T11:10:00+07:00',
+      event_time: '2026-10-06T18:15:00+07:00',
+      film_id: ''
+    },
+    handoff_refund: {
+      content: 'Mình bị trừ tiền gói PLUS mà chưa kích hoạt, hoàn tiền giúp mình!',
+      conversation_id: 'conv_demo_refund',
+      event_time: '2026-10-06T18:20:00+07:00',
       film_id: ''
     }
   };
@@ -398,8 +405,9 @@
       if (!res.ok) return;
       const data = await res.json();
       const c = data.kb.counts;
+      const errNote = data.llm.last_error ? ` · Fallback (${data.llm.last_error})` : '';
       el('kb-status').textContent =
-        `KB: ${data.kb.total_records} bản ghi (Films:${c.films} · Ep:${c.episodes} · Sch:${c.schedule_history} · KB:${c.knowledge} · QA:${c.qa} · Policy:${c.brand_policy}) · LLM: ${data.llm.enabled ? data.llm.provider + '/' + data.llm.model : 'Deterministic Grounded'}`;
+        `KB: ${data.kb.total_records} bản ghi (Films:${c.films} · Ep:${c.episodes} · Sch:${c.schedule_history} · KB:${c.knowledge} · QA:${c.qa} · Policy:${c.brand_policy}) · LLM: ${data.llm.enabled ? data.llm.provider + '/' + data.llm.model + errNote : 'Deterministic Grounded'}`;
     } catch (_) {}
   }
 
@@ -502,6 +510,7 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Lỗi API');
       renderXray(data);
+      loadKbSummary();
     } catch (err) {
       alert(err.message);
     } finally {

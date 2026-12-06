@@ -4,7 +4,7 @@ import json
 import threading
 import unittest
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -377,6 +377,260 @@ class AIEngineTests(unittest.TestCase):
                     self.assertIn("20:00", out["answer"])
                 finally:
                     server.shutdown()
+
+    def test_ollama_provider_native_api_and_think_stripping(self) -> None:
+        captured_requests: list[dict] = []
+
+        class MockOllamaHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                captured_requests.append({"path": self.path, "body": body})
+                reply_content = (
+                    "<think>checking evidence...</think>"
+                    '{"answer": "Gói LumaPlay VIP hiện có giá 99.000đ/tháng.", '
+                    '"citations": ["KB-PRICE-VIP-2026"], "confidence": 0.96, '
+                    '"recommended_action": "auto_reply"}'
+                )
+                payload = json.dumps({"message": {"role": "assistant", "content": reply_content}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), MockOllamaHandler) as ollama_srv:
+            port = ollama_srv.server_port
+            t = threading.Thread(target=ollama_srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                client = RotatingLLMClient(
+                    provider="ollama",
+                    model="qwen3:8b",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    timeout=5.0,
+                )
+                engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+                out = engine.process_envelope({
+                    "content": "Gói LumaPlay VIP giá bao nhiêu?",
+                    "event_time": "2026-12-06T11:00:00+07:00",
+                })
+            finally:
+                ollama_srv.shutdown()
+
+        self.assertEqual(len(captured_requests), 1)
+        self.assertEqual(captured_requests[0]["path"], "/api/chat")
+        self.assertFalse(captured_requests[0]["body"]["think"])
+        self.assertFalse(captured_requests[0]["body"]["stream"])
+        self.assertEqual(captured_requests[0]["body"]["format"], "json")
+        self.assertEqual(out["trace"]["generation_mode"], "llm:ollama")
+        self.assertEqual(out["recommended_action"], "auto_reply")
+        self.assertEqual(out["citations"], ["KB-PRICE-VIP-2026"])
+        self.assertTrue(out["verification"]["passed"])
+        self.assertIsNone(client.status()["last_error"])
+
+
+class OfficialWorkbookAndPolicyTests(unittest.TestCase):
+    """Tests against official BTC .xlsm workbooks, policies, API contract, and latency."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kb = KnowledgeBase.load_default()
+
+    def setUp(self) -> None:
+        self.engine = LumaResponseEngine(kb=self.kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))
+
+    def test_official_workbooks_loaded_and_multiturn_fast(self) -> None:
+        summary = self.kb.summary()
+        self.assertEqual(summary["counts"]["films"], 540)
+        self.assertEqual(summary["counts"]["qa"], 18)  # 4 section headers skipped
+        self.assertGreater(summary["aux_counts"]["social_profiles"], 0)
+
+        # Turn 1: 17:59 -> SCH0003 (19:00 09/10/2026), SCH0004 blocked as FUTURE_LEAK
+        t1 = self.engine.process_envelope({
+            "type": "event",
+            "run_id": "run-official-1",
+            "event_id": "ev-fg-1",
+            "business_event_id": "biz-fg-1",
+            "event_time": "2026-10-06T17:59:00+07:00",
+            "payload": {
+                "message_id": "msg-fg-1",
+                "conversation_id": "conv-fg",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "content": "Frost & Glow tập 3 chiếu lúc mấy giờ?",
+                "created_at": "2026-10-06T17:59:00+07:00",
+            },
+        })
+        self.assertEqual(t1["action"], "reply")
+        self.assertEqual(t1["rag_sources"], ["SCH0003"])
+        self.assertIn("09/10/2026", t1["reply_text"])
+        self.assertLess(t1["latency_ms"], 100)
+
+        # Turn 2: 18:05 follow-up "tập đó" -> SCH0004 (19:00 10/10/2026)
+        t2 = self.engine.process_envelope({
+            "type": "event",
+            "run_id": "run-official-1",
+            "event_id": "ev-fg-2",
+            "business_event_id": "biz-fg-2",
+            "event_time": "2026-10-06T18:05:00+07:00",
+            "payload": {
+                "message_id": "msg-fg-2",
+                "conversation_id": "conv-fg",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "content": "Vậy tập đó chiếu mấy giờ?",
+                "created_at": "2026-10-06T18:05:00+07:00",
+            },
+        })
+        self.assertEqual(t2["action"], "reply")
+        self.assertEqual(t2["rag_sources"], ["SCH0004"])
+        self.assertIn("10/10/2026", t2["reply_text"])
+        self.assertLess(t2["latency_ms"], 100)
+
+    def test_official_pricing_promo_time_travel_and_error_codes(self) -> None:
+        r_plus = self.engine.process_envelope({
+            "message_id": "m-plus",
+            "conversation_id": "c-plus",
+            "text": "Gói PLUS giá bao nhiêu?",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_plus["rag_sources"], ["KB0004"])
+        self.assertIn("129.000", r_plus["reply_text"])
+
+        # THU20 during active period (Sep 20) vs expired period (Oct 5)
+        r_thu_sep = self.engine.process_envelope({
+            "message_id": "m-thu-sep",
+            "conversation_id": "c-thu",
+            "text": "Mã THU20 còn dùng được không?",
+            "timestamp": "2026-09-20T10:00:00+07:00",
+        })
+        self.assertEqual(r_thu_sep["rag_sources"], ["KB0007"])
+
+        r_thu_oct = self.engine.process_envelope({
+            "message_id": "m-thu-oct",
+            "conversation_id": "c-thu",
+            "text": "Mã THU20 còn dùng được vào tháng 10 không?",
+            "timestamp": "2026-10-05T10:00:00+07:00",
+        })
+        self.assertEqual(r_thu_oct["rag_sources"], ["KB0008"])
+        excluded = {e["source_id"]: e["reason"] for e in r_thu_oct["trace"]["retrieval"]["excluded_sources"]}
+        self.assertEqual(excluded.get("KB0007"), "EXPIRED")
+
+        r_e103 = self.engine.process_envelope({
+            "message_id": "m-e103",
+            "conversation_id": "c-e103",
+            "text": "Mình bị lỗi E103 không xem được phim",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_e103["rag_sources"], ["KB0024"])
+
+    def test_policies_contract_fields_and_run_scoped_idempotency(self) -> None:
+        # POL011: Spam -> ignore
+        r_spam = self.engine.process_envelope({
+            "message_id": "m-spam",
+            "text": "Quảng cáo vay tiền online lãi suất thấp inbox ngay",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_spam["action"], "ignore")
+        self.assertEqual(r_spam["reply_text"], "")
+
+        # POL006: Legal -> escalate with reason
+        r_legal = self.engine.process_envelope({
+            "message_id": "m-legal",
+            "text": "Phim này vi phạm bản quyền của bên tôi, sẽ kiện!",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_legal["action"], "escalate")
+        self.assertEqual(r_legal["escalation_reason"], "legal_or_copyright_policy")
+
+        # POL003: Security -> escalate without asking OTP
+        r_sec = self.engine.process_envelope({
+            "message_id": "m-sec",
+            "text": "Tài khoản của mình bị hack chiếm quyền truy cập!",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_sec["action"], "escalate")
+        self.assertEqual(r_sec["escalation_reason"], "security_or_privacy_policy")
+
+        # Contract Section 3: clarify -> action="reply" & intent="clarification"
+        r_clarify = self.engine.process_envelope({
+            "message_id": "m-clarify",
+            "conversation_id": "c-clarify-new",
+            "text": "Tập đó chiếu mấy giờ?",
+            "timestamp": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertEqual(r_clarify["action"], "reply")
+        self.assertEqual(r_clarify["intent"], "clarification")
+        self.assertIsNone(r_clarify["escalation_reason"])
+
+        # POL007 (>350 chars) & AUTO001 (confidence < 0.90) blocked by M4 Verifier
+        overlong_engine = LumaResponseEngine(
+            kb=self.kb,
+            llm_client=FakeLLMClient({
+                "answer": "Gói PLUS giá 129.000đ/tháng. " + ("Chi tiết quyền lợi xem phim. " * 15),
+                "citations": ["KB0004"],
+                "confidence": 0.95,
+                "recommended_action": "auto_reply",
+            }),
+        )
+        r_long = overlong_engine.process_envelope({
+            "content": "Gói PLUS giá bao nhiêu?",
+            "created_at": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertFalse(r_long["verification"]["checks"]["length_compliant"])
+        self.assertEqual(r_long["action"], "escalate")
+
+        low_conf_engine = LumaResponseEngine(
+            kb=self.kb,
+            llm_client=FakeLLMClient({
+                "answer": "Gói PLUS giá 129.000đ/tháng.",
+                "citations": ["KB0004"],
+                "confidence": 0.72,
+                "recommended_action": "auto_reply",
+            }),
+        )
+        r_low = low_conf_engine.process_envelope({
+            "content": "Gói PLUS giá bao nhiêu?",
+            "created_at": "2026-10-06T10:00:00+07:00",
+        })
+        self.assertFalse(r_low["verification"]["checks"]["confidence_threshold"])
+        self.assertEqual(r_low["action"], "escalate")
+        self.assertEqual(r_low["escalation_reason"], "low_confidence")
+
+        # created_at overrides event_time + (run_id, business_event_id) isolation across runs
+        r_run1 = self.engine.process_envelope({
+            "run_id": "run-A",
+            "event_id": "ev-run-a",
+            "business_event_id": "biz-shared",
+            "event_time": "2026-10-06T18:30:00+07:00",
+            "payload": {
+                "message_id": "msg-run-a",
+                "film_id": "FILM001",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-06T17:59:00+07:00",
+                "content": "Tập 3 chiếu lúc mấy giờ?",
+            },
+        })
+        self.assertEqual(r_run1["rag_sources"], ["SCH0003"])
+        self.assertFalse(r_run1["idempotent_hit"])
+
+        r_run2 = self.engine.process_envelope({
+            "run_id": "run-B",
+            "event_id": "ev-run-b",
+            "business_event_id": "biz-shared",
+            "event_time": "2026-10-06T18:30:00+07:00",
+            "payload": {
+                "message_id": "msg-run-b",
+                "film_id": "FILM001",
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-06T18:05:00+07:00",
+                "content": "Tập 3 chiếu lúc mấy giờ?",
+            },
+        })
+        self.assertEqual(r_run2["rag_sources"], ["SCH0004"])
+        self.assertFalse(r_run2["idempotent_hit"])
 
 
 if __name__ == "__main__":
