@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -69,6 +70,11 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
             f"Cảm ơn bạn rất nhiều vì đã yêu thích {target_phrase}! "
             "LumaPlay luôn nỗ lực mang đến trải nghiệm xem phim tốt nhất cho bạn."
         )
+    if ctx.intent == "spoiler":
+        return "Bạn yên tâm, LumaPlay sẽ tránh tiết lộ đoạn kết ở đây nhé. Chúc bạn xem phim vui!"
+    if ctx.intent == "film_runtime":
+        duration = re.search(r"\bthoi luong\s*:\s*(\d+)\s*phut\b", strip_accents(first["content"]))
+        return f"Phim {ctx.film_title} dài {duration.group(1)} phút." if duration else ""
     if ctx.intent == "off_topic":
         return _clip_reply(
             "Nội dung này không liên quan đến phim hoặc dịch vụ xem phim của LumaPlay nên mình chưa thể hỗ trợ thông tin ngoài phạm vi này. "
@@ -273,6 +279,8 @@ def generate_draft(
             )
         elif ctx.ambiguity_reason == "missing_episode_reference":
             msg = "Bạn vui lòng cho LumaPlay biết rõ tên phim và số tập muốn tra lịch chiếu nhé."
+        elif ctx.ambiguity_reason == "missing_referent":
+            msg = "Bạn đang hỏi tiếp về nội dung nào ạ? Bạn nhắc lại giúp mình để LumaPlay kiểm tra đúng thông tin nhé."
         else:
             msg = "Bạn vui lòng cho LumaPlay biết tên phim hoặc số tập cụ thể để mình kiểm tra giúp bạn nhé."
         return DraftResponse(
@@ -284,7 +292,7 @@ def generate_draft(
         )
 
     # 5b. Positive viewer feedback & off-topic notice -> grounded polite reply (or abstain if KB0001 invalid)
-    if ctx.intent in {"feedback_positive", "off_topic"}:
+    if ctx.intent in {"feedback_positive", "off_topic", "spoiler", "film_runtime"}:
         if retrieval.valid_sources:
             used_sources = _select_used_sources(ctx, retrieval.valid_sources)
             return DraftResponse(

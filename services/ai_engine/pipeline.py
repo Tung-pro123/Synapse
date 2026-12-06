@@ -26,6 +26,7 @@ ACTION_MAP = {
     "handoff": "escalate",
     "ignore": "ignore",
 }
+ENGINE_REVISION = "track2-context-and-relevance-v2"
 
 CONTRACT_INTENT_MAP = {
     "schedule": "schedule_lookup",
@@ -33,6 +34,8 @@ CONTRACT_INTENT_MAP = {
     "promo": "promo_inquiry",
     "technical_support": "technical_support",
     "film_info": "film_information",
+    "film_runtime": "film_runtime",
+    "spoiler": "spoiler",
     "qa": "qa_inquiry",
     "legal": "legal_escalation",
     "security": "security_escalation",
@@ -40,6 +43,8 @@ CONTRACT_INTENT_MAP = {
     "complaint": "complaint_review",
     "content_request": "content_request",
     "feedback_positive": "feedback_positive",
+    "feedback_review": "feedback_review",
+    "spoiler": "qa_inquiry",
     "off_topic": "off_topic",
     "spam": "spam",
     "out_of_scope_ranking": "out_of_scope_inquiry",
@@ -180,7 +185,7 @@ class LumaResponseEngine:
             or metadata.get("event_id")
         )
         biz_part = str(raw_business_key).strip() if raw_business_key else None
-        idempotency_key = f"{run_id}:{biz_part}" if (run_id and biz_part) else biz_part
+        idempotency_key = json.dumps([ENGINE_REVISION, run_id, biz_part]) if biz_part else None
         cached = self._get_cached(idempotency_key)
         if cached is not None:
             cached["idempotent_hit"] = True
@@ -221,6 +226,7 @@ class LumaResponseEngine:
                     episode_number=ctx.episode_number,
                     intent=ctx.intent,
                     answer=verified.answer,
+                    user_id=ctx.user_id,
                 ),
             )
 
@@ -239,6 +245,7 @@ class LumaResponseEngine:
 
         result: dict[str, Any] = {
             "status": "processed",
+            "engine_revision": ENGINE_REVISION,
             "run_id": run_id,
             "event_id": envelope_or_msg.get("event_id") or metadata.get("event_id"),
             "business_event_id": envelope_or_msg.get("business_event_id") or metadata.get("business_event_id"),

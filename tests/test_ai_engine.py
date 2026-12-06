@@ -35,6 +35,44 @@ class FakeLLMClient(RotatingLLMClient):
 
 
 class AIEngineTests(unittest.TestCase):
+    def test_official_post_answers_remain_relevant_to_each_viewer(self) -> None:
+        engine = LumaResponseEngine(llm_client=RotatingLLMClient(provider="none", api_keys=[]))
+        cases = (
+            ("Vậy còn cái kia thì thế nào ạ?", "other", "neutral", "clarify", "nhắc lại", "POL010"),
+            ("Cái đó thì sao nhỉ?", "other", "neutral", "clarify", "nhắc lại", "POL010"),
+            ("Đoạn nhạc cuối Bức ảnh Bãi Sậy hay quá, mình nghe lại mấy lần.", "feedback",
+             "positive", "auto_reply", "Cảm ơn", "KB2299"),
+            ("Mình muốn xem hết Bức ảnh Bãi Sậy trong một buổi, phim dài bao lâu?", "general_question",
+             "neutral", "auto_reply", "102 phút", "KB2299"),
+            ("Đừng kể hết đoạn cuối Bức ảnh Bãi Sậy ở đây nha, mình mới xem được nửa phim.",
+             "spoiler", "negative", "auto_reply", "tránh tiết lộ", "POL005"),
+            ("Mình tìm được chỗ tắt gia hạn rồi, dễ dùng quá!", "subscription", "positive",
+             "auto_reply", "Cảm ơn", "KB2299"),
+        )
+        for index, (text, topic, sentiment, action, answer, source) in enumerate(cases):
+            with self.subTest(topic=topic):
+                result = engine.process_envelope({
+                    "message_id": str(index), "conversation_id": "POST00486", "social_user_id": f"viewer-{index}",
+                    "film_id": "FILM346", "content": text, "topic": topic, "sentiment": sentiment,
+                    "created_at": "2026-10-01 21:27:04",
+                })
+                self.assertEqual(result["recommended_action"], action)
+                self.assertIn(answer, result["reply_text"])
+                self.assertEqual(result["rag_sources"], [source])
+
+    def test_post_does_not_lend_episode_context_to_unrelated_viewer(self) -> None:
+        engine = self.engine
+        engine.process_envelope({
+            "message_id": "post-parent", "conversation_id": "shared-post", "social_user_id": "first-viewer",
+            "film_id": "FILM-01", "content": "Tập 5 lịch chiếu lúc mấy giờ?", "timestamp": "2026-12-06T09:30:00+07:00",
+        })
+        common = {"conversation_id": "shared-post", "social_user_id": "second-viewer",
+                  "film_id": "FILM-01", "content": "Tập đó chiếu mấy giờ?", "timestamp": "2026-12-06T10:30:00+07:00"}
+        unlinked = engine.process_envelope({**common, "message_id": "unlinked"})
+        linked = engine.process_envelope({**common, "message_id": "linked", "parent_message_id": "post-parent"})
+        self.assertEqual(unlinked["recommended_action"], "clarify")
+        self.assertEqual(linked["rag_sources"], ["SCH-01-05-V2"])
+
     def test_refund_with_film_id_does_not_return_schedule(self) -> None:
         kb = KnowledgeBase.load_default()
         engine = LumaResponseEngine(kb=kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))

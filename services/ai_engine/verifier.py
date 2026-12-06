@@ -19,6 +19,7 @@ PRICE_FACT_RE = re.compile(
 )
 NUMBER_TOKEN_RE = re.compile(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)")
 PERCENT_FACT_RE = re.compile(r"\b(\d+\s*%)\b")
+DURATION_FACT_RE = re.compile(r"\b(\d+)\s*phut\b")
 PII_REQUEST_RE = re.compile(
     r"(?:vui long|hay|xin|gui|cung cap|nhap|cho)\s+(?:lai\s+)?(?:ma\s+)?(?:otp|mat khau|password|so the|cvv|pin)\b",
     re.IGNORECASE,
@@ -142,6 +143,11 @@ def verify_response(
             if pct_clean not in cited_corpus.replace(" ", ""):
                 facts_consistent = False
                 issues.append(f"Tỷ lệ '{pct}' trong câu trả lời không có trong nguồn trích dẫn.")
+        source_durations = set(DURATION_FACT_RE.findall(strip_accents(cited_corpus)))
+        for minutes in DURATION_FACT_RE.findall(answer_ascii):
+            if minutes not in source_durations:
+                facts_consistent = False
+                issues.append(f"Thời lượng '{minutes} phút' không có trong nguồn trích dẫn.")
 
     checks = {
         "citations_exist": citations_exist,

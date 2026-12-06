@@ -612,7 +612,11 @@ def _query_matches_kb_domain(
     source_id = str(row.get("source_id") or "")
     if topic == "brand_guideline" or source_id == "KB0022":
         return False
-    if topic == "technical_support" or source_id in {"QA-17", "QA-18"}:
+    if source_id in {"KB0024", "QA-18"}:
+        return intent == "technical_support" and ("e103" in ascii_query or "quyen truy cap" in ascii_query)
+    if source_id == "KB0025":
+        return intent == "technical_support" and ("v502" in ascii_query or "trinh phat" in ascii_query or "xoay vong" in ascii_query)
+    if topic == "technical_support" or source_id in {"QA-17"}:
         return intent == "technical_support"
     if intent == "promo" and topic not in {"promo", "promotion"} and source_id != "QA-10":
         return False
@@ -668,13 +672,13 @@ _BM25_STOPWORDS = frozenset({
     "luc", "ma", "minh", "moi", "muon", "na", "nao", "nay", "nen", "neu", "ngay", "nguoi", "nha",
     "nhe", "nhi", "nhieu", "nhu", "nhung", "nua", "o", "oi", "phai", "qua", "ra", "rat", "roi",
     "sao", "sau", "se", "ta", "tai", "thay", "the", "them", "thi", "toi", "tren", "trong", "tu",
-    "va", "vao", "vay", "ve", "vi", "voi", "vua", "xem", "xin", "ad", "admin",
+    "va", "vao", "van", "vay", "ve", "vi", "voi", "vua", "xem", "xin", "ad", "admin",
     "à", "ạ", "bạn", "bên", "bị", "cả", "cần", "chưa", "có", "còn", "của", "cũng", "cứ", "đã",
     "đang", "đây", "đến", "để", "đi", "đó", "được", "gì", "hết", "hỏi", "hôm", "hông", "không",
     "là", "lại", "làm", "lên", "lúc", "mà", "mình", "mọi", "mới", "muốn", "nào", "này", "nên",
     "nếu", "người", "nhà", "nhé", "nhỉ", "nhiều", "như", "nhưng", "nữa", "ở", "ơi", "phải",
     "quá", "rất", "rồi", "tại", "thấy", "thế", "thêm", "thì", "tôi", "trên", "từ", "và", "vào",
-    "vậy", "về", "vì", "với", "vừa",
+    "vậy", "về", "vì", "với", "vừa", "vẫn",
 })
 
 
@@ -690,12 +694,18 @@ def bm25_rank_cached(
     """Score pre-tokenized rows with Vietnamese BM25 + LumaPlay intent/tier boosting."""
     if not rows:
         return []
-    query_tokens = set(tokenize(query_text, include_ascii=True))
+    ascii_query = strip_accents(query_text)
+    collapsed_ascii = re.sub(r"([a-z])\1{2,}", r"\1", ascii_query)
+    effective_query = query_text
+    if intent == "technical_support" and any(
+        kw in collapsed_ascii for kw in ("lag", "hinh bi dung", "dung hinh", "giat", "tai cham")
+    ) and "e103" not in ascii_query and "v502" not in ascii_query:
+        effective_query = f"{query_text} video tai cham"
+    query_tokens = set(tokenize(effective_query, include_ascii=True))
     meaningful_tokens = {tok for tok in query_tokens if tok not in _BM25_STOPWORDS and len(tok) > 1}
     if not meaningful_tokens:
         return []
     n_docs = len(rows)
-    ascii_query = strip_accents(query_text)
     requested_tiers = [
         t for t in ("free", "cine", "plus", "premium", "vip", "tieu chuan")
         if re.search(rf"(?<!\w){t}(?!\w)", ascii_query)

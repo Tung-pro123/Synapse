@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Any
 
 from .context import ResolvedContext
 from .embeddings import OllamaEmbeddingClient
 from .kb import KnowledgeBase, hybrid_rank_cached
-from .text_utils import format_vn_datetime, parse_iso_datetime
+from .text_utils import format_vn_datetime, parse_iso_datetime, strip_accents
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
 SHORT_CIRCUIT_INTENTS = {
@@ -177,16 +178,16 @@ def retrieve(
     if ctx.is_brand_account or ctx.needs_clarification or ctx.intent in SHORT_CIRCUIT_INTENTS:
         return RetrievalResult(valid_sources=[], excluded_sources=excluded, policies=policies)
 
+    if ctx.intent == "spoiler":
+        return RetrievalResult(valid_sources=[p for p in policies if p["source_id"] == "POL005"],
+                               excluded_sources=excluded, policies=policies)
+
     valid_sources: list[dict[str, Any]] = []
 
     # 1. Structured Schedule Lookup when schedule intent or film+episode resolved
     sched_valid: list[dict[str, Any]] = []
     sched_excluded: list[ExcludedSource] = []
-    if ctx.intent == "schedule" or (
-        ctx.intent not in {"feedback_positive", "off_topic"}
-        and ctx.film_id is not None
-        and ctx.episode_number is not None
-    ):
+    if ctx.intent == "schedule":
         sched_valid, sched_excluded = _retrieve_schedules(ctx, kb)
         valid_sources.extend(sched_valid)
         excluded.extend(sched_excluded)
@@ -200,9 +201,13 @@ def retrieve(
         and not sched_valid
         and not sched_excluded
     )
-    if (ctx.intent == "film_info" or is_movie_without_schedule or ctx.intent == "feedback_positive") and ctx.film_id:
+    if (ctx.intent in {"film_info", "film_runtime", "feedback_positive"} or is_movie_without_schedule) and ctx.film_id:
         for row in kb.get_catalog_knowledge(ctx.film_id):
             if row.get("topic") == "film_information":
+                if ctx.intent == "film_runtime" and not re.search(
+                    r"\bthoi luong\s*:\s*\d+\s*phut\b", strip_accents(str(row.get("content") or ""))
+                ):
+                    continue
                 ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
                 if ok:
                     enriched = dict(row)
@@ -249,7 +254,7 @@ def retrieve(
                 )
 
     # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
-    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "feedback_positive", "off_topic"}) or ctx.intent in {
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "film_runtime", "feedback_positive", "off_topic"}) or ctx.intent in {
         "pricing", "promo", "technical_support", "qa", "general",
     }:
         rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()

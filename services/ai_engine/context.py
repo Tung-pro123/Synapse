@@ -74,6 +74,7 @@ class ConversationTurn:
     episode_number: int | None = None
     intent: str | None = None
     answer: str | None = None
+    user_id: str | None = None
 
 
 @dataclass
@@ -237,8 +238,12 @@ def _detect_intent(
     has_episode: bool,
     source_topic: object = None,
     is_spam: bool = False,
+    film_title: str | None = None,
 ) -> str:
     ascii_text = strip_accents(text)
+    if film_title:
+        title = re.escape(strip_accents(film_title))
+        ascii_text = re.sub(rf"(?<!\w){title}(?!\w)", " ", ascii_text)
     topic_norm = str(source_topic or "").strip().casefold()
     if is_spam or topic_norm == "spam" or any(kw in ascii_text for kw in (
         "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv",
@@ -263,6 +268,13 @@ def _detect_intent(
         "loi thanh toan", "boi thuong", "hoan lai", "mua nham goi",
     )):
         return "refund_complaint"
+    if topic_norm == "complaint" or any(kw in ascii_text for kw in (
+        "that vong", "buc minh", "sao chang ai tra loi", "chang ai tra loi",
+        "khong ai tra loi", "doi mai khong thay",
+    )):
+        return "complaint"
+    if topic_norm == "content_request":
+        return "content_request"
     if topic_norm in {"promo", "promotion"} or any(kw in ascii_text for kw in (
         "thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam",
     )) or re.search(r"\b(?:thu\s+ma|nhap\s+ma|ma\s+do|ma\s+nay)\b", ascii_text) or (
@@ -274,22 +286,29 @@ def _detect_intent(
         "giat lag", "quen mat khau", "bi loi",
     )):
         return "technical_support"
+    if topic_norm == "spoiler" or any(
+        cue in ascii_text for cue in ("dung spoil", "dung ke het", "dung tiet lo", "khong tiet lo doan ket")
+    ):
+        return "spoiler"
+    if any(cue in ascii_text for cue in ("dai bao lau", "dai bao nhieu", "thoi luong", "bao nhieu phut", "may phut")):
+        return "film_runtime"
+    if "?" not in ascii_text and not any(
+        cue in ascii_text for cue in ("lam sao", "cho hoi", "huong dan", "bao nhieu", "khong duoc")
+    ) and any(cue in ascii_text for cue in ("de dung qua", "dung rat de", "de thao tac")):
+        return "feedback_positive"
     if any(kw in ascii_text for kw in (
         "goi free", "goi cine", "goi plus", "goi premium", "goi vip", "goi tieu chuan",
         "nang goi", "nang cap goi", "nang tu", "len plus", "len premium", "len cine", "chuyen goi",
-        "gia goi", "gia niem yet", "bao nhieu tien", "cuoc", "phi ", "bang gia",
+        "gia goi", "gia niem yet", "bao nhieu tien", "goi cuoc", "tien cuoc", "phi ", "bang gia",
         "dang ky goi", "gia han", "thanh toan",
     )):
         return "pricing"
     if (
-        topic_norm == "content_request"
-        or (
-            not has_episode
+        not has_episode
             and any(kw in ascii_text for kw in (
                 "bo sung phu de", "them phu de", "phu de tieng nhat", "phu de anh", "phu de tieng anh",
                 "cho them phim", "them phim tai lieu", "lam them phim", "phan 2", "phan hai", "season 2",
             ))
-        )
     ):
         return "content_request"
     if has_film and not has_episode and any(kw in ascii_text for kw in (
@@ -319,14 +338,9 @@ def _detect_intent(
         "pho bien nhat", "xep hang", "bang xep hang", "trending", "quan tam nhat", "noi bat nhat",
     )):
         return "out_of_scope_ranking"
-    if topic_norm == "complaint" or any(kw in ascii_text for kw in (
-        "that vong", "buc minh", "sao chang ai tra loi", "chang ai tra loi",
-        "khong ai tra loi", "doi mai khong thay",
-    )):
-        return "complaint"
     if topic_norm != "feedback" and is_explicit_off_topic(text):
         return "off_topic"
-    if topic_norm in {"spoiler", "general_question", "qa"} or any(kw in ascii_text for kw in (
+    if topic_norm in {"general_question", "qa"} or any(kw in ascii_text for kw in (
         "offline", "tai phim", "ngoai tuyen", "phu de", "thuyet minh", "thiet bi",
         "4k", "kenh ho tro", "gio ho tro", "lien he ho tro", "ho tro ky thuat",
         "ho tro khach hang", "trung tam ho tro", "ho tro thiet bi", "ho tro 4k",
@@ -482,6 +496,7 @@ def resolve_context(
             "intent": t.intent,
         }
         for t in memory.get_turns(conversation_id)
+        if not user_id or t.user_id == str(user_id) or t.message_id == parent_message_id
     ]
     external_turns = _parse_external_history(_field("conversation_history"), kb)
     combined_history = []
@@ -503,6 +518,11 @@ def resolve_context(
                 unregistered_film_code = m_code.group(1).upper()
 
     ascii_content = strip_accents(content)
+    vague_reference = bool(re.fullmatch(
+        r"(?:vay\s+)?(?:con\s+)?(?:cai|viec|phan)\s+(?:kia|do|ay)\s+"
+        r"(?:thi\s+)?(?:(?:the|nhu the)\s+nao|sao)(?:\s+(?:a|nhi|vay))?[?!. ]*",
+        ascii_content,
+    ))
     has_coref = any(cue in ascii_content for cue in COREFERENCE_TOKENS)
     has_ep_coref = any(cue in ascii_content for cue in EPISODE_COREFERENCE_TOKENS)
     is_next_ep = any(cue in ascii_content for cue in NEXT_EP_TOKENS)
@@ -553,6 +573,7 @@ def resolve_context(
         has_episode=episode_number is not None,
         source_topic=raw_topic,
         is_spam=bool(_field("spam") is True),
+        film_title=film_title,
     )
     sentiment = _infer_sentiment(raw_sentiment, content, intent)
     topic_norm = str(raw_topic or "").strip().lower()
@@ -626,7 +647,13 @@ def resolve_context(
         (is_next_ep or is_prev_ep) and not is_movie_film and not (is_next_ep and has_series_scheds)
     )
 
-    if unregistered_film_code is not None:
+    if vague_reference:
+        needs_clarification = True
+        ambiguity_reason = "missing_referent"
+    elif intent == "film_runtime" and not film_id:
+        needs_clarification = True
+        ambiguity_reason = "missing_film"
+    elif unregistered_film_code is not None:
         needs_clarification = False
     elif conflicting_history:
         needs_clarification = True
