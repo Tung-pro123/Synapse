@@ -67,6 +67,9 @@ def _source_evidence_corpus(source: dict[str, Any]) -> str:
     if source.get("air_time"):
         parts.append(format_vn_datetime(source["air_time"]))
         parts.append(str(source["air_time"]))
+    if source.get("release_at"):
+        parts.append(format_vn_datetime(source["release_at"]))
+        parts.append(str(source["release_at"]))
     if source.get("episode_number") is not None:
         parts.append(f"tập {source['episode_number']}")
     return strip_accents(" ".join(parts))

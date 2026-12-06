@@ -79,6 +79,13 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
         return _clip_reply(f"Lịch phát sóng phim {film_name} trên LumaPlay: " + "; ".join(parts) + ".")
 
     if table == "knowledge":
+        if first.get("content_type") == "movie" and ctx.intent == "schedule":
+            rel = format_vn_datetime(first.get("release_at")) if first.get("release_at") else None
+            film_name = ctx.film_title or str(first.get("title") or "Phim").removeprefix("Phim: ").strip()
+            body = str(first.get("content") or "").strip()
+            if rel:
+                return _clip_reply(f"{film_name} là phim lẻ (không chia tập), phát hành từ {rel} trên LumaPlay. {body}")
+            return _clip_reply(f"{film_name} là phim lẻ (không chia tập). {body}")
         rendered = []
         for s in used_sources:
             title = str(s.get("title") or "").strip()
@@ -107,21 +114,30 @@ def _build_llm_prompts(
         "2. Trả lời ngắn gọn (1-3 câu, TỐI ĐA 350 ký tự), lịch sự, tuân thủ Brand_Policy.\n"
         "3. Tuyệt đối KHÔNG yêu cầu người dùng cung cấp OTP, mật khẩu hay số thẻ trong bình luận công khai.\n"
         "4. Chỉ liệt kê vào mảng 'citations' đúng source_id của bản ghi bạn thực sự dùng trong câu trả lời.\n"
-        "5. Trả về JSON đúng schema: "
+        "5. Nếu content_type là phim lẻ ('movie'), phải nêu rõ đây là phim lẻ không chia tập / không có tập mới hằng tuần; so sánh air_time_vn/release_at_vn với as_of_time để dùng đúng thì quá khứ ('đã phát hành') hay tương lai ('dự kiến chiếu'), tuyệt đối không biến ngày tháng thành số tập hay thứ trong tuần.\n"
+        "6. Trả về JSON đúng schema: "
         '{"answer": string, "citations": [string], "confidence": number, "recommended_action": "auto_reply"|"clarify"|"handoff"}.'
     )
     user_payload = {
         "question": mask_pii(ctx.rewritten_query),
-        "as_of_time": ctx.effective_query_time.isoformat(),
+        "as_of_time": format_vn_datetime(ctx.effective_query_time),
         "brand_policies": [{"source_id": p["source_id"], "rule": p.get("rule")} for p in policies],
         "valid_evidence": [
             {
                 "source_id": s["source_id"],
                 "source_table": s["source_table"],
                 "air_time_vn": format_vn_datetime(s.get("air_time")) if s.get("air_time") else None,
+                "release_at_vn": format_vn_datetime(s.get("release_at")) if s.get("release_at") else None,
+                "content_type": (
+                    "movie (phim lẻ, không chia tập)" if s.get("content_type") == "movie" else s.get("content_type")
+                ),
                 "episode_number": s.get("episode_number"),
                 "channel": s.get("channel"),
-                "note": s.get("note"),
+                "note": (
+                    f"Phim lẻ đã/sẽ phát hành trọn bộ từ {format_vn_datetime(s['release_at'])}, không có lịch tập mới."
+                    if s.get("content_type") == "movie" and s.get("release_at") and not s.get("note")
+                    else s.get("note")
+                ),
                 "title": s.get("title"),
                 "content": s.get("content") or s.get("answer"),
             }
@@ -237,6 +253,11 @@ def generate_draft(
             msg = (
                 "Tại thời điểm bạn hỏi, LumaPlay chưa có thông tin công bố chính thức cho nội dung này. "
                 "Mình xin phép chuyển nhân viên hỗ trợ phản hồi thêm cho bạn nhé."
+            )
+        elif ctx.intent == "schedule" and ctx.film_title:
+            msg = (
+                f"Hiện phim {ctx.film_title} chưa có lịch phát sóng chính thức tại thời điểm này. "
+                "Mình xin phép chuyển yêu cầu sang nhân viên hỗ trợ kiểm tra thêm cho bạn."
             )
         else:
             msg = (

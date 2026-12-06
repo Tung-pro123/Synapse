@@ -168,13 +168,23 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
     valid_sources: list[dict[str, Any]] = []
 
     # 1. Structured Schedule Lookup when schedule intent or film+episode resolved
+    sched_valid: list[dict[str, Any]] = []
+    sched_excluded: list[ExcludedSource] = []
     if ctx.intent == "schedule" or (ctx.film_id is not None and ctx.episode_number is not None):
         sched_valid, sched_excluded = _retrieve_schedules(ctx, kb)
         valid_sources.extend(sched_valid)
         excluded.extend(sched_excluded)
 
-    # 2. Film Information Lookup (catalog/film_information)
-    if ctx.intent == "film_info" and ctx.film_id:
+    # 2. Film Information Lookup (also when single movie has no Schedule_History rows and was asked generally)
+    film_rec = kb.get_record(ctx.film_id) if ctx.film_id else None
+    is_movie_without_schedule = (
+        ctx.intent == "schedule"
+        and ctx.episode_number is None
+        and bool(film_rec and str(film_rec.get("content_type") or "").lower() == "movie")
+        and not sched_valid
+        and not sched_excluded
+    )
+    if (ctx.intent == "film_info" or is_movie_without_schedule) and ctx.film_id:
         for row in kb.get_catalog_knowledge(ctx.film_id):
             if row.get("topic") == "film_information":
                 ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
@@ -182,6 +192,9 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
                     enriched = dict(row)
                     enriched["_score"] = 9.0
                     enriched["_summary"] = row.get("title") or "Thông tin phim"
+                    if is_movie_without_schedule and film_rec is not None:
+                        enriched["content_type"] = film_rec.get("content_type")
+                        enriched["release_at"] = film_rec.get("release_at")
                     valid_sources.append(enriched)
                 else:
                     excluded.append(

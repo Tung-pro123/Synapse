@@ -151,6 +151,11 @@ def main():
     parser.add_argument("--llm-model", default=None, help="LLM model name (e.g. qwen3:8b)")
     parser.add_argument("--llm-base-url", default=None, help="Base URL (e.g. http://localhost:11434)")
     parser.add_argument("--llm-timeout", type=float, default=None, help="LLM HTTP timeout in seconds")
+    parser.add_argument(
+        "--no-local-fallback",
+        action="store_true",
+        help="Disable local Ollama fallback so bulk stream processing never blocks interactive queries",
+    )
     args = parser.parse_args()
     kb = KnowledgeBase.load_default(args.kb)
     llm_client = RotatingLLMClient(
@@ -159,6 +164,7 @@ def main():
         base_url=args.llm_base_url,
         dashboard_db=args.db,
         timeout=args.llm_timeout,
+        fallback_base_url="" if args.no_local_fallback else None,
     )
     engine = LumaResponseEngine(kb=kb, llm_client=llm_client, db_path=args.db)
     receiver = TrackReceiver(args.db, args.url, engine=engine,

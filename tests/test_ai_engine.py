@@ -765,6 +765,70 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
                 self.assertEqual(res["escalation_reason"], "no_valid_source")
                 self.assertLess(res["confidence"], 0.5)
 
+    def test_film_id_general_schedule_movie_fallback_and_intents(self) -> None:
+        # Movie FILM401 ("phim này khi nào chiếu") resolves release_at + KB2684 instead of asking for film/episode
+        r_m401 = self.engine.process_envelope({
+            "message_id": "m-401",
+            "film_id": "FILM401",
+            "text": "phim này khi nào chiếu",
+            "timestamp": "2026-10-01T09:08:12+07:00",
+        })
+        self.assertEqual(r_m401["action"], "reply")
+        self.assertEqual(r_m401["rag_sources"], ["KB2684"])
+        self.assertIn("phim lẻ", r_m401["reply_text"].lower())
+        self.assertIn("04/09/2026", r_m401["reply_text"])
+        self.assertTrue(r_m401["guardrail_passed"])
+
+        # Movie FILM032 ("Cho mình hỏi tập mới ra thứ mấy ạ?") resolves KB0057 cleanly
+        r_m032 = self.engine.process_envelope({
+            "message_id": "m-032",
+            "film_id": "FILM032",
+            "text": "Cho mình hỏi tập mới ra thứ mấy ạ?",
+            "timestamp": "2026-10-22T12:29:00+07:00",
+        })
+        self.assertEqual(r_m032["action"], "reply")
+        self.assertEqual(r_m032["rag_sources"], ["KB0057"])
+        self.assertIn("phim lẻ", r_m032["reply_text"].lower())
+        self.assertTrue(r_m032["guardrail_passed"])
+
+        # Series FILM001 ("phim này khi nào chiếu") resolves Schedule_History without asking clarify
+        r_s001 = self.engine.process_envelope({
+            "message_id": "m-001",
+            "film_id": "FILM001",
+            "text": "phim này khi nào chiếu",
+            "timestamp": "2026-09-28T16:15:32+07:00",
+        })
+        self.assertEqual(r_s001["action"], "reply")
+        self.assertIn("SCH0001", r_s001["rag_sources"])
+        self.assertTrue(r_s001["guardrail_passed"])
+
+        # Film package tier question ("Gói thấp nhất mở được Người thợ Cửa Lạch là gói gì ạ?") -> KB2474 PLUS
+        r_tier = self.engine.process_envelope({
+            "message_id": "m-371",
+            "film_id": "FILM371",
+            "text": "Gói thấp nhất mở được Người thợ Cửa Lạch là gói gì ạ?",
+            "timestamp": "2026-09-26T19:36:53+07:00",
+        })
+        self.assertEqual(r_tier["action"], "reply")
+        self.assertEqual(r_tier["rag_sources"], ["KB2474"])
+        self.assertIn("PLUS", r_tier["reply_text"])
+
+        # Analyzed BTC spam=True flag -> ignore immediately
+        r_spam_flag = self.engine.process_envelope({
+            "type": "event",
+            "payload": {
+                "message_id": "m-spam-flag",
+                "film_id": "FILM011",
+                "content": "nhan qua nhan qua nhan qua",
+                "topic": "spam",
+                "spam": True,
+                "pipeline_stage": "ANALYZED_ONLY",
+                "created_at": "2026-10-16T18:27:40+07:00",
+            },
+        })
+        self.assertEqual(r_spam_flag["action"], "ignore")
+        self.assertEqual(r_spam_flag["reply_text"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

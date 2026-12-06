@@ -41,6 +41,16 @@ COREFERENCE_TOKENS = (
     "cai kia",
     "phan do",
 )
+EPISODE_COREFERENCE_TOKENS = (
+    "tap do",
+    "tap nay",
+    "tap kia",
+    "tap ay",
+    "con tap do",
+    "vay tap do",
+    "cai kia",
+    "phan do",
+)
 NEXT_EP_TOKENS = ("tap sau", "tap tiep theo", "tap ke tiep", "tap ke")
 PREV_EP_TOKENS = ("tap truoc", "tap vua roi")
 
@@ -214,22 +224,30 @@ def _extract_mentioned_time(text: str, as_of_time: datetime) -> datetime | None:
     return candidate
 
 
-def _detect_intent(text: str, has_film: bool, has_episode: bool, source_topic: object = None) -> str:
+def _detect_intent(
+    text: str,
+    has_film: bool,
+    has_episode: bool,
+    source_topic: object = None,
+    is_spam: bool = False,
+) -> str:
     ascii_text = strip_accents(text)
-    if any(kw in ascii_text for kw in (
+    topic_norm = str(source_topic or "").strip().casefold()
+    if is_spam or topic_norm == "spam" or any(kw in ascii_text for kw in (
         "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua"
     )):
         return "spam"
-    if any(kw in ascii_text for kw in (
-        "ban quyen", "vi pham ban quyen", "phap ly", "luat su", "dmca", "copyright", "kien tung"
+    if topic_norm == "legal" or any(kw in ascii_text for kw in (
+        "ban quyen", "vi pham ban quyen", "phap ly", "luat su", "dmca", "copyright", "kien tung",
+        "quyen chieu", "xin phep chieu", "hoi truong", "su dung clip trai phep",
     )):
         return "legal"
-    if any(kw in ascii_text for kw in (
+    if topic_norm == "security" or any(kw in ascii_text for kw in (
         "bi hack", "chiem tai khoan", "account takeover", "lo mat khau", "lo thong tin",
         "khoa tai khoan", "truy cap trai phep", "ma otp", "gui otp", "so the", "mat khau ngan hang",
     )):
         return "security"
-    if str(source_topic or "").strip().casefold() == "refund" or any(kw in ascii_text for kw in (
+    if topic_norm in {"refund", "payment"} or any(kw in ascii_text for kw in (
         "hoan tien", "khieu nai", "bi tru tien", "tru tien nhung", "mat tien",
         "loi thanh toan", "boi thuong", "hoan lai", "mua nham goi",
     )):
@@ -249,6 +267,12 @@ def _detect_intent(text: str, has_film: bool, has_episode: bool, source_topic: o
         "dang ky goi", "gia han", "thanh toan",
     )):
         return "pricing"
+    if has_film and not has_episode and any(kw in ascii_text for kw in (
+        "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut",
+        "goi nao", "can goi", "goi thap nhat", "goi toi thieu", "goi gi",
+        "mo duoc", "bao nhieu phut", "phim le", "phim bo", "quoc gia", "do tuoi",
+    )) and not any(kw in ascii_text for kw in ("lich", "chieu", "phat song", "may gio", "khi nao", "bao gio")):
+        return "film_info"
     if any(kw in ascii_text for kw in (
         "lich", "chieu", "phat song", "may gio", "ngay nao", "khi nao", "bao gio", "tap ", "ep "
     )):
@@ -257,6 +281,10 @@ def _detect_intent(text: str, has_film: bool, has_episode: bool, source_topic: o
         "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut", "goi nao", "can goi"
     )):
         return "film_info"
+    if topic_norm in {"complaint", "feedback", "other"} or any(kw in ascii_text for kw in (
+        "that vong", "buc minh", "lien he ho tro",
+    )):
+        return "general"
     if has_film or has_episode:
         return "schedule"
     if any(kw in ascii_text for kw in (
@@ -424,6 +452,7 @@ def resolve_context(
 
     ascii_content = strip_accents(content)
     has_coref = any(cue in ascii_content for cue in COREFERENCE_TOKENS)
+    has_ep_coref = any(cue in ascii_content for cue in EPISODE_COREFERENCE_TOKENS)
     is_next_ep = any(cue in ascii_content for cue in NEXT_EP_TOKENS)
     is_prev_ep = any(cue in ascii_content for cue in PREV_EP_TOKENS)
 
@@ -464,8 +493,13 @@ def resolve_context(
             episode_number = int(last_ep["episode_number"])
             used_history = True
 
-    intent = _detect_intent(content, has_film=bool(film_id), has_episode=episode_number is not None,
-                            source_topic=_field("topic"))
+    intent = _detect_intent(
+        content,
+        has_film=bool(film_id),
+        has_episode=episode_number is not None,
+        source_topic=_field("topic"),
+        is_spam=bool(_field("spam") is True),
+    )
     sentiment = _infer_sentiment(_field("sentiment"), content, intent)
     is_brand_account = kb.is_brand_account(user_id)
 
@@ -507,12 +541,19 @@ def resolve_context(
     ambiguity_reason = None
     candidate_films: list[dict[str, Any]] = []
 
+    film_rec_for_ctx = kb.get_record(film_id) if film_id else None
+    is_movie_film = bool(film_rec_for_ctx and str(film_rec_for_ctx.get("content_type") or "").lower() == "movie")
+    has_series_scheds = bool(film_id and not is_movie_film and kb.get_schedules(film_id=film_id))
+    needs_ep_clarify = has_ep_coref or (
+        (is_next_ep or is_prev_ep) and not is_movie_film and not (is_next_ep and has_series_scheds)
+    )
+
     if unregistered_film_code is not None:
         needs_clarification = False
     elif conflicting_history:
         needs_clarification = True
         ambiguity_reason = "ambiguous_episode_reference"
-    elif (has_coref or is_next_ep or is_prev_ep) and episode_number is None and intent == "schedule":
+    elif needs_ep_clarify and episode_number is None and intent == "schedule":
         needs_clarification = True
         ambiguity_reason = "missing_episode_reference"
     elif intent == "schedule" and episode_number is not None and film_id is None:
