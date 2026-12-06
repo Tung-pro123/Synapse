@@ -1,0 +1,201 @@
+{
+  "films": [
+    {
+      "film_id": "FILM-01",
+      "title": "Ánh Sáng Cuối Mùa",
+      "aliases": ["ASCM", "Ánh Sáng", "Anh Sang Cuoi Mua", "film-01"],
+      "genre": "Tâm lý - Chính kịch",
+      "status": "active",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null
+    },
+    {
+      "film_id": "FILM-02",
+      "title": "Đêm Không Ngủ",
+      "aliases": ["DKN", "ĐKN", "Dem Khong Ngu", "film-02"],
+      "genre": "Hành động - Trinh thám",
+      "status": "active",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null
+    }
+  ],
+  "episodes": [
+    {
+      "episode_id": "EP-01-04",
+      "film_id": "FILM-01",
+      "episode_number": 4,
+      "title": "Tập 4: Ngã rẽ",
+      "status": "active"
+    },
+    {
+      "episode_id": "EP-01-05",
+      "film_id": "FILM-01",
+      "episode_number": 5,
+      "title": "Tập 5: Điểm tựa",
+      "status": "active"
+    },
+    {
+      "episode_id": "EP-01-06",
+      "film_id": "FILM-01",
+      "episode_number": 6,
+      "title": "Tập 6: Hồi kết",
+      "status": "pending_schedule"
+    },
+    {
+      "episode_id": "EP-02-01",
+      "film_id": "FILM-02",
+      "episode_number": 1,
+      "title": "Tập 1: Mở màn",
+      "status": "active"
+    },
+    {
+      "episode_id": "EP-02-05",
+      "film_id": "FILM-02",
+      "episode_number": 5,
+      "title": "Tập 5: Bóng tối",
+      "status": "active"
+    }
+  ],
+  "schedule_history": [
+    {
+      "schedule_id": "SCH-01-05-V1",
+      "film_id": "FILM-01",
+      "episode_id": "EP-01-05",
+      "episode_number": 5,
+      "air_time": "2026-12-06T20:00:00+07:00",
+      "announced_at": "2026-12-06T08:00:00+07:00",
+      "effective_from": "2026-12-06T08:00:00+07:00",
+      "effective_to": "2026-12-06T10:00:00+07:00",
+      "channel": "LumaPlay App & Web",
+      "status": "active",
+      "note": "Lịch phát sóng ban đầu"
+    },
+    {
+      "schedule_id": "SCH-01-05-V2",
+      "film_id": "FILM-01",
+      "episode_id": "EP-01-05",
+      "episode_number": 5,
+      "air_time": "2026-12-06T21:00:00+07:00",
+      "announced_at": "2026-12-06T10:00:00+07:00",
+      "effective_from": "2026-12-06T10:00:00+07:00",
+      "effective_to": null,
+      "channel": "LumaPlay App & Web",
+      "status": "active",
+      "note": "Dời lịch phát sóng sang 21:00 do bảo trì hệ thống"
+    },
+    {
+      "schedule_id": "SCH-01-04-V1",
+      "film_id": "FILM-01",
+      "episode_id": "EP-01-04",
+      "episode_number": 4,
+      "air_time": "2026-12-05T20:00:00+07:00",
+      "announced_at": "2026-12-04T09:00:00+07:00",
+      "effective_from": "2026-12-04T09:00:00+07:00",
+      "effective_to": null,
+      "channel": "LumaPlay App & Web",
+      "status": "active",
+      "note": "Đã phát sóng"
+    },
+    {
+      "schedule_id": "SCH-02-05-V1",
+      "film_id": "FILM-02",
+      "episode_id": "EP-02-05",
+      "episode_number": 5,
+      "air_time": "2026-12-07T19:30:00+07:00",
+      "announced_at": "2026-12-05T12:00:00+07:00",
+      "effective_from": "2026-12-05T12:00:00+07:00",
+      "effective_to": null,
+      "channel": "LumaPlay App & Web",
+      "status": "active",
+      "note": "Lịch phát sóng chính thức"
+    },
+    {
+      "schedule_id": "SCH-01-06-OLD",
+      "film_id": "FILM-01",
+      "episode_id": "EP-01-06",
+      "episode_number": 6,
+      "air_time": "2026-12-08T20:00:00+07:00",
+      "announced_at": "2026-12-01T09:00:00+07:00",
+      "effective_from": "2026-12-01T09:00:00+07:00",
+      "effective_to": "2026-12-05T18:00:00+07:00",
+      "status": "cancelled",
+      "note": "Tạm hoãn chờ lịch mới"
+    }
+  ],
+  "knowledge": [
+    {
+      "knowledge_id": "KB-PRICE-VIP-OLD",
+      "topic": "pricing",
+      "title": "Bảng giá gói LumaPlay VIP (cũ)",
+      "content": "Gói LumaPlay VIP giá cũ 79.000đ/tháng, áp dụng trước ngày 01/12/2026.",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": "2026-11-30T23:59:59+07:00",
+      "status": "expired"
+    },
+    {
+      "knowledge_id": "KB-PRICE-VIP-2026",
+      "topic": "pricing",
+      "title": "Bảng giá gói LumaPlay VIP",
+      "content": "Gói LumaPlay VIP giá 99.000đ/tháng, hỗ trợ xem không quảng cáo, chất lượng 4K và tối đa 2 thiết bị cùng lúc.",
+      "effective_from": "2026-12-01T00:00:00+07:00",
+      "effective_to": "2027-01-01T00:00:00+07:00",
+      "status": "active"
+    },
+    {
+      "knowledge_id": "KB-PRICE-BASIC-2026",
+      "topic": "pricing",
+      "title": "Bảng giá gói LumaPlay Tiêu Chuẩn",
+      "content": "Gói LumaPlay Tiêu Chuẩn giá 49.000đ/tháng, chất lượng Full HD và xem trên 1 thiết bị.",
+      "effective_from": "2026-12-01T00:00:00+07:00",
+      "effective_to": "2027-01-01T00:00:00+07:00",
+      "status": "active"
+    },
+    {
+      "knowledge_id": "KB-PROMO-BF-EXPIRED",
+      "topic": "promo",
+      "title": "Ưu đãi Black Friday LumaPlay",
+      "content": "Chương trình khuyến mãi Black Friday giảm 50% gói LumaPlay VIP đã kết thúc ngày 01/12/2026.",
+      "effective_from": "2026-11-20T00:00:00+07:00",
+      "effective_to": "2026-12-01T23:59:59+07:00",
+      "status": "expired"
+    }
+  ],
+  "qa": [
+    {
+      "qa_id": "QA-OFFLINE-01",
+      "topic": "feature",
+      "question": "Có thể tải phim xem offline trên LumaPlay không?",
+      "answer": "Tính năng tải phim xem offline áp dụng cho gói LumaPlay VIP trên ứng dụng di động iOS và Android.",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null,
+      "status": "active"
+    },
+    {
+      "qa_id": "QA-SUBTITLE-01",
+      "topic": "feature",
+      "question": "Phim trên LumaPlay có phụ đề tiếng Việt hoặc thuyết minh không?",
+      "answer": "Các phim phát hành chính thức trên LumaPlay đều có phụ đề tiếng Việt, một số tựa phim nổi bật có thêm tùy chọn thuyết minh.",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null,
+      "status": "active"
+    }
+  ],
+  "brand_policy": [
+    {
+      "policy_id": "POL-TONE-01",
+      "title": "Giọng điệu phản hồi LumaPlay",
+      "rule": "Giọng điệu thân thiện, chuyên nghiệp, xưng 'LumaPlay' hoặc 'mình', trả lời ngắn gọn đúng trọng tâm (tối đa 2-3 câu), chỉ nêu sự kiện có căn cứ.",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null,
+      "status": "active"
+    },
+    {
+      "policy_id": "POL-ABSTAIN-01",
+      "title": "Quy tắc từ chối và chuyển hỗ trợ",
+      "rule": "Không bịa đặt khi thiếu nguồn hoặc nguồn đã hết hiệu lực. Nếu thiếu tên phim/số tập hoặc mơ hồ thì hỏi làm rõ (clarify). Nếu nguồn hết hạn, lịch chưa công bố, hoặc khiếu nại/hoàn tiền thì chuyển nhân viên hỗ trợ (handoff).",
+      "effective_from": "2026-01-01T00:00:00+07:00",
+      "effective_to": null,
+      "status": "active"
+    }
+  ]
+}
