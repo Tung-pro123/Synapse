@@ -11,7 +11,7 @@ from .context import ResolvedContext
 from .kb import KnowledgeBase
 from .llm_client import RotatingLLMClient
 from .retriever import RetrievalResult
-from .text_utils import format_vn_datetime, mask_pii, strip_accents
+from .text_utils import format_vn_datetime, mask_pii, parse_iso_datetime, strip_accents
 
 MAX_PUBLIC_REPLY_CHARS = 350
 
@@ -42,13 +42,88 @@ def _clip_reply(text: str, limit: int = MAX_PUBLIC_REPLY_CHARS) -> str:
     return cut.strip() + "…"
 
 
+_LATEST_EP_RE = re.compile(
+    r"\b(?:tap\s+(?:nao\s+)?(?:moi|gan)\s+(?:nhat|ra|day)|moi\s+nhat|gan\s+nhat|vua\s+ra|moi\s+ra|sap\s+ra|toi\s+tap\s+may|den\s+tap\s+may)\b"
+)
+_CHANNEL_ASK_RE = re.compile(r"\b(?:kenh\s+nao|nen\s+tang\s+nao|xem\s+o\s+dau|phat\s+o\s+dau|chieu\s+o\s+dau)\b")
+
+
+def _is_latest_episode_ask(ctx: ResolvedContext) -> bool:
+    return bool(_LATEST_EP_RE.search(strip_accents(ctx.rewritten_query)))
+
+
+def _asks_channel(ctx: ResolvedContext) -> bool:
+    return bool(_CHANNEL_ASK_RE.search(strip_accents(ctx.rewritten_query)))
+
+
+def _asks_schedule_or_latest_or_channel(ctx: ResolvedContext) -> bool:
+    ascii_q = strip_accents(ctx.rewritten_query)
+    return bool(
+        ctx.intent == "schedule"
+        or _LATEST_EP_RE.search(ascii_q)
+        or _CHANNEL_ASK_RE.search(ascii_q)
+        or re.search(r"\b(?:lich\s+chieu|phat\s+song|may\s+gio|khi\s+nao)\b", ascii_q)
+    )
+
+
 def _select_used_sources(ctx: ResolvedContext, valid_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Select only the minimal sources genuinely needed to answer, avoiding top-k citation bloat."""
     if not valid_sources:
         return []
+    if _is_episode_count_query(ctx):
+        film_info = [s for s in valid_sources if s.get("topic") == "film_information"]
+        if film_info:
+            return film_info[:1]
+
     sched_sources = [s for s in valid_sources if s["source_table"] == "schedule_history"]
-    if sched_sources:
-        return sched_sources[:2] if ctx.episode_number is None else sched_sources[:1]
+    wants_sched = bool(
+        sched_sources
+        and (
+            valid_sources[0]["source_table"] == "schedule_history"
+            or ctx.intent == "schedule"
+            or _is_latest_episode_ask(ctx)
+            or _asks_channel(ctx)
+        )
+    )
+    if wants_sched:
+        if ctx.episode_number is not None:
+            return sched_sources[:1]
+        if _is_latest_episode_ask(ctx):
+            released = []
+            upcoming = []
+            for s in sched_sources:
+                air_dt = parse_iso_datetime(s.get("air_time"))
+                if air_dt is not None and air_dt <= ctx.effective_query_time:
+                    released.append((air_dt, int(s.get("episode_number") or 0), s))
+                else:
+                    upcoming.append((air_dt or ctx.effective_query_time, int(s.get("episode_number") or 0), s))
+            if released:
+                released.sort(key=lambda item: (item[0], item[1], item[2]["source_id"]), reverse=True)
+                chosen = [released[0][2]]
+                if upcoming:
+                    upcoming.sort(key=lambda item: (item[0], item[1], item[2]["source_id"]))
+                    chosen.append(upcoming[0][2])
+                return chosen
+            upcoming.sort(key=lambda item: (item[0], item[1], item[2]["source_id"]))
+            return [upcoming[0][2]]
+        if _asks_channel(ctx):
+            by_channel: list[dict[str, Any]] = []
+            seen_ch: set[str] = set()
+            for s in sorted(sched_sources, key=lambda r: (r.get("episode_number") or 0, r["source_id"]), reverse=True):
+                ch = str(s.get("channel") or "LumaPlay")
+                if ch not in seen_ch:
+                    seen_ch.add(ch)
+                    by_channel.append(s)
+                if len(by_channel) >= 2:
+                    break
+            return by_channel
+        return sorted(sched_sources, key=lambda r: (r.get("episode_number") or 0, r["source_id"]))[:2]
+
+    if ctx.intent == "film_runtime" and valid_sources[0].get("topic") == "release_schedule":
+        rel_scheds = [s for s in valid_sources if s.get("topic") == "release_schedule"]
+        if len(rel_scheds) > 2:
+            return [rel_scheds[0], rel_scheds[-1]]
+        return rel_scheds[:2]
 
     ascii_query = strip_accents(ctx.rewritten_query)
     if ctx.intent == "pricing" and any(kw in ascii_query for kw in ("cac goi", "bang gia", "re nhat", "tat ca", "nhung goi", "nang ", "len ", "chuyen goi")):
@@ -57,6 +132,13 @@ def _select_used_sources(ctx: ResolvedContext, valid_sources: list[dict[str, Any
             return pricing_sources[:2]
 
     return valid_sources[:1]
+
+
+def _is_episode_count_query(ctx: ResolvedContext) -> bool:
+    return bool(
+        ctx.intent == "film_info"
+        and re.search(r"\b(?:co\s+may\s+tap|bao\s+nhieu\s+tap)\b", strip_accents(ctx.raw_content))
+    )
 
 
 def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[str, Any]], kb: KnowledgeBase) -> str:
@@ -76,7 +158,26 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
     if ctx.intent == "spoiler":
         return "Bạn yên tâm, LumaPlay sẽ tránh tiết lộ đoạn kết ở đây nhé. Chúc bạn xem phim vui!"
     if ctx.intent == "film_runtime":
-        duration = re.search(r"\bthoi luong\s*:\s*(\d+)\s*phut\b", strip_accents(first["content"]))
+        if first.get("topic") == "release_schedule":
+            ep_parts: list[str] = []
+            for s in used_sources:
+                ascii_body = strip_accents(str(s.get("content") or ""))
+                dur = re.search(r"\bthoi luong\s*:?\s*(\d+)\s*phut\b", ascii_body)
+                ep_match = re.search(r"\btap\s+(\d+)\b", ascii_body)
+                ep_num = s.get("episode_number") or (int(ep_match.group(1)) if ep_match else None)
+                if dur and ep_num is not None:
+                    ep_parts.append(f"Tập {ep_num}: {dur.group(1)} phút")
+                elif dur:
+                    ep_parts.append(f"{dur.group(1)} phút")
+            film_name = ctx.film_title or str(first.get("title") or "phim").removeprefix("Phim: ").strip()
+            if len(ep_parts) == 1:
+                return _clip_reply(f"{ep_parts[0]} ({film_name}).")
+            if ep_parts:
+                return _clip_reply(f"Thời lượng các tập đã công bố của {film_name}: {'; '.join(ep_parts)}.")
+        duration = re.search(
+            r"\bthoi luong\s*:?\s*(\d+)\s*phut\b",
+            strip_accents(str(first.get("content") or first.get("answer") or "")),
+        )
         return f"Phim {ctx.film_title} dài {duration.group(1)} phút." if duration else ""
     if ctx.intent == "off_topic":
         return _clip_reply(
@@ -85,9 +186,32 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
         )
 
     if table == "schedule_history":
+        film = kb.find_film(film_id=first.get("film_id"))
+        film_name = (film or {}).get("title") or ctx.film_title or first.get("film_id") or "phim"
+        if _is_latest_episode_ask(ctx):
+            ep_no = first.get("episode_number")
+            air_dt = parse_iso_datetime(first.get("air_time"))
+            air_str = format_vn_datetime(air_dt) if air_dt else ""
+            channel = first.get("channel") or "LumaPlay"
+            ep_title = f" ({first['episode_title']})" if first.get("episode_title") else ""
+            if air_dt is not None and air_dt <= ctx.effective_query_time:
+                msg = f"Tập mới nhất hiện tại của {film_name} là Tập {ep_no}{ep_title}, đã phát sóng lúc {air_str} trên {channel}."
+                if len(used_sources) > 1:
+                    nxt = used_sources[1]
+                    nxt_air = format_vn_datetime(nxt.get("air_time"))
+                    msg += f" Tập tiếp theo (Tập {nxt.get('episode_number')}) dự kiến lúc {nxt_air} trên {nxt.get('channel') or 'LumaPlay'}."
+                return _clip_reply(msg)
+            return _clip_reply(
+                f"Phim {film_name} chưa phát sóng tập nào tại thời điểm này; tập sắp tới là Tập {ep_no}{ep_title} lúc {air_str} trên {channel}."
+            )
+        if _asks_channel(ctx):
+            channels = ", ".join(dict.fromkeys(str(s.get("channel") or "LumaPlay") for s in used_sources))
+            ep_no = first.get("episode_number")
+            air_str = format_vn_datetime(first.get("air_time"))
+            return _clip_reply(
+                f"Phim {film_name} phát sóng trên kênh {channels} của LumaPlay (ví dụ Tập {ep_no} lúc {air_str})."
+            )
         if len(used_sources) == 1:
-            film = kb.find_film(film_id=first.get("film_id"))
-            film_name = (film or {}).get("title") or ctx.film_title or first.get("film_id") or "phim"
             ep_no = first.get("episode_number")
             air_str = format_vn_datetime(first.get("air_time"))
             channel = first.get("channel") or "LumaPlay"
@@ -97,11 +221,10 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
                 base += f" ({note.rstrip('.')}.)"
             return _clip_reply(base)
         parts = [f"Tập {s.get('episode_number')} lúc {format_vn_datetime(s.get('air_time'))}" for s in used_sources]
-        film_name = ctx.film_title or first.get("film_id") or "phim"
         return _clip_reply(f"Lịch phát sóng phim {film_name} trên LumaPlay: " + "; ".join(parts) + ".")
 
     if table == "knowledge":
-        if first.get("content_type") == "movie" and ctx.intent == "schedule":
+        if first.get("content_type") == "movie" and _asks_schedule_or_latest_or_channel(ctx):
             rel = format_vn_datetime(first.get("release_at")) if first.get("release_at") else None
             film_name = ctx.film_title or str(first.get("title") or "Phim").removeprefix("Phim: ").strip()
             body = str(first.get("content") or "").strip()
@@ -109,10 +232,29 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
                 return _clip_reply(f"{film_name} là phim lẻ (không chia tập), phát hành từ {rel} trên LumaPlay. {body}")
             return _clip_reply(f"{film_name} là phim lẻ (không chia tập). {body}")
         rendered = []
+        wants_ep_count = _is_episode_count_query(ctx)
         for s in used_sources:
             title = str(s.get("title") or "").strip()
             content = str(s.get("content") or "").strip()
-            if title and title.lower() not in content.lower() and s.get("topic") in {"subscription", "pricing", "technical_support"}:
+            if wants_ep_count:
+                film_name = ctx.film_title or title.removeprefix("Phim: ").strip() or "Phim"
+                eps = s.get("_valid_episode_numbers") or []
+                if str(s.get("content_type") or "").lower() == "movie" or "phim lẻ" in content.lower():
+                    rendered.append(f"{film_name} là phim lẻ (không chia tập). {content}")
+                elif eps:
+                    rendered.append(
+                        f"Phim {film_name} hiện có {len(eps)} tập đã công bố lịch phát sóng "
+                        f"(Tập {min(eps)}–{max(eps)}) tính đến thời điểm này. {content}"
+                    )
+                else:
+                    rendered.append(content)
+            elif (
+                s.get("topic") == "film_information"
+                and ctx.film_title
+                and ctx.film_title.lower() not in content.lower()
+            ):
+                rendered.append(f"Phim này là {ctx.film_title}. {content}")
+            elif title and title.lower() not in content.lower() and s.get("topic") in {"subscription", "pricing", "technical_support"}:
                 rendered.append(f"{title}: {content}")
             else:
                 rendered.append(content)
@@ -136,9 +278,9 @@ def _build_llm_prompts(
         "2. Trả lời ngắn gọn (1-3 câu, TỐI ĐA 350 ký tự), lịch sự, tuân thủ 'brand_policies'.\n"
         "3. Tuyệt đối KHÔNG yêu cầu người dùng cung cấp OTP, mật khẩu hay số thẻ trong bình luận công khai.\n"
         "4. Chỉ liệt kê vào mảng 'citations' đúng 'source_id' lấy từ 'valid_evidence' mà bạn thực sự dùng (TUYỆT ĐỐI KHÔNG đưa mã POL... hay mã ngoài valid_evidence vào citations).\n"
-        "5. Nếu content_type là phim lẻ ('movie'), phải nêu rõ đây là phim lẻ không chia tập / không có tập mới hằng tuần; so sánh air_time_vn/release_at_vn với as_of_time để dùng đúng thì quá khứ ('đã phát hành') hay tương lai ('dự kiến chiếu'), tuyệt đối không biến ngày tháng thành số tập hay thứ trong tuần.\n"
+        "5. Nếu content_type là phim lẻ ('movie'), phải nêu rõ đây là phim lẻ không chia tập / không có tập mới hằng tuần; so sánh air_time_vn/release_at_vn với as_of_time để dùng đúng thì quá khứ ('đã phát hành') hay tương lai ('dự kiến chiếu'), tuyệt đối không biến ngày tháng thành số tập hay thứ trong tuần. Nếu người hỏi hỏi tập mới nhất của series, nêu tập đã phát sóng/công bố mới nhất có trong valid_evidence.\n"
         "6. Nếu 'valid_evidence' đủ căn cứ trả lời trực tiếp câu hỏi, đặt recommended_action='auto_reply' và confidence từ 0.92 đến 0.98 (>= 0.90 theo AUTO001). "
-        "Nếu thiếu căn cứ hoặc không chắc chắn, đặt recommended_action='handoff' và confidence <= 0.50.\n"
+        "Nếu câu hỏi hỏi về thông tin KHÔNG CÓ trong valid_evidence (ví dụ diễn viên, đạo diễn, phụ đề, thuyết minh, nội dung ngoài KB) hoặc thiếu căn cứ, đặt recommended_action='handoff', citations=[] và confidence <= 0.45.\n"
         "7. Trả về JSON đúng schema: "
         '{"answer": string, "citations": [string], "confidence": number, "recommended_action": "auto_reply"|"clarify"|"handoff"}.'
     )
@@ -156,7 +298,9 @@ def _build_llm_prompts(
                     "movie (phim lẻ, không chia tập)" if s.get("content_type") == "movie" else s.get("content_type")
                 ),
                 "episode_number": s.get("episode_number"),
+                "episode_title": s.get("episode_title"),
                 "channel": s.get("channel"),
+                "released": s.get("_released"),
                 "note": (
                     f"Phim lẻ đã/sẽ phát hành trọn bộ từ {format_vn_datetime(s['release_at'])}, không có lịch tập mới."
                     if s.get("content_type") == "movie" and s.get("release_at") and not s.get("note")
@@ -317,7 +461,7 @@ def generate_draft(
         )
 
     # 5b. Positive viewer feedback & off-topic notice -> grounded polite reply (or abstain if KB0001 invalid)
-    if ctx.intent in {"feedback_positive", "feedback_review", "off_topic", "spoiler", "film_runtime"}:
+    if ctx.intent in {"feedback_positive", "feedback_review", "off_topic", "spoiler", "film_runtime"} or _is_episode_count_query(ctx):
         if retrieval.valid_sources:
             used_sources = _select_used_sources(ctx, retrieval.valid_sources)
             return DraftResponse(

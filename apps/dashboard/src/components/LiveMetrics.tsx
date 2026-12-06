@@ -218,7 +218,27 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
       }
     };
     fetchInitialData();
-    const timer = window.setInterval(refreshWssStatus, 2500);
+    let tick = 0;
+    const fetchStats = async () => {
+      try {
+        const params = buildDateQs();
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const statsRes = await fetch(`${API_BASE_URL}/api/stats${qs}`);
+        if (statsRes.ok) {
+          setStats(await statsRes.json());
+          setStatsLoaded(true);
+        }
+      } catch (err) {
+        console.error('Failed to refresh stats:', err);
+      }
+    };
+    const timer = window.setInterval(() => {
+      void refreshWssStatus();
+      tick += 1;
+      if (tick % 2 === 0) {
+        void fetchStats();
+      }
+    }, 2500);
     return () => window.clearInterval(timer);
   }, [dateRange]);
 

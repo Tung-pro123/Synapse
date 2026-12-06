@@ -37,6 +37,22 @@ _SYNONYM_EXPANSIONS: tuple[tuple[tuple[str, ...], str], ...] = (
         ("goi re nhat", "khong mat phi", "mien phi"),
         "gói FREE 0đ",
     ),
+    (
+        ("ke ve", "noi ve", "cot truyen", "noi dung sao", "tom tat", "tac pham"),
+        "nội dung tóm tắt phim thể loại",
+    ),
+    (
+        ("moi nhat", "gan nhat", "vua ra", "moi ra", "toi tap may", "den tap may"),
+        "tập mới nhất lịch phát sóng phát hành",
+    ),
+    (
+        ("kenh nao", "nen tang nao", "xem o dau", "phat o dau", "chieu o dau", "kenh chieu"),
+        "kênh phát sóng official_app LumaPlay",
+    ),
+    (
+        ("mo duoc", "xem duoc", "goi nao", "can goi", "goi thap nhat", "goi toi thieu"),
+        "gói tối thiểu quyền xem",
+    ),
 )
 
 

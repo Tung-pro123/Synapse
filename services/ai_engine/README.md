@@ -20,7 +20,7 @@ Mở `http://127.0.0.1:8765` để:
 1. Kết nối trực tiếp WebSocket production BTC (lưu `track_events` + chạy nền AI Engine vào `ai_results`).
 2. Demo 3 ca BTC chọn trực tiếp trên giao diện X-Ray hoặc gọi `POST http://127.0.0.1:8765/api/respond`.
 
-Với bản checkout của đội, engine tự nạp workbook `*Social_Responder_02_Films.xlsm` trong `docs/` nếu không có nguồn KB cấu hình riêng. Dashboard cũng nhận `--kb` trỏ tới workbook. Workbook Users dùng để tra hồ sơ theo loại ID phù hợp. Timestamp gốc của BTC dùng UTC+7.
+Engine ưu tiên dữ liệu đã nhập ở `data/knowledge_base/`. Khi cần đọc workbook mặc định, engine tìm trong `data/official/`, sau đó mới tìm trong `docs/` để hỗ trợ checkout cũ. Dashboard cũng nhận `--kb` trỏ tới workbook. Workbook Users dùng để tra hồ sơ theo loại ID phù hợp. Timestamp gốc của BTC dùng UTC+7.
 
 ## Chạy với Streaming Batch & Kiểm thử
 

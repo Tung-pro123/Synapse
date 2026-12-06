@@ -41,7 +41,7 @@ SOURCE_ID_RE = re.compile(
 RANKING_RE = re.compile(
     r"\b(?:dang hot|phim hot|hot nhat|top phim|trending|bang xep hang|nhieu nguoi xem nhat|xem nhieu nhat|"
     r"(?:phim|bo phim).{0,80}(?:dan dau|nhieu nhat|cao nhat|thap nhat|hay nhat|noi bat nhat|"
-    r"pho bien nhat|yeu thich nhat|quan tam nhat|thinh hanh|luot xem nhat)|"
+    r"pho bien nhat|yeu thich nhat|quan tam nhat|thinh hanh|luot xem nhat|nao\s+(?:dang\s+)?hot|top\s*1)|"
     r"(?:xep hang|top\s*\d+).{0,40}\bphim)\b"
 )
 VIEWS_RE = re.compile(r"\b(?:luot xem|nguoi xem nhat|xem nhieu nhat|view[s]?)\b")

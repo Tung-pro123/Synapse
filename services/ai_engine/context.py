@@ -272,11 +272,16 @@ def _detect_intent(
         return "refund_complaint"
     if topic_norm == "complaint" or any(kw in ascii_text for kw in (
         "that vong", "buc minh", "sao chang ai tra loi", "chang ai tra loi",
-        "khong ai tra loi", "doi mai khong thay",
+        "khong ai tra loi", "doi mai khong thay", "chua duoc phan hoi", "chua thay phan hoi",
+        "dang thong tin sai",
     )):
         return "complaint"
     if topic_norm == "content_request":
         return "content_request"
+    if topic_norm == "spoiler" or any(
+        cue in ascii_text for cue in ("dung spoil", "dung ke het", "dung tiet lo", "khong tiet lo doan ket", "lo ket thuc", "plot twist")
+    ):
+        return "spoiler"
     rank_intent = ranking_intent(text)
     if rank_intent:
         return rank_intent
@@ -293,10 +298,6 @@ def _detect_intent(
         "giat lag", "quen mat khau", "bi loi",
     )):
         return "technical_support"
-    if topic_norm == "spoiler" or any(
-        cue in ascii_text for cue in ("dung spoil", "dung ke het", "dung tiet lo", "khong tiet lo doan ket")
-    ):
-        return "spoiler"
     if topic_norm in {"", "feedback", "other", "general_question"}:
         review = film_review_sentiment(ascii_text, has_film=has_film)
         if review:
@@ -322,6 +323,20 @@ def _detect_intent(
             ))
     ):
         return "content_request"
+    if re.search(r"\b(?:co\s+may\s+tap|bao\s+nhieu\s+tap)\b", ascii_text) and not any(
+        kw in ascii_text for kw in ("lich", "chieu", "phat song", "may gio", "khi nao", "bao gio")
+    ):
+        return "film_info"
+    if (
+        any(kw in ascii_text for kw in ("ten phim", "phim ten", "la phim gi"))
+        or re.search(r"\bphim\b.*\bten\s*gi\b", ascii_text)
+        or (
+            re.search(r"\bten\s*(?:la\s+)?gi\b", ascii_text)
+            and has_film
+            and not re.search(r"\b(?:nhac|bai hat|ca si|dao dien|dien vien)\b", ascii_text)
+        )
+    ):
+        return "film_info"
     if has_film and not has_episode and any(kw in ascii_text for kw in (
         "the loai", "tom tat", "noi dung", "phim gi", "thoi luong", "may phut",
         "goi nao", "can goi", "goi thap nhat", "goi toi thieu", "goi gi",
@@ -337,8 +352,14 @@ def _detect_intent(
         ))
         or re.search(r"\b(?:tap\s+\d+|ep\.?\s*\d+)\b", ascii_text)
         or (
-            re.search(r"\b(?:tap|ep|phan)\b", ascii_text)
-            and ("?" in ascii_text or any(k in ascii_text for k in ("thu may", "may", "nao", "luc", "gio", "ngay", "dau")))
+            re.search(r"\b(?:tap|ep)\b", ascii_text)
+            and (
+                "?" in ascii_text
+                or re.search(
+                    r"\b(?:thu may|may gio|nao|luc|gio|ngay|dau|moi nhat|gan nhat|vua ra|moi ra|sap ra|sap chieu|la gi|kenh|phat|xem o)\b",
+                    ascii_text,
+                )
+            )
         )
     ):
         return "schedule"
@@ -518,13 +539,17 @@ def resolve_context(
             combined_history.append(turn)
 
     explicit_film_id = _field("film_id")
-    if film_feedback_question(content) or film_review_sentiment(content, has_film=True):
+    text_film = kb.find_film(text=content)
+    text_mentions_film = (text_film is not None) or bool(re.search(r"\bFILM\d+\b", content, re.IGNORECASE))
+    if text_film is not None:
+        current_film = text_film
+    elif film_feedback_question(content) or film_review_sentiment(content, has_film=True):
         code = re.search(r"\bFILM\d+\b", content, re.IGNORECASE)
         if code:
             explicit_film_id = code[0].upper()
             current_film = kb.find_film(film_id=explicit_film_id)
         else:
-            current_film = kb.find_film(text=content) or kb.find_film(film_id=explicit_film_id)
+            current_film = kb.find_film(film_id=explicit_film_id)
     else:
         current_film = kb.find_film(film_id=explicit_film_id, text=content)
     current_ep = _extract_episode_number(content)
@@ -581,7 +606,7 @@ def resolve_context(
         elif is_prev_ep and last_ep is not None:
             episode_number = max(1, int(last_ep["episode_number"]) - 1)
             used_history = True
-        elif has_coref and last_ep is not None:
+        elif has_ep_coref and last_ep is not None:
             episode_number = int(last_ep["episode_number"])
             used_history = True
 
@@ -614,7 +639,7 @@ def resolve_context(
     elif (
         intent == "general"
         and topic_norm != "feedback"
-        and current_film is None
+        and not text_mentions_film
         and episode_number is None
         and not used_history
         and not has_coref
@@ -673,7 +698,7 @@ def resolve_context(
     if vague_reference:
         needs_clarification = True
         ambiguity_reason = "missing_referent"
-    elif intent in {"film_runtime", "film_feedback_stats"} and not film_title:
+    elif intent in {"film_info", "film_runtime", "film_feedback_stats"} and not film_title:
         needs_clarification = True
         ambiguity_reason = "missing_film"
     elif unregistered_film_code is not None:

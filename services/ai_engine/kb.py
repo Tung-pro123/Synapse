@@ -587,10 +587,12 @@ class KnowledgeBase:
                                 break
                     return kb
 
-        films_workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_02_Films.xlsm"))
-        if films_workbooks:
+        for folder in (REPO_ROOT / "data" / "official", REPO_ROOT / "docs"):
+            films_workbooks = sorted(folder.glob("*Social_Responder_02_Films.xlsm"))
+            if not films_workbooks:
+                continue
             tables = _read_excel_workbook(films_workbooks[0])
-            users_workbooks = sorted((REPO_ROOT / "docs").glob("*Social_Responder_01_Users.xlsm"))
+            users_workbooks = sorted(folder.glob("*Social_Responder_01_Users.xlsm"))
             if users_workbooks:
                 tables.update(_read_excel_workbook(users_workbooks[0], allowed_tables={"social_profiles"}))
             return cls(tables, source_label=str(films_workbooks[0]))
@@ -639,7 +641,9 @@ def _query_matches_kb_domain(
             kw in ascii_query
             for kw in ("thanh toan", "vi dien tu", "the noi dia", "the quoc te", "tru tien", "hoan tien", "hoan phi")
         )
-    if topic in {"pricing", "subscription"} or source_id in {"QA-4", "QA-7", "QA-8", "QA-9", "QA-13"}:
+    if source_id in {"KB0011", "QA-13"}:
+        return any(kw in ascii_query for kw in ("gia han", "huy ", "tu dong", "tat gia han", "ngung gia han"))
+    if topic in {"pricing", "subscription"} or source_id in {"QA-4", "QA-7", "QA-8", "QA-9"}:
         return intent == "pricing" or bool(requested_tiers) or any(
             kw in ascii_query
             for kw in ("goi ", "gia ", "bang gia", "bao nhieu tien", "gia han", "4k", "offline", "ngoai tuyen", "thiet bi")

@@ -78,6 +78,12 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Run the Synapse message pipeline")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    reviews = commands.add_parser("tmdb-reviews", help="Fetch a snapshot of TMDB movie reviews")
+    reviews.add_argument("movie_id", type=positive_int)
+    reviews.add_argument("--language", default="en-US")
+    reviews.add_argument("--max-pages", type=positive_int, default=1)
+    reviews.add_argument("--output", required=True)
+
     simulation = commands.add_parser("simulate", help="Generate synthetic messages")
     simulation.add_argument("--count", type=positive_int, default=6)
     simulation.add_argument("--namespace", default="demo")
@@ -144,6 +150,12 @@ def processor(args, store):
 
 
 def run(args):
+    if args.command == "tmdb-reviews":
+        from .tmdb import movie_reviews
+
+        rows = movie_reviews(args.movie_id, args.language, args.max_pages, os.getenv("TMDB_READ_ACCESS_TOKEN"))
+        write_rows(args.output, rows)
+        return {"reviews": len(rows), "output": args.output}
     if args.command == "simulate":
         write_rows(args.output, simulate(args.count, args.namespace))
         return {"generated": args.count, "output": args.output}

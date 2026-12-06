@@ -131,9 +131,9 @@ class AIEngineTests(unittest.TestCase):
         self.engine = LumaResponseEngine(kb=self.kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))
 
     def test_official_workbook_schedule_changes_at_cutoff(self) -> None:
-        kb = KnowledgeBase.load_default(next(
-            (Path(__file__).resolve().parents[1] / "docs").glob("*Social_Responder_02_Films.xlsm")
-        ))
+        kb = KnowledgeBase.load_default(
+            Path(__file__).resolve().parents[1] / "data" / "official" / "Social_Responder_02_Films.xlsm"
+        )
         engine = LumaResponseEngine(kb=kb, llm_client=RotatingLLMClient(provider="none", api_keys=[]))
         for stamp, source in (("17:59:00", "SCH0003"), ("18:00:00", "SCH0004")):
             with self.subTest(timestamp=stamp):
@@ -1189,6 +1189,231 @@ class FeedbackAndComplaintTests(unittest.TestCase):
                 self.assertEqual(res["trace"]["resolved_context"]["film_id"], "FILM339")
                 self.assertIn("Quán nhỏ Cồn Mận", res["reply_text"])
                 self.assertNotIn("KB0012", res["rag_sources"])
+
+    def test_film_name_query_and_audit_edge_cases(self) -> None:
+        # "Phim này tên gì" with explicit/thread film_id returns exact film title + KB citation
+        res_name = self.engine.process_envelope({
+            "content": "Phim này tên gì",
+            "film_id": "FILM086",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_name["action"], "reply")
+        self.assertEqual(res_name["intent"], "film_information")
+        self.assertEqual(res_name["rag_sources"], ["KB0479"])
+        self.assertIn("Mùa nước Bãi Sậy", res_name["reply_text"])
+
+        # "Phim này tên gì" with no film in context clarifies cleanly
+        res_name_empty = self.engine.process_envelope({
+            "content": "Phim này tên gì",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_name_empty["action"], "reply")
+        self.assertEqual(res_name_empty["intent"], "clarification")
+        self.assertEqual(res_name_empty["rag_sources"], ["POL010"])
+
+        # Film titles containing "Đồi Chè" must not hijack to film_feedback_stats ("chê")
+        res_dc = self.engine.process_envelope({
+            "content": "@LumaPlay Lịch phát tập 2 của Quán nhỏ Đồi Chè là khi nào?",
+            "film_id": "FILM365",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_dc["action"], "reply")
+        self.assertEqual(res_dc["rag_sources"], ["SCH1795"])
+
+        res_dc_v502 = self.engine.process_envelope({
+            "content": "Đang xem Chiếc cầu Đồi Chè trên TV thì hiện V502, bực ghê.",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_dc_v502["action"], "reply")
+        self.assertEqual(res_dc_v502["rag_sources"], ["KB0025"])
+
+        # Explicit film title in text beats background post film_id
+        res_fg = self.engine.process_envelope({
+            "content": "Frost & Glow tap 3 hom nay khong thay, lich dau?",
+            "film_id": "FILM008",
+            "created_at": "2026-10-10 12:00:00",
+        })
+        self.assertEqual(res_fg["action"], "reply")
+        self.assertEqual(res_fg["rag_sources"], ["SCH0004"])
+        self.assertIn("Frost & Glow", res_fg["reply_text"])
+
+        # "Cho xin bang gia moi nhat" retrieves pricing KB0006, not cancellation KB0011
+        res_price = self.engine.process_envelope({
+            "content": "Cho xin bang gia moi nhat",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_price["action"], "reply")
+        self.assertEqual(res_price["rag_sources"][0], "KB0006")
+        self.assertNotIn("KB0011", res_price["rag_sources"])
+
+        # Spoiler reminder cites POL005, not THU20 promo KB0008
+        res_spoil = self.engine.process_envelope({
+            "content": "Đừng kể hết đoạn cuối Bức ảnh Bãi Sậy ở đây nha, mình mới xem được nửa phim.",
+            "film_id": "FILM346",
+            "topic": "spoiler",
+            "created_at": "2026-10-01 21:27:06",
+        })
+        self.assertEqual(res_spoil["action"], "reply")
+        self.assertEqual(res_spoil["rag_sources"], ["POL005"])
+        self.assertNotIn("KB0008", res_spoil["rag_sources"])
+
+        # "Ai đang xem điểm danh nàoooo" stays off_topic (not misclassified as positive praise)
+        for text in ("Ai đang xem điểm danh nàoooo", "Ai dang xem diem danh naoooo"):
+            with self.subTest(text=text):
+                res_att = self.engine.process_envelope({
+                    "content": text,
+                    "topic": "other",
+                    "film_id": "FILM018",
+                    "created_at": "2026-10-01 12:00:00",
+                })
+                self.assertEqual(res_att["intent"], "off_topic")
+                self.assertEqual(res_att["rag_sources"], ["KB0001"])
+
+        # "Phim này có mấy tập" answers movie vs series episode count grounded to query time
+        res_movie_eps = self.engine.process_envelope({
+            "content": "Phim này có mấy tập",
+            "film_id": "FILM002",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_movie_eps["action"], "reply")
+        self.assertTrue(res_movie_eps["guardrail_passed"])
+        self.assertIn("phim lẻ", res_movie_eps["reply_text"].lower())
+
+        res_series_eps = self.engine.process_envelope({
+            "content": "Phim này có mấy tập",
+            "film_id": "FILM012",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_series_eps["action"], "reply")
+        self.assertEqual(res_series_eps["rag_sources"], ["KB0037"])
+        self.assertTrue(res_series_eps["guardrail_passed"])
+        self.assertIn("5 tập", res_series_eps["reply_text"])
+
+        # "Phim nay tengi" (typo) works, while "Nhạc này tên gì" does NOT falsely answer film name
+        res_typo_name = self.engine.process_envelope({
+            "content": "Phim nay tengi",
+            "film_id": "FILM012",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_typo_name["action"], "reply")
+        self.assertIn("Giai Điệu Mưa", res_typo_name["reply_text"])
+
+        res_song_name = self.engine.process_envelope({
+            "content": "Nhạc này tên gì",
+            "film_id": "FILM086",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertNotIn("Phim này là", res_song_name["reply_text"])
+
+        # Off-topic question posted under a film thread still returns off_topic notice
+        res_dog = self.engine.process_envelope({
+            "content": "Bạn có bán chó ko",
+            "film_id": "FILM086",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_dog["action"], "reply")
+        self.assertEqual(res_dog["intent"], "off_topic")
+        self.assertIn("không liên quan", res_dog["reply_text"].lower())
+
+        # Mild negative film critique ("Đoạn kết hơi hụt hẫng") triggers empathetic feedback_review
+        res_crit = self.engine.process_envelope({
+            "content": "Đoạn kết hơi hụt hẫng",
+            "film_id": "FILM004",
+            "topic": "feedback",
+            "sentiment": "negative",
+            "created_at": "2026-10-01 12:00:00",
+        })
+        self.assertEqual(res_crit["intent"], "feedback_review")
+        self.assertNotIn("chưa tìm thấy nguồn", res_crit["reply_text"].lower())
+
+    def test_multisource_film_and_latest_episode_rag(self) -> None:
+        """Paraphrased film queries & 'Tập mới nhất là gì' resolve via time-aware RAG without keyword brittleness."""
+        # 1. Movie (Quán nhỏ Bến Mây) asked about latest episode & plot paraphrases & channel & tier
+        res_movie_latest = self.engine.process_envelope({
+            "content": "Tập mới nhất là gì",
+            "film_id": "FILM321",
+            "created_at": "2026-12-06 14:40:31",
+        })
+        self.assertEqual(res_movie_latest["action"], "reply")
+        self.assertIn("KB2124", res_movie_latest["rag_sources"])
+        self.assertIn("phim lẻ", res_movie_latest["reply_text"].lower())
+
+        res_plot = self.engine.process_envelope({
+            "content": "Phim này kể về cái gì vậy?",
+            "film_id": "FILM321",
+            "created_at": "2026-12-06 14:40:31",
+        })
+        self.assertEqual(res_plot["action"], "reply")
+        self.assertIn("KB2124", res_plot["rag_sources"])
+        self.assertIn("Quán nhỏ Bến Mây", res_plot["reply_text"])
+
+        res_free = self.engine.process_envelope({
+            "content": "Mở được bằng gói Free không?",
+            "film_id": "FILM321",
+            "created_at": "2026-12-06 14:40:31",
+        })
+        self.assertEqual(res_free["action"], "reply")
+        self.assertIn("KB2124", res_free["rag_sources"])
+
+        # 2. Series (Frost & Glow) latest episode strictly respects point-in-time boundaries
+        res_series_oct = self.engine.process_envelope({
+            "content": "Tập mới nhất là gì",
+            "film_id": "FILM001",
+            "created_at": "2026-10-01 14:40:31",
+        })
+        self.assertEqual(res_series_oct["action"], "reply")
+        self.assertIn("SCH0002", res_series_oct["rag_sources"])
+        self.assertIn("Tập 2", res_series_oct["reply_text"])
+        self.assertNotIn("Tập 8", res_series_oct["reply_text"])
+
+        res_series_dec = self.engine.process_envelope({
+            "content": "Tập mới nhất là gì",
+            "film_id": "FILM001",
+            "created_at": "2026-12-06 14:40:31",
+        })
+        self.assertEqual(res_series_dec["action"], "reply")
+        self.assertEqual(res_series_dec["rag_sources"], ["SCH0009"])
+        self.assertIn("Tập 8", res_series_dec["reply_text"])
+
+        res_series_early = self.engine.process_envelope({
+            "content": "Tập mới nhất là gì",
+            "film_id": "FILM001",
+            "created_at": "2026-09-17 10:00:00",
+        })
+        self.assertEqual(res_series_early["action"], "escalate")
+        self.assertEqual(res_series_early["rag_sources"], [])
+
+        # 3. Series channel & runtime RAG
+        res_channel = self.engine.process_envelope({
+            "content": "Xem phim này ở kênh nào?",
+            "film_id": "FILM001",
+            "created_at": "2026-10-01 14:40:31",
+        })
+        self.assertEqual(res_channel["action"], "reply")
+        self.assertIn("official_app", res_channel["reply_text"])
+
+        res_runtime = self.engine.process_envelope({
+            "content": "Thời lượng bao lâu?",
+            "film_id": "FILM001",
+            "created_at": "2026-10-01 14:40:31",
+        })
+        self.assertEqual(res_runtime["action"], "reply")
+        self.assertTrue(any(s in res_runtime["rag_sources"] for s in ("KB0066", "KB0067")))
+        self.assertIn("phút", res_runtime["reply_text"])
+
+        # 4. Out-of-KB facets under a film post abstain cleanly instead of returning unrelated film plot
+        for missing_q in (
+            "Phim này ai đóng chính vậy?",
+            "Có bản thuyết minh không ạ?",
+            "Trên nền tảng có phụ đề tiếng Việt chứ?",
+        ):
+            res_missing = self.engine.process_envelope({
+                "content": missing_q,
+                "film_id": "FILM001",
+                "created_at": "2026-10-01 14:40:31",
+            })
+            self.assertEqual(res_missing["action"], "escalate", msg=missing_q)
+            self.assertEqual(res_missing["rag_sources"], [], msg=missing_q)
 
 
 if __name__ == "__main__":
