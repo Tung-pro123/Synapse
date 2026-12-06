@@ -32,7 +32,7 @@ Mở [X-Ray](http://127.0.0.1:8768) rồi bấm **Kết nối / đổi URL** đ�
 
 | Thành phần | Hành vi hiện tại |
 | --- | --- |
-| Dữ liệu tra cứu | Nạp 10.431 bản ghi từ 6 sheet trong workbook Films BTC. WebSocket cung cấp câu hỏi, thông tin hội thoại và thời điểm. Engine cũng nhận bản tin bổ sung KB nếu khớp cấu trúc hỗ trợ |
+| Dữ liệu tra cứu | Nạp 10.428 bản ghi từ 6 sheet trong workbook Films BTC. Trong 21 dòng QA, 18 dòng có cặp hỏi đáp. WebSocket cung cấp câu hỏi, thông tin hội thoại và thời điểm. Engine cũng nhận bản tin bổ sung KB nếu khớp cấu trúc hỗ trợ |
 | **M3 — Ngữ cảnh** | Giữ lịch sử theo hội thoại, nhận biết câu nối tiếp như “tập đó”, xác định phim/tập và mốc tra cứu UTC+7 |
 | **M1 — Tìm nguồn** | Tra lịch theo khóa phim/tập và hiệu lực tại thời điểm hỏi. Tìm văn bản bằng BM25, có hỗ trợ tìm có dấu và không dấu |
 | **M2 — Sinh câu trả lời** | Chế độ `Deterministic Grounded` dùng dữ kiện đã tra và mẫu câu. Engine có nhánh gọi Gemini, API tương thích OpenAI và Ollama khi cấu hình provider phù hợp |
@@ -41,7 +41,7 @@ Mở [X-Ray](http://127.0.0.1:8768) rồi bấm **Kết nối / đổi URL** đ�
 
 Phiên Kafka đang chạy ở chế độ `--llm-provider none`. Bản engine mới có các cờ `--llm-provider`, `--llm-model`, `--llm-base-url` và `--llm-timeout`. Nếu chọn chạy với model thật, đo thời gian phản hồi và số ca M4 chấp nhận trên cùng tập trước khi dùng chế độ đó cho luồng live. [Chi tiết engine](../services/ai_engine/README.md)
 
-Đã chạy riêng một ca tra lịch tập 3 với Ollama `qwen2.5:7b` trên máy demo. API trả `llm:ollama` và trích đúng `SCH0003` trong khoảng 35 giây. Đây là thời gian của một lần chạy. Phiên Kafka vẫn dùng chế độ deterministic để ưu tiên độ trễ.
+Đã chạy riêng một ca tra lịch tập 3 với Ollama `qwen2.5:7b` trên máy demo. Engine ghi `llm:ollama` và trích đúng `SCH0003` trong khoảng 35 giây. Đây là thời gian của một lần chạy. Phiên Kafka vẫn dùng chế độ deterministic để ưu tiên độ trễ.
 
 ## Phần còn thiếu trước demo
 
