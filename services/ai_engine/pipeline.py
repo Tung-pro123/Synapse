@@ -25,6 +25,20 @@ ACTION_MAP = {
     "ignore": "ignore",
 }
 
+CONTRACT_INTENT_MAP = {
+    "schedule": "schedule_lookup",
+    "pricing": "pricing_inquiry",
+    "promo": "promo_inquiry",
+    "technical_support": "technical_support",
+    "film_info": "film_information",
+    "qa": "qa_inquiry",
+    "legal": "legal_escalation",
+    "security": "security_escalation",
+    "refund_complaint": "refund_review",
+    "spam": "spam",
+    "general": "general_inquiry",
+}
+
 
 class LumaResponseEngine:
     """Orchestrates live WS KB ingestion, idempotency, M3, M1, M2, and M4 verification."""
@@ -107,16 +121,17 @@ class LumaResponseEngine:
                 **kb_ingested,
                 "action": "ignore",
                 "recommended_action": "ignore",
+                "intent": "kb_ingestion",
+                "sentiment": "unknown",
+                "escalation_reason": None,
                 "latency_ms": round((time.perf_counter() - started) * 1000),
             }
 
         is_envelope = isinstance(envelope_or_msg.get("payload"), dict)
         payload = envelope_or_msg["payload"] if is_envelope else envelope_or_msg
-        metadata = payload.get("metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
-        event_id = envelope_or_msg.get("event_id") or metadata.get("event_id")
-        business_event_id = envelope_or_msg.get("business_event_id") or payload.get("business_event_id") or metadata.get("business_event_id")
-        run_id = envelope_or_msg.get("run_id") or metadata.get("run_id")
+        metadata = envelope_or_msg.get("metadata") if isinstance(envelope_or_msg.get("metadata"), dict) else {}
+        if not metadata and isinstance(payload.get("metadata"), dict):
+            metadata = payload["metadata"]
 
         # 2. Enforce Social_Events pipeline_stage == ANALYZED_ONLY when field is present
         stage = payload.get("pipeline_stage") or envelope_or_msg.get("pipeline_stage")
@@ -126,30 +141,39 @@ class LumaResponseEngine:
                 "pipeline_stage": stage,
                 "action": "ignore",
                 "recommended_action": "ignore",
-                "reply_text": None,
+                "intent": "ignored_stage",
+                "sentiment": "unknown",
+                "reply_text": "",
                 "answer": "",
                 "citations": [],
                 "source_ids": [],
+                "rag_sources": [],
                 "confidence": 1.0,
                 "guardrail_passed": True,
+                "escalation_reason": None,
                 "idempotent_hit": False,
                 "latency_ms": round((time.perf_counter() - started) * 1000),
             }
 
-        # 3. Idempotency key: business_event_id > explicit message_id > event_id
+        # 3. Idempotency key per docs/api-contract-track-2.md: (run_id, business_event_id or message_id)
+        run_id = envelope_or_msg.get("run_id") or metadata.get("run_id")
         raw_business_key = (
-            business_event_id or payload.get("message_id") or event_id
+            envelope_or_msg.get("business_event_id")
+            or metadata.get("business_event_id")
+            or payload.get("business_event_id")
+            or payload.get("message_id")
+            or envelope_or_msg.get("event_id")
+            or metadata.get("event_id")
         )
-        business_key = str(raw_business_key).strip() if raw_business_key else None
-        if run_id and business_key:
-            business_key = json.dumps([run_id, business_key])
-        cached = self._get_cached(business_key)
+        biz_part = str(raw_business_key).strip() if raw_business_key else None
+        idempotency_key = f"{run_id}:{biz_part}" if (run_id and biz_part) else biz_part
+        cached = self._get_cached(idempotency_key)
         if cached is not None:
             cached["idempotent_hit"] = True
             return cached
 
         normalized_input = dict(envelope_or_msg)
-        if not business_key:
+        if not biz_part:
             generated_id = f"api_{uuid.uuid4().hex[:8]}"
             if is_envelope:
                 normalized_input = {
@@ -165,27 +189,40 @@ class LumaResponseEngine:
         draft = generate_draft(ctx, retrieval, self.kb, llm_client=self.llm_client)
         verified = verify_response(draft, ctx, retrieval, self.kb)
 
-        # 5. Record turn for multi-turn follow-ups ("tập đó")
-        self.memory.add_turn(
-            ctx.conversation_id,
-            ConversationTurn(
-                message_id=ctx.message_id,
-                content=ctx.raw_content,
-                event_time=ctx.as_of_time.isoformat(),
-                film_id=ctx.film_id,
-                film_title=ctx.film_title,
-                episode_number=ctx.episode_number,
-                intent=ctx.intent,
-                answer=verified.answer,
-            ),
-        )
+        # 5. Record turn for multi-turn follow-ups ("tập đó") unless ignored
+        if verified.recommended_action != "ignore":
+            self.memory.add_turn(
+                ctx.conversation_id,
+                ConversationTurn(
+                    message_id=ctx.message_id,
+                    content=ctx.raw_content,
+                    event_time=ctx.as_of_time.isoformat(),
+                    film_id=ctx.film_id,
+                    film_title=ctx.film_title,
+                    episode_number=ctx.episode_number,
+                    intent=ctx.intent,
+                    answer=verified.answer,
+                ),
+            )
 
         latency_ms = round((time.perf_counter() - started) * 1000)
         synapse_action = ACTION_MAP.get(verified.recommended_action, "escalate")
+        contract_intent = (
+            "clarification"
+            if verified.recommended_action == "clarify"
+            else CONTRACT_INTENT_MAP.get(ctx.intent, "general_inquiry")
+        )
+        escalation_reason = (
+            verified.escalation_reason or "escalated_by_policy"
+            if synapse_action == "escalate"
+            else None
+        )
+
         result: dict[str, Any] = {
             "status": "processed",
-            "event_id": event_id,
-            "business_event_id": business_event_id,
+            "run_id": run_id,
+            "event_id": envelope_or_msg.get("event_id") or metadata.get("event_id"),
+            "business_event_id": envelope_or_msg.get("business_event_id") or metadata.get("business_event_id"),
             "message_id": ctx.message_id,
             "conversation_id": ctx.conversation_id,
             "answer": verified.answer,
@@ -194,17 +231,14 @@ class LumaResponseEngine:
             "confidence": verified.confidence,
             "recommended_action": verified.recommended_action,
             "verification": verified.verification.to_dict(),
-            # Synapse internal contract compatibility fields
+            # Synapse Track 2 API Contract fields (docs/api-contract-track-2.md Section 3)
             "action": synapse_action,
-            "intent": "clarification" if verified.recommended_action == "clarify" else ctx.intent,
-            "sentiment": payload.get("sentiment") or metadata.get("sentiment") or "unknown",
-            "escalation_reason": (
-                ". ".join(verified.verification.issues) or "Thiếu căn cứ để trả lời."
-                if synapse_action == "escalate" else None
-            ),
+            "intent": contract_intent,
+            "sentiment": ctx.sentiment,
             "reply_text": verified.answer,
             "rag_sources": verified.citations,
             "guardrail_passed": verified.verification.passed,
+            "escalation_reason": escalation_reason,
             "idempotent_hit": False,
             "latency_ms": latency_ms,
             # X-Ray diagnostic trace for live judge demo
@@ -214,5 +248,5 @@ class LumaResponseEngine:
                 "retrieval": retrieval.to_dict(),
             },
         }
-        self._save_cached(business_key, result)
+        self._save_cached(idempotency_key, result)
         return result

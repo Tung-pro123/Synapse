@@ -107,6 +107,7 @@ class TrackKafkaBridge:
                 "auto.offset.reset": "earliest",
                 "enable.auto.commit": False,
                 "enable.auto.offset.store": False,
+                "session.timeout.ms": 10000,
             })
             try:
                 consumer.subscribe([self.topic])

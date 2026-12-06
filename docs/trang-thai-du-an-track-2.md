@@ -18,8 +18,7 @@ Chạy từ thư mục gốc repo sau khi Docker Desktop sẵn sàng.
 ```powershell
 python -m pip install -r apps/dashboard/requirements.txt -r services/streaming/requirements.txt
 docker compose -f infra/docker-compose.yml up -d
-$env:LLM_PROVIDER = 'none'
-python -m apps.dashboard --port 8768 --db tmp/track2-kafka-8768.sqlite3 --kafka-bootstrap localhost:9092
+python -m apps.dashboard --port 8768 --db tmp/track2-kafka-8768.sqlite3 --kafka-bootstrap localhost:9092 --llm-provider none
 ```
 
 Mở [X-Ray](http://127.0.0.1:8768) rồi bấm **Kết nối / đổi URL** để nhận luồng BTC. Trong dòng **Kafka**, theo dõi số chờ gửi, đã gửi broker và đã ghi kết quả. Chọn event đã xử lý để xem topic, partition và offset của kết quả. Có thể xem topic tại [Kafka UI](http://127.0.0.1:8080).
@@ -40,14 +39,16 @@ Mở [X-Ray](http://127.0.0.1:8768) rồi bấm **Kết nối / đổi URL** đ�
 | **M4 — Kiểm chứng** | Kiểm tra mã nguồn và hiệu lực, đối chiếu một số dữ kiện như số tiền và giờ. Trả quyết định, mã nguồn, độ tin cậy và dấu vết tra cứu |
 | Xử lý khi thiếu dữ liệu | Đề xuất hỏi lại nếu thiếu ngữ cảnh, hoặc chuyển hỗ trợ nếu thiếu căn cứ. X-Ray hiển thị quyết định để đội kiểm tra |
 
-Phiên demo dùng `LLM_PROVIDER=none`. Phần tùy chọn gọi model ngoài đang có trong code, còn endpoint, model, quota và kết quả của phiên chạy với LLM thật cần kiểm tra riêng nếu đội chọn bật. [Chi tiết engine](../services/ai_engine/README.md)
+Phiên Kafka đang chạy ở chế độ `--llm-provider none`. Bản engine mới có các cờ `--llm-provider`, `--llm-model`, `--llm-base-url` và `--llm-timeout`. Nếu chọn chạy với model thật, đo thời gian phản hồi và số ca M4 chấp nhận trên cùng tập trước khi dùng chế độ đó cho luồng live. [Chi tiết engine](../services/ai_engine/README.md)
+
+Đã chạy riêng một ca tra lịch tập 3 với Ollama `qwen2.5:7b` trên máy demo. API trả `llm:ollama` và trích đúng `SCH0003` trong khoảng 35 giây. Đây là thời gian của một lần chạy. Phiên Kafka vẫn dùng chế độ deterministic để ưu tiên độ trễ.
 
 ## Phần còn thiếu trước demo
 
 | Ai phụ trách | Việc còn lại |
 | --- | --- |
 | **Tùng + Nhật** | Nối kết quả thật từ `ai_results` của X-Ray sang backend `/api/messages` và `/ws/dashboard` của React. X-Ray đã đọc được kết quả thật. Endpoint `/mock/event` của React phục vụ thử giao diện |
-| **Bình + Nhật** | Chọn ba ca demo từ dữ liệu BTC và đối chiếu từng kết quả với nguồn. Chuẩn bị ca có nguồn, ca nối tiếp và ca thiếu căn cứ. Các preset cũ có ca dùng bộ giả lập, nên chọn đúng dữ liệu khi trình diễn |
+| **Bình + Nhật** | Chốt các ca sẽ trình diễn và đối chiếu từng kết quả với nguồn. Bản X-Ray mới có preset cho lịch Frost & Glow, câu nối tiếp, giá gói PLUS và các ca hỏi lại hoặc chuyển hỗ trợ |
 | **Cả đội** | Chốt dùng X-Ray làm giao diện demo nếu phần React chưa nối xong. Xác nhận trên máy trình diễn rằng workbook, broker và topic đều dùng đúng cấu hình |
 
 Nếu đội chọn triển khai gửi phản hồi ra nền tảng, cần xác nhận kênh nhận kết quả của BTC và phân biệt trạng thái **AI đề xuất** với **đã gửi thật**. Luồng WebSocket BTC đang dùng là luồng nhận dữ liệu.
