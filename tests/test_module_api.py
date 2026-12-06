@@ -8,6 +8,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 import openpyxl
 
+from services.ai_engine.context import _detect_intent
+from services.ai_engine.generator import _build_llm_prompts
+from services.ai_engine.kb import KnowledgeBase
 from services.ai_engine.text_utils import mask_pii
 from services.sync_and_eval import dashboard_api, db as db_mod
 from services.sync_and_eval.evaluation import load_testset, retrieval_metrics, run_evaluation
@@ -59,6 +62,22 @@ class ModuleApiAndEvaluationTests(unittest.TestCase):
 
         safe_text = "Gói CINE giá 79.000 và gói PLUS giá 129.000đ chiếu lúc 19:00 ngày 09/10/2026 cho FILM001 (MSG007731)."
         self.assertEqual(mask_pii(safe_text), safe_text)
+
+    def test_prompt_excludes_policy_ids_and_detects_extra_safety_intents(self) -> None:
+        self.assertEqual(_detect_intent("Việc nhẹ lương cao bấm theo dõi nhận quà", False, False), "spam")
+        self.assertEqual(_detect_intent("Bên mình muốn xin quyền chiếu phim tại hội thảo", True, False), "legal")
+        self.assertEqual(_detect_intent("Có thiết bị lạ đăng nhập và đổi mật khẩu của mình", False, False), "security")
+
+        kb = KnowledgeBase.load_default()
+        from services.ai_engine.context import ConversationMemory, resolve_context
+        from services.ai_engine.retriever import retrieve
+
+        ctx = resolve_context({"content": "Mã lỗi V502 xử lý thế nào?", "created_at": "2026-10-05T10:00:00+07:00"}, kb, ConversationMemory())
+        ret = retrieve(ctx, kb)
+        sys_p, usr_p = _build_llm_prompts(ctx, ret.valid_sources[:1], ret.policies)
+        self.assertIn("0.92", sys_p)
+        self.assertIn("AUTO001", sys_p)
+        self.assertNotIn('"POL00', usr_p)
 
     def test_regression_core_v1_deterministic(self) -> None:
         cases = load_testset("core_v1")

@@ -42,6 +42,7 @@ python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v
 ```
 
 - Báo cáo kiểm thử đầy đủ (Data Validation 9 tiêu chí, kết quả `core_v1` & `policy_v1` trên `deterministic` và `ollama`, hồi quy & API): [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
+- Quy trình CI/CD tự động: [.github/workflows/ci.yml](.github/workflows/ci.yml) tự chạy `unittest`, hồi quy `core_v1` & `policy_v1` (`--min-pass-rate 0.9`), upload artifact báo cáo và build `apps/dashboard` mỗi lần push/PR vào `main`.
 - Lưu ý test skip: 1 test (`test_kafka_outbox_is_durable_and_result_is_idempotent` trong `tests/test_track_receiver.py`) được đánh dấu `@unittest.skipUnless(..., "Install streaming/requirements.txt")` vì phụ thuộc `confluent_kafka` chỉ dùng khi chạy cụm Kafka/Docker trong `services/streaming/requirements.txt`.
 
 ### Chạy cùng Kafka

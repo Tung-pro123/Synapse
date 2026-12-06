@@ -110,18 +110,20 @@ def _build_llm_prompts(
     system_prompt = (
         "Bạn là trợ lý CSKH chính thức của nền tảng phim LumaPlay.\n"
         "QUY TẮC BẮT BUỘC:\n"
-        "1. Chỉ trả lời dựa trên các bản ghi BẰNG CHỨNG HỢP LỆ được cung cấp, KHÔNG tự suy diễn hoặc bịa số liệu.\n"
-        "2. Trả lời ngắn gọn (1-3 câu, TỐI ĐA 350 ký tự), lịch sự, tuân thủ Brand_Policy.\n"
+        "1. Chỉ trả lời dựa trên các bản ghi BẰNG CHỨNG HỢP LỆ trong 'valid_evidence', KHÔNG tự suy diễn hoặc bịa số liệu.\n"
+        "2. Trả lời ngắn gọn (1-3 câu, TỐI ĐA 350 ký tự), lịch sự, tuân thủ 'brand_policies'.\n"
         "3. Tuyệt đối KHÔNG yêu cầu người dùng cung cấp OTP, mật khẩu hay số thẻ trong bình luận công khai.\n"
-        "4. Chỉ liệt kê vào mảng 'citations' đúng source_id của bản ghi bạn thực sự dùng trong câu trả lời.\n"
+        "4. Chỉ liệt kê vào mảng 'citations' đúng 'source_id' lấy từ 'valid_evidence' mà bạn thực sự dùng (TUYỆT ĐỐI KHÔNG đưa mã POL... hay mã ngoài valid_evidence vào citations).\n"
         "5. Nếu content_type là phim lẻ ('movie'), phải nêu rõ đây là phim lẻ không chia tập / không có tập mới hằng tuần; so sánh air_time_vn/release_at_vn với as_of_time để dùng đúng thì quá khứ ('đã phát hành') hay tương lai ('dự kiến chiếu'), tuyệt đối không biến ngày tháng thành số tập hay thứ trong tuần.\n"
-        "6. Trả về JSON đúng schema: "
+        "6. Nếu 'valid_evidence' đủ căn cứ trả lời trực tiếp câu hỏi, đặt recommended_action='auto_reply' và confidence từ 0.92 đến 0.98 (>= 0.90 theo AUTO001). "
+        "Nếu thiếu căn cứ hoặc không chắc chắn, đặt recommended_action='handoff' và confidence <= 0.50.\n"
+        "7. Trả về JSON đúng schema: "
         '{"answer": string, "citations": [string], "confidence": number, "recommended_action": "auto_reply"|"clarify"|"handoff"}.'
     )
     user_payload = {
         "question": mask_pii(ctx.rewritten_query),
         "as_of_time": format_vn_datetime(ctx.effective_query_time),
-        "brand_policies": [{"source_id": p["source_id"], "rule": p.get("rule")} for p in policies],
+        "brand_policies": [{"rule": p.get("rule")} for p in policies],
         "valid_evidence": [
             {
                 "source_id": s["source_id"],

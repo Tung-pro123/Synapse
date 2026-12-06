@@ -234,17 +234,19 @@ def _detect_intent(
     ascii_text = strip_accents(text)
     topic_norm = str(source_topic or "").strip().casefold()
     if is_spam or topic_norm == "spam" or any(kw in ascii_text for kw in (
-        "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua"
+        "spam", "quang cao", "vay tien", "ban sim", "kiem tien online", "tuyen ctv", "inbox nhan qua",
+        "viec nhe luong cao", "theo doi nhan qua", "bam theo doi", "tang qua mien phi",
     )):
         return "spam"
     if topic_norm == "legal" or any(kw in ascii_text for kw in (
         "ban quyen", "vi pham ban quyen", "phap ly", "luat su", "dmca", "copyright", "kien tung",
-        "quyen chieu", "xin phep chieu", "hoi truong", "su dung clip trai phep",
+        "quyen chieu", "xin quyen chieu", "xin phep chieu", "hoi truong", "su dung clip trai phep",
     )):
         return "legal"
     if topic_norm == "security" or any(kw in ascii_text for kw in (
         "bi hack", "chiem tai khoan", "account takeover", "lo mat khau", "lo thong tin",
         "khoa tai khoan", "truy cap trai phep", "ma otp", "gui otp", "so the", "mat khau ngan hang",
+        "thiet bi la", "dang nhap la", "doi mat khau", "mat quyen truy cap",
     )):
         return "security"
     if topic_norm in {"refund", "payment"} or any(kw in ascii_text for kw in (

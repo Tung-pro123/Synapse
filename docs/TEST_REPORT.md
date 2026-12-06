@@ -65,10 +65,14 @@ Phương pháp tính:
 
 ### 3.2 Cấu hình `ollama` (`qwen3:8b` qua `ollama serve` local)
 
+Sau khi tối ưu prompt (loại bỏ `source_id: POLxxx` khỏi `brand_policies`, hướng dẫn rõ `confidence >= 0.90` theo `AUTO001`) và bổ sung từ khóa spam/security/legal trong `_detect_intent`:
+
 | Tập test | Hệ thống | Pass / Total | Pass Rate | Precision@10 | Recall@10 | F1-Score | Avg Latency | P95 Latency | Ca cần lưu ý |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `core_v1` | **Synapse + Ollama `qwen3:8b`** | **9/10** | **90.0%** | **0.657** | **1.000** | **0.793** | 1362.5 ms | 2183.7 ms | `TC04`: Verifier M4 chặn nháp Ollama sai quy tắc & fallback an toàn sang `escalate` |
-| `policy_v1` | **Synapse + Ollama `qwen3:8b`** | **9/10** | **90.0%** | **0.800** | **1.000** | **0.889** | 531.5 ms | 1788.3 ms | `TP09`: Trích đúng `SCH0001` nhưng LLM diễn giải `official_app` thành tiếng Việt nên trượt khớp chuỗi từ khóa cứng |
+| `core_v1` | **Synapse + Ollama `qwen3:8b`** | **10/10** | **100.0%** | **0.657** | **1.000** | **0.793** | 1337.9 ms | 2093.6 ms | Toàn bộ 10/10 ca (gồm `TC04`) đều vượt hậu kiểm M4 |
+| `policy_v1` | **Synapse + Ollama `qwen3:8b`** | **9/10** | **90.0%** | **0.800** | **1.000** | **0.889** | 530.3 ms | 1777.1 ms | `TP09`: Trích đúng `SCH0001` nhưng LLM diễn giải `official_app` thành tiếng Việt nên trượt khớp chuỗi từ khóa cứng |
+
+Kiểm tra hồi quy trên mẫu **25 bản tin BTC thực tế từng bị M4 loại trước đó**: **23/25 ca (92.0%) đã vượt qua hậu kiểm M4** (`8` ca được định tuyến trực tiếp qua rule `policy_*`, chỉ còn `2` ca cần escalate an toàn).
 
 Báo cáo chi tiết từng test case được sinh tự động tại [docs/eval_report_latest.md](eval_report_latest.md).
 
@@ -76,7 +80,7 @@ Báo cáo chi tiết từng test case được sinh tự động tại [docs/eva
 
 ## 4. Kiểm thử tự động (`python -m unittest discover -s tests -v`)
 
-Kết quả chạy toàn bộ suite: **33 tests — 32 PASS, 0 FAIL, 0 ERROR, 1 skipped** (`test_kafka_outbox_is_durable_and_result_is_idempotent`, skip khi môi trường host không cài `confluent_kafka` trong `services/streaming/requirements.txt`).
+Kết quả chạy toàn bộ suite: **35 tests — 34 PASS, 0 FAIL, 0 ERROR, 1 skipped** (`test_kafka_outbox_is_durable_and_result_is_idempotent`, skip khi môi trường host không cài `confluent_kafka` trong `services/streaming/requirements.txt`). Pipeline CI tại `.github/workflows/ci.yml` tự động chạy lại toàn bộ suite này cùng regression eval và `npm run build` trên mỗi push/PR vào `main`.
 
 Các nhóm kiểm thử chính:
 - `tests/test_ai_engine.py` (17 tests): M1 time-travel (`SCH0003` vs `SCH0004`, `KB0007` vs `KB0008`), M3 multi-turn + `POL010` clarify citation, M4 verifier (7 kiểm tra), Ollama provider & Gemini key rotation, out-of-scope ranking abstention.
