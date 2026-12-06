@@ -33,19 +33,26 @@ def to_dashboard_result(row):
     if not message_id:
         return None
     timestamp = parse_iso_datetime(payload.get("created_at") or envelope.get("event_time"))
+    trace = result.get("trace") or {}
+    gen_mode = trace.get("generation_mode")
+    ctx_res = (trace.get("resolved_context") or {}).get("context_resolution") or "rule"
+    sources = result.get("rag_sources") or []
+    act = str(result.get("action") or "escalate")
+    conf_pct = int((result.get("confidence", 0) or 0) * 100)
+    raw_content = str(payload.get("content") or payload.get("text") or "")
     data = {
         "message_id": str(message_id),
         "conversation_id": str(payload.get("conversation_id") or message_id),
         "user_id": str(payload.get("social_user_id") or "unknown"),
         "channel": str(payload.get("platform") or "unknown"),
-        "text": str(payload.get("content") or payload.get("text") or ""),
+        "text": raw_content,
         "timestamp": timestamp.isoformat() if timestamp else row["processed_at"],
-        "action": "escalate" if failure else result.get("action"),
+        "action": "escalate" if failure else act,
         "intent": result.get("intent") or "unknown",
         "sentiment": result.get("sentiment") or "unknown",
         "confidence": result.get("confidence", 0),
         "reply_text": result.get("reply_text") or "",
-        "rag_sources": result.get("rag_sources") or [],
+        "rag_sources": sources,
         "guardrail_passed": bool(result.get("guardrail_passed", False)),
         "latency_ms": result.get("latency_ms", 0),
         "retry_count": result.get("retry_count", 0),
@@ -55,6 +62,13 @@ def to_dashboard_result(row):
         "metadata": {
             "event_id": envelope.get("event_id"), "film_id": payload.get("film_id"),
             "created_at": payload.get("created_at"), "parent_message_id": payload.get("parent_message_id"),
+            "generation_mode": gen_mode,
+            "trace_steps": [
+                f"Đầu vào WS/Kafka: \"{raw_content[:80]}\" (phim={payload.get('film_id') or 'Chung'})",
+                f"Ngữ cảnh M3: {ctx_res}",
+                f"Truy xuất RAG: {len(sources)} nguồn trích dẫn",
+                f"Guardrails & Sinh câu trả lời ({gen_mode or 'RAG'}): {act.upper()} ({conf_pct}%)",
+            ],
         },
     }
     reference = {
