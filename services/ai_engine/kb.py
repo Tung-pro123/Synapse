@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .embeddings import OllamaEmbeddingClient, cosine_similarity, expand_retrieval_query
 from .text_utils import normalize_vi, strip_accents, tokenize
 
 TABLE_NAMES = (
@@ -749,3 +750,111 @@ def bm25_rank_cached(
 
     scored.sort(key=lambda item: (-item[0], item[1]["source_id"]))
     return scored
+
+
+def hybrid_rank_cached(
+    query_text: str,
+    rows: list[dict[str, Any]],
+    doc_tokens: list[Counter[str]],
+    doc_lengths: list[int],
+    df: Counter[str],
+    avg_len: float,
+    intent: str,
+    embed_client: OllamaEmbeddingClient | None = None,
+    min_cosine: float = 0.72,
+    rrf_k: int = 60,
+) -> tuple[list[tuple[float, dict[str, Any]]], str]:
+    """Rank general KB & QA docs with BM25 + Ollama Semantic Vector via Reciprocal Rank Fusion (RRF)."""
+    if not rows:
+        return [], "bm25_only"
+
+    expanded_query = expand_retrieval_query(query_text)
+    bm25_ranked = bm25_rank_cached(expanded_query, rows, doc_tokens, doc_lengths, df, avg_len, intent)
+
+    bm25_scores: dict[str, float] = {}
+    bm25_ranks: dict[str, int] = {}
+    bm25_rows: dict[str, dict[str, Any]] = {}
+    for idx, (sc, row) in enumerate(bm25_ranked, start=1):
+        sid = row["source_id"]
+        bm25_scores[sid] = float(sc)
+        bm25_ranks[sid] = idx
+        enriched = dict(row)
+        enriched["_bm25_score"] = round(float(sc), 4)
+        enriched["_vector_score"] = 0.0
+        bm25_rows[sid] = enriched
+
+    if embed_client is None or not embed_client.is_enabled:
+        return [(bm25_scores[r["source_id"]], bm25_rows[r["source_id"]]) for _, r in bm25_ranked], "bm25_only"
+
+    doc_texts = [_doc_text(r) for r in rows]
+    doc_vecs = embed_client.embed_documents(doc_texts)
+    q_vec = embed_client.embed_query(expanded_query)
+    if doc_vecs is None or q_vec is None or len(doc_vecs) != len(rows):
+        return [(bm25_scores[r["source_id"]], bm25_rows[r["source_id"]]) for _, r in bm25_ranked], "bm25_only"
+
+    ascii_orig = strip_accents(query_text)
+    ascii_expanded = strip_accents(expanded_query)
+    all_tiers = ("free", "cine", "plus", "premium", "vip", "tieu chuan")
+    orig_tiers = [t for t in all_tiers if re.search(rf"(?<!\w){t}(?!\w)", ascii_orig)]
+    target_tiers = orig_tiers or [t for t in all_tiers if re.search(rf"(?<!\w){t}(?!\w)", ascii_expanded)]
+    explicit_codes = [c for c in ("e103", "v502", "thu20") if re.search(rf"(?<!\w){c}(?!\w)", ascii_orig)]
+
+    row_by_id: dict[str, dict[str, Any]] = {}
+    vec_candidates: list[tuple[float, dict[str, Any]]] = []
+    vec_scores: dict[str, float] = {}
+
+    for row, dvec in zip(rows, doc_vecs):
+        sid = row["source_id"]
+        row_by_id[sid] = row
+        topic = str(row.get("topic") or "").lower()
+        if intent == "promo" and topic not in {"promo", "promotion"}:
+            continue
+
+        title_ascii = strip_accents(row.get("title") or row.get("question") or "")
+        doc_ascii = strip_accents(_doc_text(row))
+        if orig_tiers:
+            if not any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in orig_tiers):
+                if any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in all_tiers):
+                    continue
+        if explicit_codes and sid not in bm25_ranks:
+            if not any(c in doc_ascii for c in explicit_codes):
+                continue
+
+        sim = float(cosine_similarity(q_vec, dvec))
+        vec_scores[sid] = sim
+        if sim >= min_cosine:
+            vec_candidates.append((sim, row))
+
+    vec_candidates.sort(key=lambda item: (-item[0], item[1]["source_id"]))
+    vec_ranks: dict[str, int] = {row["source_id"]: idx for idx, (_, row) in enumerate(vec_candidates, start=1)}
+
+    candidate_ids = set(bm25_ranks.keys()) | set(vec_ranks.keys())
+    fused: list[tuple[float, dict[str, Any]]] = []
+    for sid in candidate_ids:
+        row = row_by_id.get(sid)
+        if row is None:
+            continue
+        r_b = bm25_ranks.get(sid)
+        r_v = vec_ranks.get(sid)
+        rrf = (1.0 / (rrf_k + r_b) if r_b is not None else 0.0) + (
+            1.0 / (rrf_k + r_v) if r_v is not None else 0.0
+        )
+
+        # Keep authoritative knowledge precedence & explicit tier/code tie-breakers
+        if row.get("source_table") == "knowledge":
+            rrf += 0.008
+        title_ascii = strip_accents(row.get("title") or row.get("question") or "")
+        doc_ascii = strip_accents(_doc_text(row))
+        if target_tiers and any(re.search(rf"(?<!\w){t}(?!\w)", title_ascii) for t in target_tiers):
+            rrf += 0.004
+        if explicit_codes and any(c in doc_ascii for c in explicit_codes):
+            rrf += 0.004
+
+        enriched = dict(row)
+        enriched["_score"] = round(rrf, 6)
+        enriched["_bm25_score"] = round(bm25_scores.get(sid, 0.0), 4)
+        enriched["_vector_score"] = round(vec_scores.get(sid, 0.0), 4)
+        fused.append((enriched["_score"], enriched))
+
+    fused.sort(key=lambda item: (-item[0], item[1]["source_id"]))
+    return fused, "hybrid_bm25_vector"

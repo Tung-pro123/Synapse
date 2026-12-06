@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from apps.dashboard.__main__ import DashboardHandler
 from apps.dashboard.track2 import TrackReceiver
-from services.ai_engine import LumaResponseEngine, respond
+from services.ai_engine import LumaResponseEngine, OllamaEmbeddingClient, respond
 from services.ai_engine.kb import DEFAULT_MOCK_KB, KnowledgeBase
 from services.ai_engine.llm_client import RotatingLLMClient
 from services.streaming.pipeline import RateLimiter, process_batch, process_message
@@ -64,7 +64,11 @@ class AIEngineTests(unittest.TestCase):
         for selected, expected_source in (("EP-02-05", ["SCH-02-05-V1"]), ("unknown-id", [])):
             with self.subTest(selected=selected):
                 client = FakeLLMClient({"episode_id": selected})
-                engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+                engine = LumaResponseEngine(
+            kb=self.kb,
+            llm_client=client,
+            embed_client=OllamaEmbeddingClient(enabled=False),
+        )
                 with patch.object(client, "generate_json", wraps=client.generate_json) as call:
                     result = engine.process_envelope(message)
                     call.assert_called_once()
@@ -461,7 +465,11 @@ class AIEngineTests(unittest.TestCase):
                     base_url=f"http://127.0.0.1:{port}/v1",
                     timeout=5.0,
                 )
-                engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+                engine = LumaResponseEngine(
+            kb=self.kb,
+            llm_client=client,
+            embed_client=OllamaEmbeddingClient(enabled=False),
+        )
                 out = engine.process_envelope({
                     "content": "Gói LumaPlay VIP giá bao nhiêu?",
                     "event_time": "2026-12-06T11:00:00+07:00",
@@ -539,7 +547,11 @@ class AIEngineTests(unittest.TestCase):
             fallback_model="qwen2.5:7b",
             timeout=5.0,
         )
-        engine = LumaResponseEngine(kb=self.kb, llm_client=client)
+        engine = LumaResponseEngine(
+            kb=self.kb,
+            llm_client=client,
+            embed_client=OllamaEmbeddingClient(enabled=False),
+        )
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             out = engine.process_envelope({
                 "content": "Gói LumaPlay VIP giá bao nhiêu?",

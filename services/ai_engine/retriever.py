@@ -7,7 +7,8 @@ from datetime import datetime
 from typing import Any
 
 from .context import ResolvedContext
-from .kb import KnowledgeBase, bm25_rank_cached
+from .embeddings import OllamaEmbeddingClient
+from .kb import KnowledgeBase, hybrid_rank_cached
 from .text_utils import format_vn_datetime, parse_iso_datetime
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
@@ -42,14 +43,18 @@ class RetrievalResult:
     valid_sources: list[dict[str, Any]] = field(default_factory=list)
     excluded_sources: list[ExcludedSource] = field(default_factory=list)
     policies: list[dict[str, Any]] = field(default_factory=list)
+    retrieval_mode: str = "bm25_only"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "retrieval_mode": self.retrieval_mode,
             "valid_sources": [
                 {
                     "source_id": s["source_id"],
                     "source_table": s["source_table"],
                     "score": round(float(s.get("_score", 1.0)), 4),
+                    "bm25_score": round(float(s.get("_bm25_score", 0.0)), 4),
+                    "vector_score": round(float(s.get("_vector_score", 0.0)), 4),
                     "summary": s.get("_summary") or s.get("title") or s.get("question") or s.get("note") or "",
                 }
                 for s in self.valid_sources
@@ -144,10 +149,15 @@ def _retrieve_schedules(ctx: ResolvedContext, kb: KnowledgeBase) -> tuple[list[d
     return final_valid, excluded
 
 
-def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
+def retrieve(
+    ctx: ResolvedContext,
+    kb: KnowledgeBase,
+    embed_client: OllamaEmbeddingClient | None = None,
+) -> RetrievalResult:
     """Execute time-aware retrieval over all LumaPlay tables (M1)."""
     policies: list[dict[str, Any]] = []
     excluded: list[ExcludedSource] = []
+    retrieval_mode = "bm25_only"
 
     for pol in kb.get_table("brand_policy"):
         ok, reason, detail = check_temporal_validity(pol, ctx.as_of_time, ctx.as_of_time)
@@ -243,8 +253,15 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
         "pricing", "promo", "technical_support", "qa", "general",
     }:
         rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()
-        ranked = bm25_rank_cached(
-            ctx.rewritten_query, rows, doc_tokens, doc_lengths, df, avg_len, ctx.intent
+        ranked, retrieval_mode = hybrid_rank_cached(
+            ctx.rewritten_query,
+            rows,
+            doc_tokens,
+            doc_lengths,
+            df,
+            avg_len,
+            ctx.intent,
+            embed_client=embed_client,
         )
         for _score, row in ranked:
             ok, reason, detail = check_temporal_validity(row, ctx.effective_query_time, ctx.as_of_time)
@@ -266,4 +283,5 @@ def retrieve(ctx: ResolvedContext, kb: KnowledgeBase) -> RetrievalResult:
         valid_sources=valid_sources[:5],
         excluded_sources=excluded,
         policies=policies,
+        retrieval_mode=retrieval_mode,
     )

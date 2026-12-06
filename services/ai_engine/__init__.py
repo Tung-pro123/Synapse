@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from .embeddings import OllamaEmbeddingClient
 from .pipeline import LumaResponseEngine
 
 _ENGINE_LOCK = threading.Lock()
@@ -25,4 +26,4 @@ def respond(message: dict[str, Any]) -> dict[str, Any]:
     return get_default_engine().process_envelope(message)
 
 
-__all__ = ["LumaResponseEngine", "get_default_engine", "respond"]
+__all__ = ["LumaResponseEngine", "OllamaEmbeddingClient", "get_default_engine", "respond"]

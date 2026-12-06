@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .context import ConversationMemory, ConversationTurn, resolve_context
+from .embeddings import OllamaEmbeddingClient
 from .generator import generate_draft
 from .kb import KnowledgeBase
 from .llm_client import RotatingLLMClient
@@ -54,9 +55,16 @@ class LumaResponseEngine:
         kb: KnowledgeBase | None = None,
         llm_client: RotatingLLMClient | None = None,
         db_path: Path | str | None = None,
+        embed_client: OllamaEmbeddingClient | None = None,
     ) -> None:
         self.kb = kb or KnowledgeBase.load_default()
         self.llm_client = llm_client or RotatingLLMClient()
+        if embed_client is not None:
+            self.embed_client = embed_client
+        elif self.llm_client.provider == "none":
+            self.embed_client = OllamaEmbeddingClient(enabled=False)
+        else:
+            self.embed_client = OllamaEmbeddingClient(enabled=True)
         self.db_path = Path(db_path) if db_path else None
         self.memory = ConversationMemory(db_path=self.db_path)
         self._lock = threading.RLock()
@@ -191,7 +199,7 @@ class LumaResponseEngine:
 
         # 4. Run M3 -> M1 -> M2 -> M4
         ctx = resolve_context(normalized_input, self.kb, self.memory, llm_client=self.llm_client)
-        retrieval = retrieve(ctx, self.kb)
+        retrieval = retrieve(ctx, self.kb, embed_client=self.embed_client)
         draft = generate_draft(
             ctx, retrieval, self.kb, llm_client=None if ctx.context_resolution == "llm" else self.llm_client,
         )

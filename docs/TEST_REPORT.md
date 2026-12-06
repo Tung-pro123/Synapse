@@ -74,15 +74,27 @@ Sau khi tối ưu prompt (loại bỏ `source_id: POLxxx` khỏi `brand_policies
 
 Kiểm tra hồi quy trên mẫu **25 bản tin BTC thực tế từng bị M4 loại trước đó**: **23/25 ca (92.0%) đã vượt qua hậu kiểm M4** (`8` ca được định tuyến trực tiếp qua rule `policy_*`, chỉ còn `2` ca cần escalate an toàn).
 
+### 3.3 Nâng cấp M1 Hybrid Search (BM25 + `nomic-embed-text:latest` RRF)
+
+- **Kiến trúc:** Giữ nguyên 100% lookup có cấu trúc cho `film_id`, `episode_id`, `Schedule_History`, lọc hiệu lực M1 và hậu kiểm M4; nâng cấp kho `general_and_qa_index` (`kb_knowledge` tổng quát + `qa`) sang **Hybrid BM25 + Semantic Vector (RRF)** dùng `OllamaEmbeddingClient` thuần Python (`urllib.request`, `nomic-embed-text:latest`, `dim=768`), ngưỡng `min_cosine = 0.72`, cache đĩa `tmp/kb_embeddings_cache.json` theo SHA-256 nội dung + tên model, và tự động fallback mượt về `bm25_only` khi offline / chế độ `deterministic`.
+- **Truy vết & Guard:** Ghi rõ `retrieval_mode` (`hybrid_bm25_vector` hoặc `bm25_only`), `bm25_score`, `vector_score` trong `trace.retrieval`; giữ nguyên guard theo gói (`FREE`, `CINE`, `PLUS`, `PREMIUM`, `VIP`), mã lỗi (`E103`, `V502`) và mã khuyến mãi (`THU20`).
+- **Kết quả đánh giá sau nâng cấp Hybrid Search:**
+  - `core_v1` (`deterministic`): **10/10 PASS (100.0%)** · `F1 = 0.793`
+  - `policy_v1` (`deterministic`): **10/10 PASS (100.0%)** · `F1 = 0.889`
+  - `core_v1` (`ollama` + `nomic-embed-text:latest`): **10/10 PASS (100.0%)** · `F1 = 0.793`
+  - `policy_v1` (`ollama` + `nomic-embed-text:latest`): **9/10 PASS (90.0%)** · `F1 = 0.889`
+  - **Paraphrase tiếng Việt với `nomic-embed-text:latest`:** *"lên máy bay mất mạng có xem được không?"* → `KB0004` (`Gói PLUS` tải ngoại tuyến); *"gói cao nhất xem chung được mấy màn hình?"* → `KB0005` (`Gói PREMIUM` 4 thiết bị đồng thời), đều ghi nhận `retrieval_mode = hybrid_bm25_vector`.
+
 Báo cáo chi tiết từng test case được sinh tự động tại [docs/eval_report_latest.md](eval_report_latest.md).
 
 ---
 
 ## 4. Kiểm thử tự động (`python -m unittest discover -s tests -v`)
 
-Kết quả chạy toàn bộ suite: **35 tests — 34 PASS, 0 FAIL, 0 ERROR, 1 skipped** (`test_kafka_outbox_is_durable_and_result_is_idempotent`, skip khi môi trường host không cài `confluent_kafka` trong `services/streaming/requirements.txt`). Pipeline CI tại `.github/workflows/ci.yml` tự động chạy lại toàn bộ suite này cùng regression eval và `npm run build` trên mỗi push/PR vào `main`.
+Kết quả chạy toàn bộ suite: **38 tests — 37 PASS, 0 FAIL, 0 ERROR, 1 skipped** (`test_kafka_outbox_is_durable_and_result_is_idempotent`, skip khi môi trường host không cài `confluent_kafka` trong `services/streaming/requirements.txt`). Pipeline CI tại `.github/workflows/ci.yml` tự động chạy lại toàn bộ suite này cùng regression eval và `npm run build` trên mỗi push/PR vào `main`.
 
 Các nhóm kiểm thử chính:
-- `tests/test_ai_engine.py` (17 tests): M1 time-travel (`SCH0003` vs `SCH0004`, `KB0007` vs `KB0008`), M3 multi-turn + `POL010` clarify citation, M4 verifier (7 kiểm tra), Ollama provider & Gemini key rotation, out-of-scope ranking abstention.
-- `tests/test_module_api.py` (4 tests): `retrieval_metrics` tính tay, `mask_pii` (dương tính email/SĐT/CCCD/số thẻ & âm tính giá `79.000`, `129.000đ`, `09/10/2026`, `FILM001`, `MSG007731`), `/api/eval/run` với custom cases & baseline thật, `/api/kb/update` -> `/api/demo/query`, `/api/dataset/validate` (≥ 9 checks kèm `samples`), `/api/analytics/overview`, `/api/reports/export` (`.xlsx` 2 sheet `Tong quan` / `Chi tiet` & `.csv` UTF-8 BOM), và hồi quy `core_v1`.
+- `tests/test_ai_engine.py` (18 tests): M1 time-travel (`SCH0003` vs `SCH0004`, `KB0007` vs `KB0008`), M3 multi-turn + `POL010` clarify citation, M4 verifier (7 kiểm tra), Ollama provider & Gemini key rotation, out-of-scope ranking abstention, phim lẻ (`movie`).
+- `tests/test_hybrid_search.py` (3 tests): Mock Ollama `/api/embed` + disk cache + RRF, fallback `/api/embeddings` 404 & fallback offline `bm25_only`, tier guard + chống nhiễu `min_cosine`, dynamic KB upsert, và paraphrase tiếng Việt qua `nomic-embed-text:latest`.
+- `tests/test_module_api.py` (5 tests): `retrieval_metrics` tính tay, `mask_pii` (dương tính email/SĐT/CCCD/số thẻ & âm tính giá `79.000`, `129.000đ`, `09/10/2026`, `FILM001`, `MSG007731`), prompt & safety intent check, `/api/eval/run` với custom cases & baseline thật, `/api/kb/update` -> `/api/demo/query`, `/api/dataset/validate` (≥ 9 checks kèm `samples`), `/api/analytics/overview`, `/api/reports/export` (`.xlsx` 2 sheet `Tong quan` / `Chi tiet` & `.csv` UTF-8 BOM), và hồi quy `core_v1`.
 - `tests/test_dashboard_api.py`, `tests/test_pipeline.py`, `tests/test_class_metrics.py`, `tests/test_faq_submission.py`, `tests/test_track_receiver.py`: Tích hợp API, outbox/DLQ/idempotency & WebSocket.
