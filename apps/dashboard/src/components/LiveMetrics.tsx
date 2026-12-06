@@ -28,6 +28,7 @@ import {
   type WSMessage,
 } from '../types';
 import type { DateRange } from './DateRangePicker';
+import ChartTooltip from './ChartTooltip';
 import ExportMenu from './ExportMenu';
 import PlatformLogo from './PlatformLogo';
 import StatCard from './StatCard';
@@ -562,13 +563,17 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                   allowDecimals={false}
                 />
                 <RechartsTooltip
-                  cursor={{ fill: 'var(--muted)', opacity: 0.3 }}
-                  contentStyle={{
-                    backgroundColor: 'var(--card)',
-                    borderColor: 'var(--border)',
-                    fontSize: '12px',
-                    borderRadius: '8px',
-                  }}
+                  cursor={false}
+                  content={
+                    <ChartTooltip
+                      extraRow={(items) => {
+                        const totalVal = Number(items.find((i) => i.dataKey === 'total')?.value || 0);
+                        const repliedVal = Number(items.find((i) => i.dataKey === 'replied')?.value || 0);
+                        const pct = totalVal > 0 ? Math.round((repliedVal / totalVal) * 100) : 0;
+                        return { label: 'Tỷ lệ tự trả lời', value: `${pct}%` };
+                      }}
+                    />
+                  }
                 />
                 <Bar
                   dataKey="total"
@@ -665,15 +670,7 @@ export default function LiveMetrics({ lastMessage, dateRange, onNavigateTab, onS
                           <Cell key={entry.name} fill={entry.color} />
                         ))}
                       </Pie>
-                      <RechartsTooltip
-                        formatter={(value: unknown, name: unknown) => [`${value} lượt`, String(name)]}
-                        contentStyle={{
-                          backgroundColor: 'hsl(var(--card))',
-                          borderColor: 'hsl(var(--border))',
-                          fontSize: '12px',
-                          borderRadius: '8px',
-                        }}
-                      />
+                      <RechartsTooltip content={<ChartTooltip />} />
                     </PieChart>
                   </ResponsiveContainer>
                   <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">

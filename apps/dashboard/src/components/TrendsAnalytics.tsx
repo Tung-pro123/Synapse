@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatPlatformName } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
+import ChartTooltip from './ChartTooltip';
 import PlatformLogo from './PlatformLogo';
 import StatCard from './StatCard';
 
@@ -237,16 +238,21 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
                     allowDecimals={false}
                   />
                   <RechartsTooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--card)',
-                      borderColor: 'var(--border)',
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                    }}
-                    formatter={(val, name) => [
-                      val ?? 0,
-                      name === 'positive' ? 'Bình luận tích cực' : 'Tổng tương tác',
-                    ]}
+                    cursor={false}
+                    content={
+                      <ChartTooltip
+                        labelMap={{
+                          positive: 'Bình luận tích cực',
+                          total: 'Tổng tương tác',
+                        }}
+                        extraRow={(items) => {
+                          const totalVal = Number(items.find((i) => i.dataKey === 'total')?.value || 0);
+                          const posVal = Number(items.find((i) => i.dataKey === 'positive')?.value || 0);
+                          const pct = totalVal > 0 ? Math.round((posVal / totalVal) * 100) : 0;
+                          return { label: 'Tỷ lệ tích cực', value: `${pct}%` };
+                        }}
+                      />
+                    }
                   />
                   <ReferenceLine
                     y={Math.max(
@@ -312,12 +318,7 @@ export default function TrendsAnalytics({ lastMessage }: TrendsAnalyticsProps) {
                     ))}
                   </Pie>
                   <RechartsTooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--card)',
-                      borderColor: 'var(--border)',
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                    }}
+                    content={<ChartTooltip />}
                   />
                 </PieChart>
               </ResponsiveContainer>
