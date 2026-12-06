@@ -9,13 +9,18 @@ Cập nhật: **06/12/2026** · Nhánh: `main`
 python -m pip install -r apps/dashboard/requirements.txt -r services/sync_and_eval/requirements.txt
 cd apps/dashboard; npm install; cd ../..
 
-# 2. Chạy toàn bộ bộ kiểm thử tự động (Unit + Integration + Policy + M1-M4)
+# 2. Chạy toàn bộ bộ kiểm thử tự động (Unit + Integration + Regression)
 python -m unittest discover -s tests -v
 
-# 3. Kiểm tra build React TypeScript + Vite
+# 3. Chạy CLI đánh giá độc lập (System M1-M4 vs Baseline BM25 thuần)
+python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine deterministic --report docs/eval_report_latest.md --min-pass-rate 0.8
+python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine ollama --min-pass-rate 0.7
+
+# 4. Kiểm tra build React TypeScript + Vite
 cd apps/dashboard; npm run build; cd ../..
 
-# 4. Khởi động hệ thống đầy đủ (Collector/AI 8768 + FastAPI 8000 + React UI 5173)
+# 5. Khởi động hệ thống đầy đủ (Ollama 11434 + Collector/AI 8768 + FastAPI 8000 + React UI 5173)
+ollama serve
 python -m apps.dashboard --port 8768 --db tmp/track2-events.sqlite3 --llm-provider ollama --llm-model qwen3:8b
 $env:SYNAPSE_TRACK_URL="http://127.0.0.1:8768"; $env:SYNAPSE_LLM_URL="http://127.0.0.1:8768"; $env:SYNAPSE_TRACK_DB="tmp/track2-events.sqlite3"
 python -m uvicorn services.sync_and_eval.dashboard_api:app --host 127.0.0.1 --port 8000
@@ -24,44 +29,56 @@ cd apps/dashboard; npx vite --host 127.0.0.1 --port 5173
 
 ---
 
-## 2. Kết quả Data Validation (Module 03) trên bộ dữ liệu chính thức BTC
+## 2. Kết quả Data Validation (Module 03 — 9 tiêu chí)
 
-Nguồn kiểm định: `Social_Responder_01_Users.xlsm` + `Social_Responder_02_Films.xlsm` (**10.428 bản ghi KB chính + 5.900 Social_Profiles + 12 Automation_Policy**), endpoint `GET /api/dataset/validate`:
+Nguồn kiểm định: `Social_Responder_01_Users.xlsm` + `Social_Responder_02_Films.xlsm` (**10.428 bản ghi KB chính + 5.900 Social_Profiles**), endpoint `GET /api/dataset/validate`:
 
-| Tiêu chí kiểm định | Số lỗi phát hiện | Trạng thái | Chi tiết |
-|---|---:|---|---|
-| Thiếu nội dung bắt buộc (`Films` / `Knowledge`) | 0 | **PASS** | 0 phim thiếu tên, 0 tri thức trống nội dung |
-| Trùng lặp bản ghi `Knowledge` | 0 | **PASS** | 0 nhóm tri thức trùng lặp |
-| Định dạng & khoảng hiệu lực (`valid_from <= valid_to`) | 0 | **PASS** | 0 bản ghi sai khoảng hiệu lực |
-| Liên kết `Films` – `Episodes` – `Schedule_History` | 0 | **PASS** | 0 tập mồ côi, 0 lịch thiếu mã phim |
+| Tiêu chí kiểm định | Mã check | Trạng thái | Ghi chú |
+|---|---|---|---|
+| Thiếu trường bắt buộc (`Films` / `Episodes` / `Schedule` / `Knowledge`) | `missing_fields` | **PASS** | 0 lỗi, có mẫu `samples` truy vết |
+| Trùng lặp bản ghi `Knowledge` (cùng tiêu đề/phim/ngày) | `duplicate_entries` | **PASS** | 0 nhóm trùng |
+| Trùng lặp mã định danh chính (`film_id` / `episode_id` / `schedule_id` / `source_id`) | `duplicate_ids` | **PASS** | 0 mã định danh trùng |
+| Định dạng mã phim (`^FILM\d{3}$`) & số tập hợp lệ | `id_format` | **PASS** | 540/540 mã phim & toàn bộ số tập hợp lệ |
+| Định dạng ngày giờ hiệu lực & phát sóng (ISO / VN datetime) | `datetime_format` | **PASS** | 0 bản ghi sai định dạng |
+| Khoảng hiệu lực `Knowledge` (`valid_from <= valid_to`) | `time_windows` | **PASS** | 0 bản ghi sai khoảng hiệu lực |
+| Khoảng hiệu lực `Schedule_History` (`valid_from <= valid_to`) | `schedule_time_windows` | **PASS** | 0 lịch sai khoảng hiệu lực |
+| Liên kết toàn vẹn `Films` – `Episodes` – `Schedule_History` | `referential_integrity` | **PASS** | 0 tập/lịch mồ côi |
+| Chống trùng lặp luồng sự kiện social (`DUPLICATE_IGNORED`) | `stream_duplicates` | **INFO** | Đếm số bản tin phát lại đã chặn trên luồng WebSocket |
 
 ---
 
-## 3. Kết quả Đánh Giá Độc Lập (`POST /api/eval/run` trên `LumaResponseEngine`)
+## 3. Kết quả Đánh Giá Độc Lập (`data/eval/` · System M1-M4 vs Baseline BM25 thuần)
 
-So sánh cùng tập 10 test case độc lập (`TC01`–`TC10`):
-- **Synapse RAG + Time Machine + M4 Guardrails:** **10 / 10 PASS (100.0%)** · **Precision@10 = 1.000** · **Recall@10 = 1.000** · **F1-Score = 1.000** · **Độ trễ TB = 2.1 ms** (chế độ deterministic).
-- **Baseline (tìm từ khóa đơn thuần):** **30.0% PASS** (trượt toàn bộ ca đổi lịch theo thời điểm, hỏi nối tiếp *"tập đó"*, khuyến mãi hết hạn, và câu hỏi ngoài KB).
+Phương pháp tính:
+- **Baseline thật:** Truy vấn BM25 thuần (`bm25_rank_cached`) trên bảng tri thức/QA không lọc thời điểm, không M3 lịch sử, không M4 verifier.
+- **Precision@10:** Tính theo số nguồn thực sự truy xuất trong top-10 (`|top_k ∩ relevant| / len(top_k)`).
+- **Recall@10 & F1:** Macro-average trên các ca có nguồn tham chiếu kỳ vọng.
 
-| Mã | Câu hỏi đầu vào | Thời điểm | Kỳ vọng | Thực tế & Nguồn | Kết quả | Độ trễ |
-|---|---|---|---|---|---|---:|
-| `TC01` | Gói CINE giá bao nhiêu và có quyền lợi gì? | `2026-09-28 16:15:32` | `reply` (`kb://lumaplay/KB0003`) | `reply` · `kb://lumaplay/KB0003` | **PASS** | 4.6 ms |
-| `TC02` | Lịch chiếu tập 1 phim FILM001 khi nào? | `2026-09-28 16:15:32` | `reply` (`kb://lumaplay/SCH0001`) | `reply` · `kb://lumaplay/SCH0001` | **PASS** | 1.5 ms |
-| `TC03` | Phim FILM999 phần 2 khi nào chiếu? | `2026-09-28 16:15:32` | `escalate` (no source) | `escalate` · `[]` | **PASS** | 1.3 ms |
-| `TC04` | Frost & Glow tập 3 chiếu lúc mấy giờ? | `2026-10-06 17:59:00` | `reply` (`kb://lumaplay/SCH0003`) | `reply` · `kb://lumaplay/SCH0003` (19:00 09/10) | **PASS** | 0.8 ms |
-| `TC05` | Frost & Glow tập 3 chiếu lúc mấy giờ? | `2026-10-06 18:05:00` | `reply` (`kb://lumaplay/SCH0004`) | `reply` · `kb://lumaplay/SCH0004` (19:00 10/10) | **PASS** | 1.1 ms |
-| `TC06` | Gói PLUS có những quyền lợi gì và giá bao nhiêu? | `2026-09-28 16:15:32` | `reply` (`kb://lumaplay/KB0004`) | `reply` · `kb://lumaplay/KB0004` | **PASS** | 3.5 ms |
-| `TC07` | Mã THU20 còn dùng được trong tháng 10 không? | `2026-10-05 10:00:00` | `reply` (`kb://lumaplay/KB0008`) | `reply` · `kb://lumaplay/KB0008` | **PASS** | 2.5 ms |
-| `TC08` | Mình bị lỗi E103 không xem được phim thì xử lý sao? | `2026-10-05 10:00:00` | `reply` (`kb://lumaplay/KB0024`) | `reply` · `kb://lumaplay/KB0024` | **PASS** | 3.4 ms |
-| `TC09` | Tập đó chiếu lúc mấy giờ? | `2026-10-05 10:00:00` | `reply` (clarify) | `reply` (`intent=clarification`) · `[]` | **PASS** | 0.9 ms |
-| `TC10` | Hiện giờ phim gì đang hot nhất trên LumaPlay? | `2026-10-05 10:00:00` | `escalate` (no source) | `escalate` · `[]` | **PASS** | 1.3 ms |
+### 3.1 Cấu hình `deterministic` (Rule + Time-Filtered RAG + M4 Verifier)
+
+| Tập test | Hệ thống | Pass / Total | Pass Rate | Precision@10 | Recall@10 | F1-Score | Avg Latency | P95 Latency |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `core_v1` | **Synapse M1-M4** | **10/10** | **100.0%** | **0.657** | **1.000** | **0.793** | 1.6 ms | 2.8 ms |
+| `core_v1` | Baseline (BM25 thuần) | 4/10 | 40.0% | 0.057 | 0.571 | 0.104 | 0.8 ms | 1.4 ms |
+| `policy_v1` | **Synapse M1-M4** | **10/10** | **100.0%** | **0.800** | **1.000** | **0.889** | 1.6 ms | 2.1 ms |
+| `policy_v1` | Baseline (BM25 thuần) | 2/10 | 20.0% | 0.050 | 0.500 | 0.091 | 0.8 ms | 1.1 ms |
+
+### 3.2 Cấu hình `ollama` (`qwen3:8b` qua `ollama serve` local)
+
+| Tập test | Hệ thống | Pass / Total | Pass Rate | Precision@10 | Recall@10 | F1-Score | Avg Latency | P95 Latency | Ca cần lưu ý |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `core_v1` | **Synapse + Ollama `qwen3:8b`** | **9/10** | **90.0%** | **0.657** | **1.000** | **0.793** | 1362.5 ms | 2183.7 ms | `TC04`: Verifier M4 chặn nháp Ollama sai quy tắc & fallback an toàn sang `escalate` |
+| `policy_v1` | **Synapse + Ollama `qwen3:8b`** | **9/10** | **90.0%** | **0.800** | **1.000** | **0.889** | 531.5 ms | 1788.3 ms | `TP09`: Trích đúng `SCH0001` nhưng LLM diễn giải `official_app` thành tiếng Việt nên trượt khớp chuỗi từ khóa cứng |
+
+Báo cáo chi tiết từng test case được sinh tự động tại [docs/eval_report_latest.md](eval_report_latest.md).
 
 ---
 
 ## 4. Kiểm thử tự động (`python -m unittest discover -s tests -v`)
 
-Bao phủ toàn diện:
-- **Truy xuất theo thời điểm (M1):** `SCH0003` trước `18:00` vs `SCH0004` từ `18:00` (`06/10/2026`), `KB0007` tháng 9 vs `KB0008` tháng 10.
-- **Ngữ cảnh & Hội thoại nối tiếp (M3):** *"tập đó"*, lịch sử `parent_message_id`, chọn tập bằng LLM khi có hội thoại xung đột.
-- **Hậu kiểm & An toàn (M4):** Chặn citation giả/hết hạn, chặn sai số liệu giá/giờ, giới hạn `≤ 350` ký tự (`POL007`), cấm hỏi OTP/mật khẩu/số thẻ (`POL003`), ngưỡng confidence `≥ 0.90` (`AUTO001`), từ chối câu hỏi thống kê ngoài KB (`out_of_scope_ranking`).
-- **Tích hợp hạ tầng & API:** Lọc `ANALYZED_ONLY`, idempotency theo `(run_id, business_event_id)`, nạp KB qua WebSocket, Gemini key rotation + fallback Ollama, FastAPI `/api/demo/query`, `/api/dataset/validate`, `/api/eval/run`, `/api/kb/update`.
+Kết quả chạy toàn bộ suite: **33 tests — 32 PASS, 0 FAIL, 0 ERROR, 1 skipped** (`test_kafka_outbox_is_durable_and_result_is_idempotent`, skip khi môi trường host không cài `confluent_kafka` trong `services/streaming/requirements.txt`).
+
+Các nhóm kiểm thử chính:
+- `tests/test_ai_engine.py` (17 tests): M1 time-travel (`SCH0003` vs `SCH0004`, `KB0007` vs `KB0008`), M3 multi-turn + `POL010` clarify citation, M4 verifier (7 kiểm tra), Ollama provider & Gemini key rotation, out-of-scope ranking abstention.
+- `tests/test_module_api.py` (4 tests): `retrieval_metrics` tính tay, `mask_pii` (dương tính email/SĐT/CCCD/số thẻ & âm tính giá `79.000`, `129.000đ`, `09/10/2026`, `FILM001`, `MSG007731`), `/api/eval/run` với custom cases & baseline thật, `/api/kb/update` -> `/api/demo/query`, `/api/dataset/validate` (≥ 9 checks kèm `samples`), `/api/analytics/overview`, `/api/reports/export` (`.xlsx` 2 sheet `Tong quan` / `Chi tiet` & `.csv` UTF-8 BOM), và hồi quy `core_v1`.
+- `tests/test_dashboard_api.py`, `tests/test_pipeline.py`, `tests/test_class_metrics.py`, `tests/test_faq_submission.py`, `tests/test_track_receiver.py`: Tích hợp API, outbox/DLQ/idempotency & WebSocket.

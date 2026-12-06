@@ -182,7 +182,7 @@ class DashboardIntegrationTests(unittest.TestCase):
                 # Module 03: Data Validation + Automated Eval Runner + Admin KB Update
                 val = client.get("/api/dataset/validate").json()
                 self.assertEqual(val["total_issues"], 0)
-                self.assertEqual(len(val["checks"]), 4)
+                self.assertGreaterEqual(len(val["checks"]), 9)
 
                 ev_cases = client.get("/api/eval/cases").json()
                 self.assertGreaterEqual(len(ev_cases["cases"]), 10)
@@ -190,7 +190,8 @@ class DashboardIntegrationTests(unittest.TestCase):
                 ev_run = client.post("/api/eval/run", json={}).json()
                 self.assertEqual(ev_run["passed"], ev_run["total"])
                 self.assertEqual(ev_run["pass_rate"], 100.0)
-                self.assertEqual(ev_run["f1_score"], 1.0)
+                self.assertGreaterEqual(ev_run["recall_at_10"], 0.9)
+                self.assertGreaterEqual(ev_run["f1_score"], ev_run["baseline"]["f1_score"])
 
                 upd = client.post(
                     "/api/kb/update",

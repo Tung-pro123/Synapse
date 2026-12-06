@@ -22,6 +22,28 @@ Sáu tương tác mẫu cho ra hai `reply`, một `ignore`, hai `escalate` và m
 
 Chạy lại các test bằng `python -m unittest discover -s tests -v`.
 
+### Đánh giá & kiểm thử (Module 03)
+
+Bộ test độc lập được lưu tách biệt tại [data/eval/](data/eval/) gồm 2 tập chính:
+- `data/eval/testset_core_v1.json` (10 ca: giá gói, lịch phát sóng, time-travel tại điểm cắt `18:00`, khuyến mãi, mã lỗi, coreference & từ chối ngoài KB).
+- `data/eval/testset_policy_v1.json` (10 ca: hoàn tiền, bảo mật/OTP, pháp lý/bản quyền, spam, lịch chưa công bố/thiếu tập, đa lượt `conversation_history`, clarify `POL010`).
+
+Chạy kiểm thử và đánh giá tự động:
+
+```powershell
+# Chạy toàn bộ unit + integration + regression tests (33 tests)
+python -m unittest discover -s tests -v
+
+# Chạy CLI đánh giá so sánh System vs Baseline (BM25 thuần) + xuất báo cáo Markdown
+python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine deterministic --report docs/eval_report_latest.md --min-pass-rate 0.8
+
+# Đánh giá với mô hình Ollama qwen3:8b đang chạy cục bộ (ollama serve)
+python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine ollama --min-pass-rate 0.7
+```
+
+- Báo cáo kiểm thử đầy đủ (Data Validation 9 tiêu chí, kết quả `core_v1` & `policy_v1` trên `deterministic` và `ollama`, hồi quy & API): [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
+- Lưu ý test skip: 1 test (`test_kafka_outbox_is_durable_and_result_is_idempotent` trong `tests/test_track_receiver.py`) được đánh dấu `@unittest.skipUnless(..., "Install streaming/requirements.txt")` vì phụ thuộc `confluent_kafka` chỉ dùng khi chạy cụm Kafka/Docker trong `services/streaming/requirements.txt`.
+
 ### Chạy cùng Kafka
 
 Cài và khởi động Docker Desktop, sau đó chạy các lệnh sau. Kafka UI tại [localhost:8080](http://localhost:8080) hiển thị input, phản hồi, escalation, sự kiện retry và tin lỗi.

@@ -683,6 +683,7 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
         })
         self.assertEqual(r_clarify["action"], "reply")
         self.assertEqual(r_clarify["intent"], "clarification")
+        self.assertEqual(r_clarify["rag_sources"], ["POL010"])
         self.assertIsNone(r_clarify["escalation_reason"])
 
         # POL007 (>350 chars) & AUTO001 (confidence < 0.90) blocked by M4 Verifier
