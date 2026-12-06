@@ -1,0 +1,125 @@
+import argparse
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .track2 import OFFICIAL_URL, TrackReceiver
+
+
+PAGE = Path(__file__).with_name("track2.html")
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def local_host(self):
+        port = self.server.server_port
+        return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def send_content(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, status, data):
+        self.send_content(status, "application/json; charset=utf-8",
+                          json.dumps(data, ensure_ascii=True).encode("utf-8"))
+
+    def do_GET(self):
+        if not self.local_host():
+            self.send_error(403)
+            return
+        request = urlsplit(self.path)
+        receiver = self.server.receiver
+        if request.path == "/":
+            self.send_content(200, "text/html; charset=utf-8", PAGE.read_bytes())
+        elif request.path == "/api/status":
+            self.send_json(200, receiver.snapshot())
+        elif request.path == "/api/events":
+            query = parse_qs(request.query)
+            try:
+                cursor = query.get("before", [None])[0]
+                before = int(cursor) if cursor is not None else None
+                if before is not None and not 0 < before < 2**63:
+                    raise ValueError()
+            except ValueError:
+                self.send_json(400, {"error": "Mốc phân trang không hợp lệ."})
+                return
+            text = query.get("q", [""])[0].strip()[:160]
+            self.send_json(200, receiver.page(before, text))
+        elif request.path == "/api/events/export":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="synapse-track2-events.jsonl"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                for line in receiver.export_events():
+                    self.wfile.write(line.encode("utf-8"))
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        elif request.path.startswith("/api/events/"):
+            raw_id = request.path.removeprefix("/api/events/")
+            row_id = int(raw_id) if raw_id.isascii() and raw_id.isdigit() and len(raw_id) <= 19 else 0
+            if row_id >= 2**63:
+                row_id = 0
+            event = receiver.event(row_id)
+            if event is None:
+                self.send_error(404)
+            else:
+                self.send_json(200, event)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path not in {"/api/connect", "/api/disconnect"}:
+            self.send_error(404)
+            return
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host")
+        if not self.local_host() or (origin and origin != f"http://{host}"):
+            self.send_error(403)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_error(415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("Yêu cầu JSON phải từ 1 đến 4096 byte.")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("Yêu cầu JSON cần là một object.")
+            if self.path == "/api/connect":
+                self.server.receiver.start(body.get("url"))
+            else:
+                self.server.receiver.disconnect()
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        self.send_json(200, self.server.receiver.snapshot())
+
+    def log_message(self, format, *args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Synapse Track 2 dashboard")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--url", default=OFFICIAL_URL, help="Prefill the dashboard URL")
+    parser.add_argument("--db", type=Path, default=Path("tmp/track2-events.sqlite3"))
+    args = parser.parse_args()
+    receiver = TrackReceiver(args.db, args.url)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler) as server:
+        server.receiver = receiver
+        print(f"Synapse dashboard · http://127.0.0.1:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            receiver.disconnect()
+
+
+if __name__ == "__main__":
+    main()
