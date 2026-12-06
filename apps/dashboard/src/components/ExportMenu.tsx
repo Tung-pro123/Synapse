@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CalendarClock, ChevronDown, Download, FileSpreadsheet, FileText, Mail, Table2 } from 'lucide-react';
+import { ChevronDown, Download, FileSpreadsheet, FileText, Table2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 
@@ -30,7 +30,7 @@ function triggerDownload(content: string, mimeType: string, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-export default function ExportMenu({ filenamePrefix, getRows, label = 'Export Report' }: ExportMenuProps) {
+export default function ExportMenu({ filenamePrefix, getRows, label = 'Xuất báo cáo' }: ExportMenuProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -87,21 +87,6 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Export Re
     window.print();
   };
 
-  const handleEmailReport = async () => {
-    setOpen(false);
-    const rows = await getRows();
-    const subject = encodeURIComponent(`Synapse AI Report (${filenamePrefix})`);
-    const body = encodeURIComponent(`Tổng số bản ghi trong báo cáo: ${rows.length} dòng.`);
-    window.open(`mailto:?subject=${subject}&body=${body}`, '_blank');
-    toast.success('Đã mở trình gửi Email với tóm tắt báo cáo');
-  };
-
-  const handleScheduleWeekly = () => {
-    setOpen(false);
-    localStorage.setItem('synapse_weekly_report', 'enabled');
-    toast.success('Đã bật lịch gửi báo cáo định kỳ mỗi thứ Hai (08:00 AM)');
-  };
-
   return (
     <div ref={containerRef} className="relative">
       <Button
@@ -116,15 +101,15 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Export Re
       </Button>
 
       {open && (
-        <div className="absolute right-0 mt-2 w-52 z-50 rounded-xl border border-border bg-popover text-popover-foreground shadow-xl py-1.5">
-          <p className="px-3 py-1.5 text-xs font-medium text-muted-foreground">Export report</p>
+        <div className="absolute right-0 mt-2 w-48 z-50 rounded-xl border border-border bg-popover text-popover-foreground shadow-xl py-1.5">
+          <p className="px-3 py-1.5 text-xs font-medium text-muted-foreground">Định dạng xuất</p>
 
           <button
             type="button"
             onClick={handleExportPDF}
             className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
           >
-            <FileText size={14} className="text-muted-foreground" /> PDF report
+            <FileText size={14} className="text-muted-foreground" /> In / Lưu PDF
           </button>
 
           <button
@@ -132,7 +117,7 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Export Re
             onClick={handleExportExcel}
             className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
           >
-            <FileSpreadsheet size={14} className="text-muted-foreground" /> Excel workbook
+            <FileSpreadsheet size={14} className="text-muted-foreground" /> Bảng tính Excel
           </button>
 
           <button
@@ -140,25 +125,7 @@ export default function ExportMenu({ filenamePrefix, getRows, label = 'Export Re
             onClick={handleExportCSV}
             className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
           >
-            <Table2 size={14} className="text-muted-foreground" /> CSV export
-          </button>
-
-          <div className="my-1 border-t border-border" />
-
-          <button
-            type="button"
-            onClick={handleEmailReport}
-            className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
-          >
-            <Mail size={14} className="text-muted-foreground" /> Email report
-          </button>
-
-          <button
-            type="button"
-            onClick={handleScheduleWeekly}
-            className="w-full flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted transition-colors"
-          >
-            <CalendarClock size={14} className="text-muted-foreground" /> Schedule weekly report
+            <Table2 size={14} className="text-muted-foreground" /> Tệp CSV
           </button>
         </div>
       )}

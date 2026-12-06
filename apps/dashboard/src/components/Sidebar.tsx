@@ -4,10 +4,8 @@ import {
   LayoutDashboard,
   MessageSquare,
   ScrollText,
-  Search,
   Sparkles,
 } from 'lucide-react';
-import { Input } from '@/components/ui/input';
 
 export type NavTab = 'live' | 'conversations' | 'escalate' | 'logs' | 'demo' | 'profile' | 'err404' | 'err500';
 
@@ -58,20 +56,6 @@ export default function Sidebar({
             </span>
           )}
         </div>
-
-        {/* Search */}
-        {!collapsed && (
-          <div className="relative">
-            <Search className="absolute left-2.5 top-2.5 text-muted-foreground" size={14} />
-            <Input
-              placeholder="Tìm nhanh..."
-              className="h-8 pl-8 pr-10 text-xs bg-background border-border"
-            />
-            <kbd className="absolute right-2 top-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded border border-border bg-muted text-muted-foreground">
-              ⌘K
-            </kbd>
-          </div>
-        )}
 
         {/* 5 Core LumaPlay Tabs */}
         <div className="space-y-1">

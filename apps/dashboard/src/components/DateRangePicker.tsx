@@ -16,33 +16,15 @@ interface DateRangePickerProps {
 const PRESETS: { id: string; label: string; getRange: (now: Date) => { from: Date; to: Date } }[] = [
   {
     id: 'today',
-    label: 'Today',
+    label: 'Hôm nay',
     getRange: (now) => {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       return { from: d, to: d };
     },
   },
   {
-    id: 'yesterday',
-    label: 'Yesterday',
-    getRange: (now) => {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-      return { from: d, to: d };
-    },
-  },
-  {
-    id: 'this_week',
-    label: 'This Week',
-    getRange: (now) => {
-      const day = now.getDay();
-      const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() - day);
-      const to = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      return { from, to };
-    },
-  },
-  {
     id: 'last_7',
-    label: 'Last 7 Days',
+    label: '7 ngày qua',
     getRange: (now) => ({
       from: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6),
       to: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
@@ -50,7 +32,7 @@ const PRESETS: { id: string; label: string; getRange: (now: Date) => { from: Dat
   },
   {
     id: 'last_28',
-    label: 'Last 28 Days',
+    label: '28 ngày qua',
     getRange: (now) => ({
       from: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 27),
       to: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
@@ -58,37 +40,21 @@ const PRESETS: { id: string; label: string; getRange: (now: Date) => { from: Dat
   },
   {
     id: 'this_month',
-    label: 'This Month',
+    label: 'Tháng này',
     getRange: (now) => ({
       from: new Date(now.getFullYear(), now.getMonth(), 1),
-      to: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
-    }),
-  },
-  {
-    id: 'last_month',
-    label: 'Last Month',
-    getRange: (now) => ({
-      from: new Date(now.getFullYear(), now.getMonth() - 1, 1),
-      to: new Date(now.getFullYear(), now.getMonth(), 0),
-    }),
-  },
-  {
-    id: 'this_year',
-    label: 'This Year',
-    getRange: (now) => ({
-      from: new Date(now.getFullYear(), 0, 1),
       to: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
     }),
   },
 ];
 
 const MONTHS = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
+  'Tháng 1', 'Tháng 2', 'Tháng 3', 'Tháng 4', 'Tháng 5', 'Tháng 6',
+  'Tháng 7', 'Tháng 8', 'Tháng 9', 'Tháng 10', 'Tháng 11', 'Tháng 12',
 ];
 
 function formatShortDate(d: Date): string {
-  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  return d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
 function sameDay(a: Date, b: Date): boolean {

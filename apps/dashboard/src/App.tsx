@@ -12,7 +12,6 @@ import DateRangePicker, { type DateRange } from './components/DateRangePicker';
 import DemoEvaluation from './components/DemoEvaluation';
 import ErrorPage, { DashboardErrorBoundary } from './components/ErrorPage';
 import EscalationQueue from './components/EscalationQueue';
-import ExportMenu, { type ExportRow } from './components/ExportMenu';
 import LiveMetrics from './components/LiveMetrics';
 import ProfileSettings from './components/ProfileSettings';
 import Sidebar, { type NavTab } from './components/Sidebar';
@@ -131,21 +130,6 @@ export function App() {
   const goToDashboard = () => {
     window.history.pushState({}, '', '/');
     setActiveTab('live');
-  };
-
-  const fetchGlobalExportRows = async (): Promise<ExportRow[]> => {
-    if (activeTab === 'escalate') {
-      const res = await fetch(`${API_BASE_URL}/api/escalations?status=all`);
-      return res.ok ? await res.json() : [];
-    }
-    if (activeTab === 'logs') {
-      const res = await fetch(`${API_BASE_URL}/api/wss/logs?limit=200`);
-      if (!res.ok) return [];
-      const data = await res.json();
-      return data.raw_events || [];
-    }
-    const res = await fetch(`${API_BASE_URL}/api/messages?limit=200`);
-    return res.ok ? await res.json() : [];
   };
 
   if (checkingAuth) {
@@ -285,13 +269,9 @@ export function App() {
             {activeTab !== 'profile' && (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-bold tracking-tight">{TAB_TITLES[activeTab]}</h1>
-                <div className="flex items-center gap-2">
+                {(activeTab === 'live' || activeTab === 'escalate') && (
                   <DateRangePicker value={dateRange} onChange={setDateRange} />
-                  <ExportMenu
-                    filenamePrefix={`lumaplay-${activeTab}-${dateRange.label.toLowerCase().replace(/\s+/g, '-')}`}
-                    getRows={fetchGlobalExportRows}
-                  />
-                </div>
+                )}
               </div>
             )}
 
