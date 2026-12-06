@@ -54,6 +54,7 @@ export function useTitleCatalog() {
     if (!sourceUri) return '';
     const clean = sourceUri.replace(/^kb:\/\/lumaplay\//i, '').trim();
     const upper = clean.toUpperCase();
+    if (upper.startsWith('TREND_')) return 'Xu hướng phim · Track 2';
     return catalog.sources[upper] || catalog.films[upper] || `Tài liệu ${clean}`;
   };
 

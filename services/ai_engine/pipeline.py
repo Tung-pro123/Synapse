@@ -26,7 +26,7 @@ ACTION_MAP = {
     "handoff": "escalate",
     "ignore": "ignore",
 }
-ENGINE_REVISION = "track2-context-and-relevance-v2"
+ENGINE_REVISION = "track2-film-feedback-v3"
 
 CONTRACT_INTENT_MAP = {
     "schedule": "schedule_lookup",
@@ -47,7 +47,10 @@ CONTRACT_INTENT_MAP = {
     "spoiler": "qa_inquiry",
     "off_topic": "off_topic",
     "spam": "spam",
-    "out_of_scope_ranking": "out_of_scope_inquiry",
+    "film_trends": "film_trends",
+    "film_feedback_stats": "film_feedback_stats",
+    "ranking_views": "out_of_scope_inquiry",
+    "ranking_ratings": "out_of_scope_inquiry",
     "general": "general_inquiry",
 }
 
@@ -61,6 +64,8 @@ class LumaResponseEngine:
         llm_client: RotatingLLMClient | None = None,
         db_path: Path | str | None = None,
         embed_client: OllamaEmbeddingClient | None = None,
+        trend_archive: Path | str | None = None,
+        engagement_db: Path | str | None = None,
     ) -> None:
         self.kb = kb or KnowledgeBase.load_default()
         self.llm_client = llm_client or RotatingLLMClient()
@@ -71,6 +76,8 @@ class LumaResponseEngine:
         else:
             self.embed_client = OllamaEmbeddingClient(enabled=True)
         self.db_path = Path(db_path) if db_path else None
+        self.trend_archive = Path(trend_archive) if trend_archive else self.db_path
+        self.engagement_db = Path(engagement_db) if engagement_db else None
         self.memory = ConversationMemory(db_path=self.db_path)
         self._lock = threading.RLock()
         self._idempotency_cache: dict[str, dict[str, Any]] = {}
@@ -204,7 +211,10 @@ class LumaResponseEngine:
 
         # 4. Run M3 -> M1 -> M2 -> M4
         ctx = resolve_context(normalized_input, self.kb, self.memory, llm_client=self.llm_client)
-        retrieval = retrieve(ctx, self.kb, embed_client=self.embed_client)
+        retrieval = retrieve(
+            ctx, self.kb, embed_client=self.embed_client, trend_archive=self.trend_archive,
+            engagement_db=self.engagement_db,
+        )
         draft = generate_draft(
             ctx, retrieval, self.kb, llm_client=None if ctx.context_resolution == "llm" else self.llm_client,
         )

@@ -11,6 +11,7 @@ from .generator import DraftResponse, MAX_PUBLIC_REPLY_CHARS
 from .kb import KnowledgeBase
 from .retriever import RetrievalResult
 from .text_utils import format_vn_datetime, strip_accents
+from .trends import DASHBOARD_SOURCE_TABLE, SOURCE_TABLE
 
 TIME_FACT_RE = re.compile(r"\b(\d{1,2}:\d{2})\b")
 PRICE_FACT_RE = re.compile(
@@ -93,7 +94,8 @@ def verify_response(
     citations_exist = True
     citations_valid_at_time = True
     for cid in draft.citations:
-        if kb.get_record(cid) is None:
+        dynamic_trend = valid_by_id.get(cid, {}).get("source_table") in {SOURCE_TABLE, DASHBOARD_SOURCE_TABLE}
+        if not dynamic_trend and kb.get_record(cid) is None:
             citations_exist = False
             citations_valid_at_time = False
             issues.append(f"Mã nguồn '{cid}' không tồn tại trong kho tri thức.")
@@ -124,6 +126,11 @@ def verify_response(
 
     facts_consistent = True
     if draft.recommended_action == "auto_reply" and draft.citations and citations_valid_at_time:
+        for cid in draft.citations:
+            source = valid_by_id[cid]
+            if source.get("source_table") in {SOURCE_TABLE, DASHBOARD_SOURCE_TABLE} and answer_text != source["answer"]:
+                facts_consistent = False
+                issues.append("Câu trả lời không khớp với thống kê Track 2.")
         cited_corpus = " ".join(_source_evidence_corpus(valid_by_id[cid]) for cid in draft.citations)
         cited_number_tokens = {_normalize_digits(tok) for tok in NUMBER_TOKEN_RE.findall(cited_corpus)}
 

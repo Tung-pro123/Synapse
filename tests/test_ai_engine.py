@@ -2,10 +2,12 @@
 
 import io
 import json
+import sqlite3
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +18,7 @@ from apps.dashboard.track2 import TrackReceiver
 from services.ai_engine import LumaResponseEngine, OllamaEmbeddingClient, respond
 from services.ai_engine.kb import DEFAULT_MOCK_KB, KnowledgeBase
 from services.ai_engine.llm_client import RotatingLLMClient
+from services.ai_engine.trends import resolve_trend_source
 from services.streaming.pipeline import RateLimiter, process_batch, process_message
 
 
@@ -814,6 +817,54 @@ class OfficialWorkbookAndPolicyTests(unittest.TestCase):
                 self.assertEqual(res["rag_sources"], [])
                 self.assertEqual(res["escalation_reason"], "no_valid_source")
                 self.assertLess(res["confidence"], 0.5)
+
+    def test_film_trends_use_deduplicated_track_data_at_question_time(self) -> None:
+        with TemporaryDirectory() as directory:
+            archive = Path(directory) / "track.sqlite3"
+
+            def event(key, film, platform, created, sentiment="positive", environment="OFFICIAL"):
+                return json.dumps({
+                    "type": "event", "track_id": "track_2", "environment": environment, "business_event_id": key,
+                    "payload": {
+                        "pipeline_stage": "ANALYZED_ONLY", "film_id": film, "platform": platform,
+                        "created_at": created, "sentiment": sentiment,
+                    },
+                })
+
+            early = "2026-10-26 15:00:00"
+            frame = event("one", "FILM002", "youtube", early)
+            later = event("future", "FILM001", "youtube", "2026-10-28 09:00:00")
+            frames = [
+                frame, frame, later,
+                event("demo", "FILM001", "youtube", early, environment="DEMO"),
+                event("complaint", "FILM003", "tiktok", early, sentiment="negative"),
+            ]
+            with closing(sqlite3.connect(archive)) as db, db:
+                db.execute("CREATE TABLE track_events (id INTEGER PRIMARY KEY, envelope TEXT, received_at TEXT)")
+                db.executemany("INSERT INTO track_events (envelope) VALUES (?)", [(row,) for row in frames])
+
+            self.engine.trend_archive = archive
+            now = "2026-10-27 12:24:22"
+
+            def ask(text):
+                return self.engine.process_envelope({"content": text, "created_at": now, "film_id": "FILM001"})
+
+            hot = ask("Phim nào hiện nnay đang hot nhất?")
+            self.assertEqual(hot["action"], "reply")
+            self.assertIn("Chuyến Xe Cuối dẫn đầu với 1 bình luận tích cực", hot["answer"])
+            self.assertTrue(hot["guardrail_passed"])
+            self.assertIsNone(hot["trace"]["resolved_context"]["film_id"])
+            citation = hot["rag_sources"][0]
+            self.assertEqual(resolve_trend_source(citation, archive, self.kb)["answer"], hot["answer"])
+
+            tiktok = ask("Phim nào bị chê nhiều nhất hôm qua trên TikTok?")
+            self.assertIn("Thành Phố Không Ngủ dẫn đầu với 1 bình luận tiêu cực", tiktok["answer"])
+            self.assertIn("100.0% (1/1)", ask("Phim nào có tỷ lệ tích cực cao nhất?")["answer"])
+            self.assertIn("1 bình luận", ask("Phim được thảo luận nhiều nhất trên YouTube?")["answer"])
+            self.assertEqual(ask("Phim nào hot nhất hôm nay?")["action"], "escalate")
+            self.assertEqual(ask("Phim nào hot nhất trên Instagram?")["intent"], "clarification")
+            self.assertIn("chưa có thống kê lượt xem", ask("Phim nào nhiều lượt xem nhất?")["answer"])
+            self.assertIn("chưa có bảng xếp hạng theo sao", ask("Phim nào được 5 sao nhiều nhất?")["answer"])
 
     def test_film_id_general_schedule_movie_fallback_and_intents(self) -> None:
         # Movie FILM401 ("phim này khi nào chiếu") resolves release_at + KB2684 instead of asking for film/episode

@@ -1,9 +1,11 @@
 from io import BytesIO
+import asyncio
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import openpyxl
@@ -85,6 +87,66 @@ class ModuleApiAndEvaluationTests(unittest.TestCase):
         self.assertGreaterEqual(out["system"]["pass_rate"], 90.0)
         self.assertGreaterEqual(out["system"]["f1_score"], out["baseline"]["f1_score"])
         self.assertGreater(out["baseline"]["passed"], 0)
+
+    def test_film_reviews_and_conversation_use_the_same_engagement_counts(self) -> None:
+        with patch.dict(os.environ, {"SYNAPSE_TRACK_DB": "", "SYNAPSE_TRACK_URL": "", "SYNAPSE_LLM_URL": ""}):
+            with TestClient(dashboard_api.app) as client:
+                def send(text, film_id="FILM002", time="2026-09-28 16:15:32", request_id=None):
+                    payload = {
+                        "conversation_id": "film-feedback-demo",
+                        "text": text,
+                        "film_id": film_id,
+                        "question_time": time,
+                    }
+                    if request_id:
+                        payload["request_id"] = request_id
+                    return client.post("/api/chat/send", json=payload).raise_for_status().json()
+
+                legacy = client.post("/api/events", json={
+                    "message_id": "DEMO_legacy_review", "conversation_id": "legacy",
+                    "user_id": "SOC_DEMO_ANON", "channel": "youtube", "text": "Phim rất hay",
+                    "timestamp": "2026-09-28T16:15:32+07:00", "action": "escalate",
+                    "intent": "general_inquiry", "sentiment": "neutral", "metadata": {"film_id": "FILM002"},
+                }).raise_for_status()
+                self.assertEqual(legacy.status_code, 200)
+                self.assertEqual(asyncio.run(dashboard_api.repair_demo_film_responses()), 1)
+                self.assertEqual(asyncio.run(dashboard_api.repair_demo_film_responses()), 0)
+                fixed = client.get("/api/conversations/legacy").raise_for_status().json()["messages"][0]
+                self.assertEqual(fixed["sentiment"], "positive")
+                self.assertIn("Chuyến Xe Cuối", fixed["reply_text"])
+
+                request_id = str(uuid4())
+                praise = send("Phim hay", request_id=request_id)
+                self.assertEqual(praise["intent"], "feedback_positive")
+                self.assertEqual(praise["sentiment"], "positive")
+                self.assertEqual(send("Phim hay", request_id=request_id)["message_id"], praise["message_id"])
+                self.assertEqual(send("Phim không hay")["sentiment"], "negative")
+                self.assertEqual(send("Phim bình thường")["sentiment"], "neutral")
+                client.post("/api/events", json={
+                    "message_id": "DEMO_legacy_question", "conversation_id": "legacy",
+                    "user_id": "SOC_DEMO_ANON", "channel": "youtube", "text": "Phim này có hay ko bạn ?",
+                    "timestamp": "2026-09-28T16:15:32+07:00", "action": "escalate",
+                    "intent": "general_inquiry", "sentiment": "neutral", "metadata": {"film_id": "FILM002"},
+                }).raise_for_status()
+                self.assertEqual(asyncio.run(dashboard_api.repair_demo_film_responses()), 1)
+                history = client.get("/api/conversations/legacy").raise_for_status().json()["messages"]
+                repaired_question = next(m for m in history if m["message_id"] == "DEMO_legacy_question")
+                self.assertIn("4 bình luận", repaired_question["reply_text"])
+                self.assertEqual(repaired_question["intent"], "film_feedback_stats")
+                opinion = send("Phim này có hay ko bạn ?", film_id="")
+                self.assertEqual(opinion["intent"], "film_feedback_stats")
+                self.assertIn("4 bình luận (2 tích cực, 1 trung tính, 1 tiêu cực)", opinion["reply_text"])
+                self.assertIn("50.0%", opinion["reply_text"])
+                self.assertIn("4 bình luận giả lập", opinion["reply_text"])
+                source = client.get(f"/api/kb/source/{opinion['rag_sources'][0]}").raise_for_status().json()
+                self.assertIn("4 bình luận", source["content"])
+                self.assertTrue(opinion["guardrail_passed"])
+                historical = send("Bao nhiêu lượt tương tác?", time="2026-09-27 12:00:00")
+                self.assertIn("Chưa ghi nhận bình luận", historical["reply_text"])
+                self.assertEqual(send("Bao nhiêu lượt tương tác?")["intent"], "film_feedback_stats")
+                self.assertEqual(send("Phim này đang hot không?")["intent"], "film_feedback_stats")
+                film = client.get("/api/analytics/trends").raise_for_status().json()["top_films"][0]
+                self.assertEqual((film["film_id"], film["total"], film["positive"], film["demo"]), ("FILM002", 4, 2, 4))
 
     def test_api_eval_validate_kb_update_overview_and_export(self) -> None:
         async def noop_load(*_args, **_kwargs):

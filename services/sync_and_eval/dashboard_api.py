@@ -17,7 +17,7 @@ import sqlite3
 import time
 import unicodedata
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,6 +30,10 @@ from pydantic import BaseModel, Field
 from services.ai_engine import LumaResponseEngine
 from services.ai_engine.llm_client import RotatingLLMClient
 from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime
+from services.ai_engine.feedback import film_feedback_question, film_review_sentiment
+from services.ai_engine.trends import (
+    DASHBOARD_COMMENT_SQL, dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
+)
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
 from services.sync_and_eval.evaluation import (
     list_testsets as eval_list_testsets,
@@ -46,8 +50,12 @@ _fallback_engine: LumaResponseEngine | None = None
 
 def _get_fallback_engine() -> LumaResponseEngine:
     global _fallback_engine
-    if _fallback_engine is None:
-        _fallback_engine = LumaResponseEngine(llm_client=RotatingLLMClient(provider="none", api_keys=[]))
+    if _fallback_engine is None or _fallback_engine.engagement_db != DB_PATH:
+        _fallback_engine = LumaResponseEngine(
+            llm_client=RotatingLLMClient(provider="none", api_keys=[]),
+            trend_archive=_track_archive_path(),
+            engagement_db=DB_PATH,
+        )
     return _fallback_engine
 
 
@@ -165,6 +173,7 @@ class ChatSendRequest(BaseModel):
     question_time: str = "2026-09-28 16:15:32"
     platform: str = "youtube"
     reviewed_by: str = "Admin_CSKH"
+    request_id: UUID | None = None
 
 
 class KbUpdateRequest(BaseModel):
@@ -380,6 +389,7 @@ async def lifespan(_: FastAPI):
     try:
         await _ensure_official_kb_loaded()
         await _sync_excel_and_reload_engines()
+        await repair_demo_film_responses()
     except Exception:
         LOG.exception("Failed to preload official KB tables into dashboard DB")
     archive = os.getenv("SYNAPSE_TRACK_DB")
@@ -535,6 +545,77 @@ async def ingest_event(
         record["track"] = live_ref[2]
     await manager.broadcast({"type": "new_event", "data": record})
     return record
+
+
+async def repair_demo_film_responses() -> int:
+    """Reprocess pending simulated reviews and engagement questions from older engines."""
+    async with get_db() as db:
+        rows = await (await db.execute("""
+            SELECT m.*, f.title AS film_title
+            FROM messages m JOIN ai_results a USING (message_id)
+            JOIN escalations e USING (message_id)
+            LEFT JOIN kb_films f ON f.film_id = upper(json_extract(m.metadata_json, '$.film_id'))
+            WHERE substr(m.message_id, 1, 5) = 'DEMO_' AND m.user_id = 'SOC_DEMO_ANON'
+              AND a.intent IN ('general_inquiry', 'out_of_scope_inquiry')
+              AND a.action = 'escalate' AND e.status = 'pending'
+        """)).fetchall()
+
+    repaired = 0
+    for row in rows:
+        text = row["raw_text"]
+        is_trend = ranking_intent(text) == "film_trends"
+        is_engagement = film_feedback_question(text)
+        is_review = film_review_sentiment(
+            text, has_film=bool(row["film_title"]), film_title=row["film_title"] or "",
+        ) is not None
+        if not (is_trend or is_engagement or is_review):
+            continue
+        metadata = json.loads(row["metadata_json"])
+        engine = _get_fallback_engine()
+        result = await asyncio.to_thread(engine.process_envelope, {
+            "message_id": row["message_id"],
+            "conversation_id": row["conversation_id"],
+            "content": text,
+            "film_id": metadata.get("film_id"),
+            "created_at": row["created_at"],
+        })
+        if result["action"] != "reply" or not result["guardrail_passed"] or result["intent"] not in {
+            "feedback_positive", "feedback_review", "film_trends", "film_feedback_stats",
+        }:
+            continue
+        resolved = result["trace"]["resolved_context"]
+        metadata["film_id"] = resolved["film_id"]
+        metadata["context_applied"] = resolved["used_history"]
+        metadata["context_resolution"] = resolved["context_resolution"]
+        metadata["generation_mode"] = result["trace"]["generation_mode"]
+        metadata["trace_steps"] = [
+            f"Đã xử lý lại tại thời điểm hỏi {row['created_at']}.",
+            f"Nguồn trích dẫn: {', '.join(result['rag_sources'])}.",
+        ]
+        async with get_db() as db:
+            updated = await db.execute("""
+                UPDATE ai_results SET action = 'reply', intent = ?, sentiment = ?, confidence = ?,
+                       reply_text = ?, rag_sources = ?, guardrail_passed = ?, latency_ms = ?
+                WHERE message_id = ? AND action = 'escalate'
+                  AND intent IN ('general_inquiry', 'out_of_scope_inquiry')
+                  AND EXISTS (SELECT 1 FROM escalations WHERE message_id = ? AND status = 'pending')
+            """, (
+                result["intent"], result["sentiment"], result["confidence"], result["reply_text"],
+                json.dumps(result["rag_sources"]), result["guardrail_passed"], result["latency_ms"],
+                row["message_id"], row["message_id"],
+            ))
+            if updated.rowcount:
+                await db.execute(
+                    "UPDATE messages SET metadata_json = ? WHERE message_id = ?",
+                    (json.dumps(metadata, ensure_ascii=False), row["message_id"]),
+                )
+                await db.execute("""
+                    UPDATE escalations SET status = 'dismissed', reviewed_by = 'system',
+                           reviewed_at = ? WHERE message_id = ? AND status = 'pending'
+                """, (utc_now_iso(), row["message_id"]))
+                repaired += 1
+            await db.commit()
+    return repaired
 
 
 async def import_track_results(source: Path) -> None:
@@ -821,6 +902,21 @@ async def reload_dataset_from_excel() -> dict[str, Any]:
 async def get_kb_source_detail(source_id: str) -> dict[str, Any]:
     """Return full text and validity window for a cited kb://lumaplay/... source (Module 02)."""
     clean_id = source_id.replace("kb://lumaplay/", "").strip()
+    if clean_id.startswith("TREND_"):
+        source = await asyncio.to_thread(
+            lambda: resolve_trend_source(clean_id, _track_archive_path(), _get_fallback_engine().kb, DB_PATH)
+        )
+        if source is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy số liệu xu hướng.")
+        return {
+            "source_id": clean_id,
+            "source_uri": f"kb://lumaplay/{clean_id}",
+            "table": source["source_table"],
+            "title": source["title"],
+            "content": source["content"],
+            "valid_from": "",
+            "valid_to": source["valid_to"],
+        }
     async with get_db() as db:
         kb = await (
             await db.execute(
@@ -1393,6 +1489,7 @@ async def get_film_sentiment_trends(
 ) -> dict[str, Any]:
     """Day-by-day comment movement from stored comment timestamps, not ingest time."""
     start_dt, end_dt = _window_bounds(start_date, end_date)
+    track = await asyncio.to_thread(read_track_comments, _track_archive_path())
     async with get_db() as db:
         film_rows = await (await db.execute("SELECT film_id, title, genre FROM kb_films")).fetchall()
         catalog = {
@@ -1403,17 +1500,7 @@ async def get_film_sentiment_trends(
             ),
             "kb_knowledge": int((await (await db.execute("SELECT COUNT(*) AS cnt FROM kb_knowledge")).fetchone())["cnt"]),
         }
-        msg_rows = await (
-            await db.execute(
-                """
-                SELECT m.message_id, m.channel, m.raw_text, m.metadata_json, m.created_at,
-                       a.sentiment, a.intent
-                FROM messages m
-                JOIN ai_results a ON m.message_id = a.message_id
-                WHERE a.intent != 'human_support_reply'
-                """
-            )
-        ).fetchall()
+        msg_rows = await (await db.execute(DASHBOARD_COMMENT_SQL)).fetchall()
 
     film_lookup = {
         str(r["film_id"]).upper(): {"title": r["title"] or r["film_id"], "genre": r["genre"] or "Phim"}
@@ -1423,8 +1510,34 @@ async def get_film_sentiment_trends(
 
     parsed: list[tuple[Any, datetime | None, str]] = []
     moments: list[datetime] = []
+    comments = []
+    track_ids = {
+        key for row in track.comments for key in (row["message_id"], row["original_message_id"])
+    } if track is not None else set()
     for row in msg_rows:
+        sentiment = dashboard_comment_sentiment(row)
+        if sentiment is None or row["message_id"] in track_ids:
+            continue
         moment, raw_ts = _message_moment(row["metadata_json"], row["created_at"])
+        meta = json.loads(row["metadata_json"] or "{}")
+        comments.append((
+            {
+                **dict(row), "sentiment": sentiment,
+                "film_id": str(meta.get("film_id") or "").strip().upper(),
+                "demo": row["message_id"].startswith("DEMO_"),
+            },
+            moment,
+            raw_ts,
+        ))
+    if track is not None:
+        intent_by_id = {row["message_id"]: row["intent"] for row in msg_rows}
+        comments.extend(
+            ({**row, "intent": intent_by_id.get(row["original_message_id"]) or row["intent"]},
+             parse_iso_datetime(row["created_at"]), row["created_at"])
+            for row in track.comments
+        )
+
+    for row, moment, raw_ts in comments:
         if not _in_window(moment, start_dt, end_dt):
             continue
         parsed.append((row, moment, raw_ts))
@@ -1470,11 +1583,7 @@ async def get_film_sentiment_trends(
         slot["total"] += 1
         slot[sent] += 1
 
-        try:
-            meta = json.loads(row["metadata_json"] or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        fid = str(meta.get("film_id") or "").strip().upper()
+        fid = row["film_id"]
         if fid:
             item = film_stats.get(fid)
             if item is None:
@@ -1489,10 +1598,12 @@ async def get_film_sentiment_trends(
                     "negative": 0,
                     "earlier": 0,
                     "recent": 0,
+                    "demo": 0,
                 }
                 film_stats[fid] = item
             item["total"] += 1
             item[sent] += 1
+            item["demo"] += int(row["demo"])
             if moment is not None and split_at is not None:
                 item["recent" if moment >= split_at else "earlier"] += 1
 
@@ -1532,6 +1643,7 @@ async def get_film_sentiment_trends(
             "positive": item["positive"],
             "neutral": item["neutral"],
             "negative": item["negative"],
+            "demo": item["demo"],
             "positive_rate": pos_rate,
             "benchmark_diff": round(pos_rate - overall_positive_rate, 1),
         })
@@ -1563,6 +1675,17 @@ async def get_film_sentiment_trends(
     def _iso(value: datetime | None) -> str:
         return value.isoformat(timespec="seconds") if value is not None else ""
 
+    latest_event = None
+    if track is not None and track.latest_event:
+        event = track.latest_event
+        fid = event["film_id"]
+        latest_event = {
+            key: event[key] for key in ("message_id", "film_id", "channel", "sentiment", "received_at", "duplicate")
+        }
+        latest_event["film_title"] = film_lookup.get(fid, {}).get("title") or fid
+        latest_event["film_total"] = film_stats.get(fid, {}).get("total")
+        latest_event["film_positive"] = film_stats.get(fid, {}).get("positive")
+
     return {
         "summary": {
             "total_analyzed": total_all,
@@ -1590,6 +1713,7 @@ async def get_film_sentiment_trends(
         "falling": falling,
         "topics": topics,
         "positive_highlights": [item for _, item in highlights[:8]],
+        "latest_track_event": latest_event,
     }
 
 
@@ -2302,12 +2426,18 @@ def _normalize_question_time(raw_time: str) -> str:
 @app.post("/api/demo/query")
 async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
     """Run the official M1-M4 LumaResponseEngine with time-travel, history, and Excel auto-sync."""
+    return await run_demo_query(body)
+
+
+async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None) -> dict[str, Any]:
     await _sync_excel_and_reload_engines()
     q_text = body.question.strip()
     q_time = body.question_time.strip()
     iso_time = _normalize_question_time(q_time)
     conv_id = body.conversation_id or f"CONV_DEMO_{uuid4().hex[:6]}"
     film_id = body.film_id.strip().upper()
+    request_key = f"{conv_id}:{request_id}" if request_id else None
+    msg_id = f"DEMO_{hashlib.sha256(request_key.encode()).hexdigest()[:32] if request_key else uuid4().hex[:8]}"
 
     history_turns: list[dict[str, Any]] = []
     parent_msg_id: str | None = None
@@ -2318,10 +2448,10 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
                 SELECT m.message_id, m.raw_text, m.metadata_json, m.created_at, a.intent, a.reply_text
                 FROM messages m
                 JOIN ai_results a ON m.message_id = a.message_id
-                WHERE m.conversation_id = ?
+                WHERE m.conversation_id = ? AND m.message_id != ?
                 ORDER BY a.id ASC
                 """,
-                (conv_id,),
+                (conv_id, msg_id),
             )
         ).fetchall()
         for pr in prev_rows:
@@ -2336,7 +2466,6 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
                 "film_id": meta.get("film_id"),
             })
 
-    msg_id = f"DEMO_{uuid4().hex[:8]}"
     envelope = {
         "type": "event",
         "run_id": f"demo_{conv_id}",
@@ -2357,18 +2486,25 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
         },
     }
 
-    llm_base = os.getenv("SYNAPSE_LLM_URL") or os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768")
-    try:
-        result = await request_collector("POST", "respond", envelope, base_url=llm_base)
-    except HTTPException:
+    is_ranking = ranking_intent(q_text) is not None
+    is_review = film_review_sentiment(q_text, has_film=True) is not None
+    if is_ranking or is_review or film_feedback_question(q_text):
+        result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
+    else:
+        llm_base = os.getenv("SYNAPSE_LLM_URL") or os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768")
         try:
-            result = await request_collector("POST", "respond", envelope)
+            result = await request_collector("POST", "respond", envelope, base_url=llm_base)
         except HTTPException:
-            result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
+            try:
+                result = await request_collector("POST", "respond", envelope)
+            except HTTPException:
+                result = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
 
     resolved_ctx = result.get("trace", {}).get("resolved_context", {})
     context_applied = bool(resolved_ctx.get("used_history"))
-    resolved_film = resolved_ctx.get("film_id") or (film_id or None)
+    resolved_film = resolved_ctx.get("film_id")
+    if not is_ranking:
+        resolved_film = resolved_film or (film_id or None)
     action = result.get("action")
     if action not in {"reply", "ignore", "escalate"}:
         action = "escalate"
@@ -2440,14 +2576,15 @@ async def post_official_event(payload: MockEventPayload) -> dict[str, Any]:
 async def send_chat_message(body: ChatSendRequest) -> dict[str, Any]:
     """Handle sending a follow-up viewer question (M3) or an Admin CSKH manual reply."""
     if body.mode == "viewer":
-        return await query_lumaplay_time_machine(
+        return await run_demo_query(
             DemoQueryRequest(
                 question=body.text,
                 film_id=body.film_id,
                 question_time=body.question_time,
                 conversation_id=body.conversation_id,
                 platform=body.platform,
-            )
+            ),
+            request_id=body.request_id,
         )
 
     msg_id = f"ADMIN_{uuid4().hex[:8]}"

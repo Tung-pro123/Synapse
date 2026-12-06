@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from datetime import datetime
 import re
 from typing import Any
@@ -11,10 +12,11 @@ from .context import ResolvedContext
 from .embeddings import OllamaEmbeddingClient
 from .kb import KnowledgeBase, hybrid_rank_cached
 from .text_utils import format_vn_datetime, parse_iso_datetime, strip_accents
+from .trends import build_trend_query, film_feedback_source, trend_source
 
 INACTIVE_STATUSES = {"cancelled", "canceled", "expired", "inactive", "superseded", "archived", "deleted"}
 SHORT_CIRCUIT_INTENTS = {
-    "spam", "legal", "security", "refund_complaint", "out_of_scope_ranking", "complaint", "content_request",
+    "spam", "legal", "security", "refund_complaint", "ranking_views", "ranking_ratings", "complaint", "content_request",
 }
 
 
@@ -154,6 +156,8 @@ def retrieve(
     ctx: ResolvedContext,
     kb: KnowledgeBase,
     embed_client: OllamaEmbeddingClient | None = None,
+    trend_archive: Path | None = None,
+    engagement_db: Path | None = None,
 ) -> RetrievalResult:
     """Execute time-aware retrieval over all LumaPlay tables (M1)."""
     policies: list[dict[str, Any]] = []
@@ -174,6 +178,19 @@ def retrieve(
                     snapshot=pol,
                 )
             )
+
+    if ctx.intent in {"film_trends", "film_feedback_stats"} and not ctx.is_brand_account and not ctx.needs_clarification:
+        query = build_trend_query(ctx.raw_content, ctx.as_of_time, ctx.effective_query_time)
+        source = None
+        if query:
+            if ctx.intent == "film_feedback_stats" and ctx.film_id:
+                source = film_feedback_source(trend_archive, engagement_db, kb, ctx.film_id, query)
+            else:
+                source = trend_source(trend_archive, kb, query)
+        return RetrievalResult(
+            valid_sources=[source] if source else [], excluded_sources=excluded, policies=policies,
+            retrieval_mode="track2_trends" if query else "unsupported_trend_filter",
+        )
 
     if ctx.is_brand_account or ctx.needs_clarification or ctx.intent in SHORT_CIRCUIT_INTENTS:
         return RetrievalResult(valid_sources=[], excluded_sources=excluded, policies=policies)
@@ -201,7 +218,7 @@ def retrieve(
         and not sched_valid
         and not sched_excluded
     )
-    if (ctx.intent in {"film_info", "film_runtime", "feedback_positive"} or is_movie_without_schedule) and ctx.film_id:
+    if (ctx.intent in {"film_info", "film_runtime", "feedback_positive", "feedback_review"} or is_movie_without_schedule) and ctx.film_id:
         for row in kb.get_catalog_knowledge(ctx.film_id):
             if row.get("topic") == "film_information":
                 if ctx.intent == "film_runtime" and not re.search(
@@ -229,7 +246,7 @@ def retrieve(
                     )
 
     # 2b. Positive feedback without a film KB record & off-topic scope notice ground on platform intro (KB0001)
-    if ctx.intent in {"feedback_positive", "off_topic"} and not valid_sources:
+    if ctx.intent in {"feedback_positive", "feedback_review", "off_topic"} and not valid_sources:
         knowledge_rows = kb.get_table("knowledge")
         platform_row = next(
             (r for r in knowledge_rows if r.get("source_id") == "KB0001"),
@@ -254,7 +271,7 @@ def retrieve(
                 )
 
     # 3. Fast Pre-Indexed Hybrid BM25 + Temporal Filter on General Knowledge & QA
-    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "film_runtime", "feedback_positive", "off_topic"}) or ctx.intent in {
+    if (not valid_sources and ctx.intent not in {"schedule", "film_info", "film_runtime", "feedback_positive", "feedback_review", "off_topic"}) or ctx.intent in {
         "pricing", "promo", "technical_support", "qa", "general",
     }:
         rows, doc_tokens, doc_lengths, df, avg_len = kb.get_general_and_qa_index()

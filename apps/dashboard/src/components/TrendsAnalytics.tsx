@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CartesianGrid,
   Cell,
@@ -15,7 +15,7 @@ import {
 import { MessageCircleHeart, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { formatPlatformName, formatTopic } from '@/lib/formatters';
+import { formatPlatformName, formatTopic, formatVnDateTime } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
 import type { DateRange } from './DateRangePicker';
 import ChartTooltip from './ChartTooltip';
@@ -46,6 +46,7 @@ interface TopFilmItem {
   title: string;
   genre: string;
   total: number;
+  demo?: number;
   positive: number;
   neutral: number;
   negative: number;
@@ -101,6 +102,17 @@ interface TrendsResponse {
   falling?: FilmMove[];
   topics?: TopicCount[];
   positive_highlights: PositiveHighlight[];
+  latest_track_event?: {
+    message_id: string;
+    film_id: string;
+    film_title: string;
+    channel: string;
+    sentiment: 'positive' | 'neutral' | 'negative';
+    received_at: string;
+    duplicate: boolean;
+    film_total: number | null;
+    film_positive: number | null;
+  } | null;
 }
 
 interface TrendsAnalyticsProps {
@@ -109,14 +121,20 @@ interface TrendsAnalyticsProps {
 }
 
 const TARGET_POSITIVE_RATE = 70;
+const SENTIMENT_LABEL = { positive: 'Tích cực', neutral: 'Trung tính', negative: 'Tiêu cực' };
+const REFRESH_INTERVAL_MS = 2000;
 
 export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsProps) {
   const [data, setData] = useState<TrendsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const seenSocket = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const requestRef = useRef<AbortController | null>(null);
 
-  const fetchTrends = async (manual = false) => {
+  const fetchTrends = useCallback(async (manual = false) => {
+    if (requestRef.current) return;
+    const controller = new AbortController();
+    requestRef.current = controller;
     if (manual) setRefreshing(true);
     try {
       const params = new URLSearchParams();
@@ -127,30 +145,40 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         params.set('end_date', end.toISOString());
       }
       const qs = params.toString();
-      const res = await fetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`);
-      if (res.ok) {
-        setData(await res.json());
-      }
+      const res = await fetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' });
+      if (!res.ok) throw new Error(`Trends HTTP ${res.status}`);
+      const update: TrendsResponse = await res.json();
+      if (controller.signal.aborted) return;
+      setData(update);
+      setLoadFailed(false);
     } catch {
-      // ignore transient network errors
+      if (!controller.signal.aborted) setLoadFailed(true);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
-
-  useEffect(() => {
-    fetchTrends();
   }, [dateRange]);
 
   useEffect(() => {
-    if (inbox.length < seenSocket.current) seenSocket.current = 0;
-    const fresh = inbox.slice(seenSocket.current);
-    seenSocket.current = inbox.length;
-    if (fresh.some((message) => message.type === 'new_event')) {
-      fetchTrends();
-    }
-  }, [inbox]);
+    void fetchTrends();
+    const interval = window.setInterval(() => {
+      if (!document.hidden) void fetchTrends();
+    }, REFRESH_INTERVAL_MS);
+    return () => {
+      window.clearInterval(interval);
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
+  }, [fetchTrends]);
+
+  useEffect(() => {
+    if (inbox.at(-1)?.type !== 'new_event') return;
+    const timer = window.setTimeout(() => void fetchTrends(), 250);
+    return () => window.clearTimeout(timer);
+  }, [fetchTrends, inbox]);
 
   const topics = useMemo(() => {
     const merged = new Map<string, number>();
@@ -186,6 +214,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
   const rising = data?.rising ?? [];
   const falling = data?.falling ?? [];
   const evaluation = data?.evaluation;
+  const latest = data?.latest_track_event;
 
   const totalAnalyzed = Math.max(summary.total_analyzed, 1);
   const filmMentionShare = Math.round((summary.total_film_mentions / totalAnalyzed) * 100);
@@ -228,6 +257,24 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           </Button>
         </div>
       </div>
+
+      {loadFailed ? (
+        <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
+          Tạm thời chưa đồng bộ được xu hướng phim. Dashboard đang kết nối lại.
+        </p>
+      ) : latest && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-card px-3 py-2 text-xs">
+          <span className="font-semibold text-foreground">Event mới nhất từ BTC</span>
+          <span>{latest.film_title || 'Bình luận chung'}</span>
+          {latest.film_id && <span className="font-mono text-muted-foreground">{latest.film_id}</span>}
+          <span>{SENTIMENT_LABEL[latest.sentiment]}</span>
+          <span className="text-muted-foreground">{formatVnDateTime(latest.received_at)}</span>
+          {latest.duplicate && <span className="text-amber-700 dark:text-amber-300">Phát lại · đã tính trước đó</span>}
+          {latest.film_total !== null && (
+            <span className="text-muted-foreground">{latest.film_total} bình luận · {latest.film_positive} tích cực</span>
+          )}
+        </div>
+      )}
 
       {/* 4 KPI Cards (Clean StatCard Style) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -542,7 +589,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Top phim được yêu thích</CardTitle>
             <CardDescription className="text-xs">
-              Xếp hạng theo số lượt bình luận tích cực cao nhất
+              Xếp hạng theo số bình luận tích cực
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2.5 pt-1">
@@ -566,7 +613,8 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                       <div className="min-w-0">
                         <p className="font-medium text-foreground truncate">{film.title}</p>
                         <p className="text-[11px] text-muted-foreground truncate">
-                          {film.genre} · {film.total} lượt thảo luận
+                          {film.genre} · {film.total} bình luận
+                          {film.demo ? ` · ${film.demo} giả lập` : ''}
                         </p>
                       </div>
                       <div className="text-right shrink-0 tabular-nums">

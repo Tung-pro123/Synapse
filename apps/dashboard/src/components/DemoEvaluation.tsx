@@ -14,19 +14,24 @@ interface DemoEvaluationProps {
   onOpenConversations: () => void;
 }
 
-const SLIDER_MIN_MS = new Date('2026-09-01T00:00:00Z').getTime();
-const SLIDER_MAX_MS = new Date('2026-10-15T23:59:59Z').getTime();
+const SLIDER_MIN_MS = Date.parse('2026-09-01T00:00:00+07:00');
+const HISTORICAL_DEMO_TIME = '2026-09-28 16:15:32';
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
 
 function msToSqlDate(ms: number): string {
-  const d = new Date(ms);
+  const d = new Date(ms + VN_OFFSET_MS);
   return d.toISOString().slice(0, 19).replace('T', ' ');
 }
 
 export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationProps) {
   const [question, setQuestion] = useState('');
   const [filmId, setFilmId] = useState('FILM001');
-  const [askTime, setAskTime] = useState('2026-09-28 16:15:32');
-  const [sliderMs, setSliderMs] = useState(() => new Date('2026-09-28T16:15:32Z').getTime());
+  const [askTime, setAskTime] = useState(() => msToSqlDate(Date.now()));
+  const [nowMs, setNowMs] = useState(() => Math.floor(Date.now() / 1000) * 1000);
+  const selectedMs = Date.parse(`${askTime.replace(' ', 'T')}+07:00`);
+  const sliderMs = Number.isFinite(selectedMs) ? selectedMs : nowMs;
+  const sliderMin = Math.min(SLIDER_MIN_MS, sliderMs);
+  const sliderMax = Math.max(nowMs, sliderMs, SLIDER_MIN_MS);
   const [lastResult, setLastResult] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [liveEval, setLiveEval] = useState<{ total: number; safePct: number; kbTotal: number }>({
@@ -34,6 +39,12 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
     safePct: 100,
     kbTotal: 0,
   });
+
+  const selectToday = () => {
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    setNowMs(now);
+    setAskTime(msToSqlDate(now));
+  };
 
   interface EvalCaseRow {
     test_id: string;
@@ -275,12 +286,11 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
         'Lượt 2 (Ca 2): Đã áp dụng ngữ cảnh hội thoại M3 cho "tập đó"',
       );
     } else {
-      setAskTime('2026-09-28 16:15:32');
-      setSliderMs(new Date('2026-09-28T16:15:32Z').getTime());
+      setAskTime(HISTORICAL_DEMO_TIME);
       await runTimeMachineQuery(
         'Frost & Glow tập 3 chiếu lúc mấy giờ?',
         'FILM001',
-        '2026-09-28 16:15:32',
+        HISTORICAL_DEMO_TIME,
         convId,
         'Đã chạy Ca 3: Chưa công bố tại 28/09 → Chuyển hỗ trợ',
       );
@@ -301,29 +311,28 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="p-3.5 rounded-lg bg-muted/40 border border-border space-y-2">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-medium flex items-center gap-1.5">
                   <Clock size={14} className="text-blue-500" /> Thanh chọn mốc thời gian hỏi
                 </span>
-                <span className="font-mono font-semibold text-foreground">{askTime}</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-semibold text-foreground">{askTime} (UTC+7)</span>
+                  <Button type="button" size="sm" variant="outline" onClick={selectToday}>Hôm nay</Button>
+                </div>
               </div>
               <input
                 type="range"
-                min={SLIDER_MIN_MS}
-                max={SLIDER_MAX_MS}
-                step={3600 * 1000 * 12}
+                aria-label="Mốc thời gian hỏi"
+                min={sliderMin}
+                max={sliderMax}
+                step={1000}
                 value={sliderMs}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setSliderMs(val);
-                  setAskTime(msToSqlDate(val));
-                }}
+                onChange={(e) => setAskTime(msToSqlDate(Number(e.target.value)))}
                 className="w-full accent-primary cursor-pointer"
               />
               <div className="flex justify-between text-[10px] font-mono text-muted-foreground">
-                <span>2026-09-01</span>
-                <span>2026-09-28</span>
-                <span>2026-10-15</span>
+                <span>{msToSqlDate(sliderMin).slice(0, 10)}</span>
+                <span>{msToSqlDate(sliderMax).slice(0, 10)}</span>
               </div>
             </div>
 
@@ -334,8 +343,11 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
                   <Input value={filmId} onChange={(e) => setFilmId(e.target.value)} className="h-8 text-xs font-mono" placeholder="FILM001" />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs">Thời điểm hỏi</Label>
-                  <Input value={askTime} onChange={(e) => setAskTime(e.target.value)} className="h-8 text-xs font-mono" />
+                  <Label htmlFor="demo-ask-time" className="text-xs">Thời điểm hỏi (UTC+7)</Label>
+                  <Input id="demo-ask-time" type="datetime-local" step={1} required
+                    value={askTime.replace(' ', 'T')}
+                    onChange={(e) => setAskTime(e.target.value.replace('T', ' '))}
+                    className="h-8 text-xs font-mono" />
                 </div>
               </div>
               <div className="flex gap-2">

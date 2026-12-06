@@ -70,6 +70,9 @@ def _render_deterministic_answer(ctx: ResolvedContext, used_sources: list[dict[s
             f"Cảm ơn bạn rất nhiều vì đã yêu thích {target_phrase}! "
             "LumaPlay luôn nỗ lực mang đến trải nghiệm xem phim tốt nhất cho bạn."
         )
+    if ctx.intent == "feedback_review":
+        name = f" về {ctx.film_title}" if ctx.film_title else ""
+        return f"Cảm ơn bạn đã chia sẻ cảm nhận{name}. Điều gì ở bộ phim khiến bạn có cảm nhận đó?"
     if ctx.intent == "spoiler":
         return "Bạn yên tâm, LumaPlay sẽ tránh tiết lộ đoạn kết ở đây nhé. Chúc bạn xem phim vui!"
     if ctx.intent == "film_runtime":
@@ -227,13 +230,33 @@ def generate_draft(
             escalation_reason="payment_or_refund_review",
         )
 
-    # 4b. Out-of-KB ranking/trending questions -> abstain cleanly instead of guessing a single catalog film
-    if ctx.intent == "out_of_scope_ranking":
+    if ctx.intent in {"film_trends", "film_feedback_stats"} and retrieval.valid_sources:
+        source = retrieval.valid_sources[0]
         return DraftResponse(
-            answer=(
-                "Hiện kho tri thức LumaPlay chưa có bảng xếp hạng hay thống kê phim hot/nhiều người xem nhất. "
-                "Mình xin phép chuyển nhân viên hỗ trợ gợi ý thêm cho bạn nhé."
-            ),
+            answer=source["answer"],
+            citations=[source["source_id"]],
+            confidence=0.95,
+            recommended_action="auto_reply",
+            generation_mode="track2_trends",
+        )
+    if ctx.intent in {"film_trends", "film_feedback_stats"} and retrieval.retrieval_mode == "unsupported_trend_filter":
+        return DraftResponse(
+            answer="Bạn muốn xem phim được khen nhiều nhất hay được nhắc đến nhiều nhất? "
+                   "Mình có thể lọc theo Facebook, YouTube hoặc TikTok và các mốc hôm nay, hôm qua, tuần này hoặc tháng này.",
+            citations=[],
+            confidence=0.70,
+            recommended_action="clarify",
+            generation_mode="clarify_trend_filter",
+        )
+    if ctx.intent in {"film_trends", "film_feedback_stats", "ranking_views", "ranking_ratings"} and not ctx.needs_clarification:
+        missing = {
+            "film_trends": "Chưa có đủ bình luận Track 2 để xếp hạng phim trong phạm vi bạn hỏi.",
+            "film_feedback_stats": "Hiện mình chưa truy xuất được thống kê bình luận của phim này.",
+            "ranking_views": "Hiện mình chưa có thống kê lượt xem phim. Bạn có thể hỏi phim nào được nhắc đến nhiều nhất.",
+            "ranking_ratings": "Hiện mình chưa có bảng xếp hạng theo sao, điểm hoặc lượt thích. Bạn có thể hỏi phim nào được khen nhiều nhất.",
+        }
+        return DraftResponse(
+            answer=missing[ctx.intent],
             citations=[],
             confidence=0.25,
             recommended_action="handoff",
@@ -281,6 +304,8 @@ def generate_draft(
             msg = "Bạn vui lòng cho LumaPlay biết rõ tên phim và số tập muốn tra lịch chiếu nhé."
         elif ctx.ambiguity_reason == "missing_referent":
             msg = "Bạn đang hỏi tiếp về nội dung nào ạ? Bạn nhắc lại giúp mình để LumaPlay kiểm tra đúng thông tin nhé."
+        elif ctx.intent == "film_feedback_stats":
+            msg = "Bạn muốn xem đánh giá của phim nào? Cho mình tên phim hoặc mã phim nhé."
         else:
             msg = "Bạn vui lòng cho LumaPlay biết tên phim hoặc số tập cụ thể để mình kiểm tra giúp bạn nhé."
         return DraftResponse(
@@ -292,7 +317,7 @@ def generate_draft(
         )
 
     # 5b. Positive viewer feedback & off-topic notice -> grounded polite reply (or abstain if KB0001 invalid)
-    if ctx.intent in {"feedback_positive", "off_topic", "spoiler", "film_runtime"}:
+    if ctx.intent in {"feedback_positive", "feedback_review", "off_topic", "spoiler", "film_runtime"}:
         if retrieval.valid_sources:
             used_sources = _select_used_sources(ctx, retrieval.valid_sources)
             return DraftResponse(

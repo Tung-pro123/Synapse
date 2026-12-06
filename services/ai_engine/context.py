@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from .kb import KnowledgeBase
+from .feedback import film_feedback_question, film_review_sentiment
 from .llm_client import RotatingLLMClient
+from .trends import ranking_intent
 from .text_utils import (
     VN_TZ,
     has_lumaplay_domain_signal,
@@ -275,6 +277,11 @@ def _detect_intent(
         return "complaint"
     if topic_norm == "content_request":
         return "content_request"
+    rank_intent = ranking_intent(text)
+    if rank_intent:
+        return rank_intent
+    if film_feedback_question(text):
+        return "film_feedback_stats"
     if topic_norm in {"promo", "promotion"} or any(kw in ascii_text for kw in (
         "thu20", "khuyen mai", "uu dai", "giam gia", "voucher", "black friday", "ma giam",
     )) or re.search(r"\b(?:thu\s+ma|nhap\s+ma|ma\s+do|ma\s+nay)\b", ascii_text) or (
@@ -290,6 +297,10 @@ def _detect_intent(
         cue in ascii_text for cue in ("dung spoil", "dung ke het", "dung tiet lo", "khong tiet lo doan ket")
     ):
         return "spoiler"
+    if topic_norm in {"", "feedback", "other", "general_question"}:
+        review = film_review_sentiment(ascii_text, has_film=has_film)
+        if review:
+            return "feedback_positive" if review == "positive" else "feedback_review"
     if any(cue in ascii_text for cue in ("dai bao lau", "dai bao nhieu", "thoi luong", "bao nhieu phut", "may phut")):
         return "film_runtime"
     if "?" not in ascii_text and not any(
@@ -333,11 +344,6 @@ def _detect_intent(
         return "schedule"
     if has_episode:
         return "schedule"
-    if any(kw in ascii_text for kw in (
-        "dang hot", "phim hot", "top phim", "nhieu nguoi xem nhat", "xem nhieu nhat",
-        "pho bien nhat", "xep hang", "bang xep hang", "trending", "quan tam nhat", "noi bat nhat",
-    )):
-        return "out_of_scope_ranking"
     if topic_norm != "feedback" and is_explicit_off_topic(text):
         return "off_topic"
     if topic_norm in {"general_question", "qa"} or any(kw in ascii_text for kw in (
@@ -359,6 +365,12 @@ def _detect_intent(
 
 
 def _infer_sentiment(raw_sentiment: object, text: str, intent: str) -> str:
+    if intent in {"feedback_positive", "feedback_review"}:
+        review = film_review_sentiment(text, has_film=True)
+        if review:
+            return review
+    if intent == "film_feedback_stats":
+        return "neutral"
     if isinstance(raw_sentiment, str) and raw_sentiment.strip().lower() in {"positive", "neutral", "negative"}:
         return raw_sentiment.strip().lower()
     ascii_text = strip_accents(text)
@@ -506,7 +518,15 @@ def resolve_context(
             combined_history.append(turn)
 
     explicit_film_id = _field("film_id")
-    current_film = kb.find_film(film_id=explicit_film_id, text=content)
+    if film_feedback_question(content) or film_review_sentiment(content, has_film=True):
+        code = re.search(r"\bFILM\d+\b", content, re.IGNORECASE)
+        if code:
+            explicit_film_id = code[0].upper()
+            current_film = kb.find_film(film_id=explicit_film_id)
+        else:
+            current_film = kb.find_film(text=content) or kb.find_film(film_id=explicit_film_id)
+    else:
+        current_film = kb.find_film(film_id=explicit_film_id, text=content)
     current_ep = _extract_episode_number(content)
     unregistered_film_code = None
     if current_film is None:
@@ -575,6 +595,9 @@ def resolve_context(
         is_spam=bool(_field("spam") is True),
         film_title=film_title,
     )
+    if intent in {"film_trends", "ranking_views", "ranking_ratings"}:
+        film_id = film_title = episode_number = None
+        used_history = False
     sentiment = _infer_sentiment(raw_sentiment, content, intent)
     topic_norm = str(raw_topic or "").strip().lower()
     sentiment_norm = str(raw_sentiment or "").strip().lower()
@@ -650,7 +673,7 @@ def resolve_context(
     if vague_reference:
         needs_clarification = True
         ambiguity_reason = "missing_referent"
-    elif intent == "film_runtime" and not film_id:
+    elif intent in {"film_runtime", "film_feedback_stats"} and not film_title:
         needs_clarification = True
         ambiguity_reason = "missing_film"
     elif unregistered_film_code is not None:

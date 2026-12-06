@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { BookOpen, CheckCheck, Clock, CornerDownRight, GitBranch, Plus, Search, Send, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { BookOpen, CheckCheck, Clock, CornerDownRight, GitBranch, LoaderCircle, Plus, Search, Send, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -21,6 +21,14 @@ interface ConversationsViewProps {
 }
 
 type ThreadScopeFilter = 'all' | 'multi' | 'escalate' | 'post';
+type SendMode = 'viewer' | 'admin';
+
+interface PendingSend {
+  conversationId: string;
+  text: string;
+  mode: SendMode;
+  existingMessageIds: Set<string>;
+}
 
 function getMessageTimeKey(m: MessageItem): string {
   return formatIsoVnTimestamp(
@@ -103,12 +111,16 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
       toast.error('Không thể tải nội dung trích dẫn');
     }
   };
-  const [chatInput, setChatInput] = useState('');
-  const [sendMode, setSendMode] = useState<'viewer' | 'admin'>('viewer');
-  const [sending, setSending] = useState(false);
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  const [sendMode, setSendMode] = useState<SendMode>('viewer');
+  const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
   const [liveHits, setLiveHits] = useState<Record<string, number>>({});
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const chatHistoryRef = useRef<HTMLDivElement>(null);
+  const sendTargetRef = useRef<string | null>(null);
+  const viewerRetryRef = useRef<{ conversationId: string; text: string; requestId: string; timestamp: string } | null>(null);
+  const chatInput = selectedId ? chatDrafts[selectedId] || '' : '';
 
   // Keep latest selection & filters in refs so incoming WS events never jump or replay on selection change
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -273,7 +285,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
       conversation_id: newConvId,
       user_id: `SOC${Math.floor(1000 + Math.random() * 9000)}`,
       channel: 'youtube',
-      film_id: 'FILM001',
+      film_id: null,
       user_count: 1,
       message_count: 0,
       reply_count: 0,
@@ -289,45 +301,55 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
 
   const handleSendMessage = async (e: FormEvent) => {
     e.preventDefault();
-    if (!chatInput.trim() || !activeThread) return;
-    setSending(true);
+    const text = chatInput.trim();
+    if (!text || !activeThread || sendTargetRef.current) return;
     const targetConvId = activeThread.conversation_id;
-    const latestTurn = activeThread.messages[activeThread.messages.length - 1];
-    const threadTime =
-      latestTurn?.metadata?.created_at ||
-      latestTurn?.created_at ||
-      latestTurn?.timestamp ||
-      '2026-09-28 16:15:32';
+    const retry = viewerRetryRef.current;
+    const request = sendMode === 'viewer'
+      ? retry?.conversationId === targetConvId && retry.text === text
+        ? retry
+        : { conversationId: targetConvId, text, requestId: crypto.randomUUID(), timestamp: new Date().toISOString() }
+      : null;
+    if (request) viewerRetryRef.current = request;
+    sendTargetRef.current = targetConvId;
+    setPendingSend({
+      conversationId: targetConvId,
+      text,
+      mode: sendMode,
+      existingMessageIds: new Set(activeThread.messages.map((message) => message.message_id)),
+    });
+    setCaseActionFilter('all');
+    setChatDrafts((prev) => ({ ...prev, [targetConvId]: '' }));
+
     try {
       const res = await fetch(`${API_BASE_URL}/api/chat/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           conversation_id: targetConvId,
-          text: chatInput.trim(),
+          text,
           mode: sendMode,
           film_id: activeThread.film_id || '',
-          question_time: threadTime,
+          question_time: request?.timestamp ?? new Date().toISOString(),
+          request_id: request?.requestId,
           platform: activeThread.channel || 'youtube',
         }),
       });
-      if (res.ok) {
-        setChatInput('');
-        const detailRes = await fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(targetConvId)}`);
-        if (detailRes.ok && selectedIdRef.current === targetConvId) {
-          setActiveThread(await detailRes.json());
-        }
-        await fetchThreads();
-        toast.success(
-          sendMode === 'admin'
-            ? 'Đã gửi phản hồi từ nhân viên hỗ trợ'
-            : 'Trợ lý AI đã trả lời câu hỏi nối tiếp',
-        );
-      } else {
-        toast.error('Gửi tin nhắn thất bại');
-      }
+      if (!res.ok) throw new Error(`Gửi tin nhắn thất bại (${res.status})`);
+
+      const message: MessageItem = await res.json();
+      if (request) viewerRetryRef.current = null;
+      setActiveThread((thread) =>
+        thread?.conversation_id === targetConvId ? mergeEventIntoThread(thread, message) : thread,
+      );
+      setThreads((prev) => prev.map((thread) =>
+        thread.conversation_id === targetConvId ? mergeEventIntoThread(thread, message) : thread,
+      ));
+    } catch {
+      setChatDrafts((prev) => ({ ...prev, [targetConvId]: prev[targetConvId] || text }));
+      toast.error('Không gửi được tin nhắn. Vui lòng thử lại.');
     } finally {
-      setSending(false);
+      setPendingSend(null);
     }
   };
 
@@ -345,6 +367,24 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
   const visibleMessages = activeThread
     ? activeThread.messages.filter((m) => caseActionFilter === 'all' || m.action === caseActionFilter)
     : [];
+  const pendingForThread = pendingSend?.conversationId === activeThread?.conversation_id ? pendingSend : null;
+  // The persisted turn may arrive over WebSocket before the POST response.
+  const showPending = pendingForThread && !visibleMessages.some((message) => {
+    if (pendingForThread.existingMessageIds.has(message.message_id)) return false;
+    if (pendingForThread.mode === 'admin') {
+      return message.intent === 'human_support_reply' && message.reply_text === pendingForThread.text;
+    }
+    return message.user_id === 'SOC_DEMO_ANON' && message.message_id.startsWith('DEMO_') &&
+      (message.raw_text || message.text) === pendingForThread.text;
+  });
+
+  useLayoutEffect(() => {
+    const history = chatHistoryRef.current;
+    if (history && sendTargetRef.current && activeThread?.conversation_id === sendTargetRef.current) {
+      history.scrollTop = history.scrollHeight;
+    }
+    if (!pendingSend) sendTargetRef.current = null;
+  }, [activeThread, pendingSend]);
 
   const threadHasContext = Boolean(
     activeThread &&
@@ -557,7 +597,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            <div ref={chatHistoryRef} className="flex-1 overflow-y-auto p-5 space-y-5">
               {visibleMessages.map((m, idx) => {
                 const isAdminMsg = m.intent === 'human_support_reply';
                 const confPct = Math.round((m.confidence || 0) * 100);
@@ -689,8 +729,9 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
                                     : ''
                               }`}
                             >
-                              {m.intent === 'clarification'
-                                ? 'Hỏi lại làm rõ'
+                              {m.intent === 'feedback_positive' ? 'Đã ghi nhận lời khen'
+                                : m.intent === 'feedback_review' ? 'Đã ghi nhận nhận xét'
+                                : m.intent === 'clarification' ? 'Hỏi lại làm rõ'
                                 : formatAction(m.action)}
                             </span>
                             {m.metadata?.generation_mode && (
@@ -742,7 +783,30 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
                   </div>
                 );
               })}
-              {visibleMessages.length === 0 && (
+              {showPending && (
+                <div className="space-y-2.5 rounded-xl p-2 -mx-2">
+                  {pendingForThread.mode === 'viewer' && (
+                    <div className="flex flex-col items-start gap-1">
+                      <span className="px-1 text-[11px] font-semibold text-foreground">Khán giả giả lập</span>
+                      <div className="max-w-[78%] break-words rounded-2xl rounded-tl-sm bg-muted px-4 py-2.5 text-sm text-foreground">
+                        {pendingForThread.text}
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex flex-col items-end gap-1.5">
+                    {pendingForThread.mode === 'admin' && (
+                      <div className="max-w-[78%] break-words rounded-2xl rounded-tr-sm bg-primary px-4 py-2.5 text-sm text-primary-foreground">
+                        {pendingForThread.text}
+                      </div>
+                    )}
+                    <div role="status" className="flex items-center gap-2 rounded-2xl rounded-tr-sm border border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
+                      <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />
+                      {pendingForThread.mode === 'viewer' ? 'AI đang trả lời…' : 'Đang gửi phản hồi…'}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {visibleMessages.length === 0 && !showPending && (
                 <p className="text-xs text-muted-foreground text-center py-12">
                   {activeThread.messages.length === 0
                     ? 'Nhập câu hỏi bên dưới để bắt đầu hội thoại LumaPlay mới.'
@@ -782,7 +846,10 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
 
               <Input
                 value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
+                onChange={(e) => {
+                  const text = e.currentTarget.value;
+                  setChatDrafts((prev) => ({ ...prev, [activeThread.conversation_id]: text }));
+                }}
                 placeholder={
                   sendMode === 'viewer'
                     ? 'Nhập câu hỏi nối tiếp (vd: Thế tập đó chiếu kênh nào?)...'
@@ -791,8 +858,8 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
                 className="flex-1 h-9 text-sm"
               />
 
-              <Button type="submit" size="sm" className="h-9 px-4" disabled={sending || !chatInput.trim()}>
-                <Send size={14} className="mr-1.5" /> {sending ? 'AI đang trả lời...' : 'Gửi'}
+              <Button type="submit" size="sm" className="h-9 px-4" disabled={Boolean(pendingSend) || !chatInput.trim()}>
+                <Send size={14} className="mr-1.5" /> Gửi
               </Button>
             </form>
           </>
