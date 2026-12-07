@@ -33,6 +33,7 @@ def movie_reviews(movie_id, language, max_pages, token):
                 "metadata": {
                     "film_id": f"tmdb:movie:{movie_id}",
                     "source_url": review.get("url"),
+                    "updated_at": review.get("updated_at") or review["created_at"],
                     "classification": classify_review(text),
                 },
             }

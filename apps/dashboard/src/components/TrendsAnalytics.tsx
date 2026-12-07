@@ -94,6 +94,7 @@ interface TrendsEvaluation {
 }
 
 interface TrendsResponse {
+  tmdb_films?: {film_id: string; total: number; positive: number; negative: number; neutral: number; mixed: number; unknown: number}[];
   summary: TrendsSummary;
   evaluation?: TrendsEvaluation;
   timeline: TimelinePoint[];
@@ -235,6 +236,20 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
   return (
     <div className="space-y-5">
       {/* Header action bar */}
+      {!!data?.tmdb_films?.length && (
+        <Card>
+          <CardHeader><CardTitle>Đánh giá phim từ TMDB</CardTitle></CardHeader>
+          <CardContent className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead><tr>{['Mã phim', 'Review', 'Tích cực', 'Tiêu cực', 'Trung tính', 'Trái chiều', 'Chưa rõ'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+              <tbody>{data.tmdb_films.map(film => <tr key={film.film_id}>
+                <td>{film.film_id}</td><td>{film.total}</td><td>{film.positive}</td><td>{film.negative}</td>
+                <td>{film.neutral}</td><td>{film.mixed}</td><td>{film.unknown}</td>
+              </tr>)}</tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
           Khối lượng thảo luận, phim tăng/giảm, chủ đề và cảm xúc — tính trên toàn bộ bình luận đã lưu, không dùng chuỗi mẫu.

@@ -1502,6 +1502,18 @@ async def get_film_sentiment_trends(
         }
         msg_rows = await (await db.execute(DASHBOARD_COMMENT_SQL)).fetchall()
 
+        tmdb_rows = await (await db.execute("""
+            SELECT film_id, COUNT(*) AS total,
+                   SUM(sentiment='positive') AS positive, SUM(sentiment='negative') AS negative,
+                   SUM(sentiment='neutral') AS neutral, SUM(sentiment='mixed') AS mixed,
+                   SUM(sentiment='unknown') AS unknown
+            FROM tmdb_reviews
+            WHERE (? IS NULL OR julianday(created_at) >= julianday(?))
+              AND (? IS NULL OR julianday(created_at) <= julianday(?))
+            GROUP BY film_id ORDER BY total DESC, film_id
+        """, (start_dt and start_dt.isoformat(), start_dt and start_dt.isoformat(),
+              end_dt and end_dt.isoformat(), end_dt and end_dt.isoformat()))).fetchall()
+
     film_lookup = {
         str(r["film_id"]).upper(): {"title": r["title"] or r["film_id"], "genre": r["genre"] or "Phim"}
         for r in film_rows
@@ -1714,6 +1726,7 @@ async def get_film_sentiment_trends(
         "topics": topics,
         "positive_highlights": [item for _, item in highlights[:8]],
         "latest_track_event": latest_event,
+        "tmdb_films": [dict(row) for row in tmdb_rows],
     }
 
 

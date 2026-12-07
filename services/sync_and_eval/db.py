@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 import aiosqlite
+from services.streaming.review_store import REVIEW_SCHEMA
 
 DB_PATH = Path(os.getenv("SYNAPSE_DASHBOARD_DB") or Path(__file__).resolve().parent / "synapse.db")
 
@@ -230,6 +231,7 @@ async def init_db(db_path: Path | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(target) as db:
         await db.executescript(SCHEMA_SQL)
+        await db.execute(REVIEW_SCHEMA)
         # Lightweight column migration for existing local DBs
         user_cols = {
             row[1] for row in await (await db.execute("PRAGMA table_info(users)")).fetchall()

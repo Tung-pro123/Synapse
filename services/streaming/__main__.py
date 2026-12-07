@@ -83,6 +83,7 @@ def parse_args():
     reviews.add_argument("--language", default="en-US")
     reviews.add_argument("--max-pages", type=positive_int, default=1)
     reviews.add_argument("--output", required=True)
+    reviews.add_argument("--save-to-dashboard", action="store_true", help="Upsert reviews into the dashboard SQLite database")
 
     simulation = commands.add_parser("simulate", help="Generate synthetic messages")
     simulation.add_argument("--count", type=positive_int, default=6)
@@ -155,7 +156,13 @@ def run(args):
 
         rows = movie_reviews(args.movie_id, args.language, args.max_pages, os.getenv("TMDB_READ_ACCESS_TOKEN"))
         write_rows(args.output, rows)
-        return {"reviews": len(rows), "output": args.output}
+        result = {"reviews": len(rows), "output": args.output}
+        if args.save_to_dashboard:
+            from services.sync_and_eval.db import DB_PATH
+            from .review_store import save_reviews
+
+            result["changed"] = save_reviews(DB_PATH, rows)
+        return result
     if args.command == "simulate":
         write_rows(args.output, simulate(args.count, args.namespace))
         return {"generated": args.count, "output": args.output}
