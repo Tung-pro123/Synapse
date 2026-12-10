@@ -192,7 +192,9 @@ async def forward_worker(
         try:
             async with semaphore:
                 mapped = map_official_event_to_synapse(fields)
-                res = await client.post(FORWARD_URL, json=mapped, timeout=10.0)
+                token = os.getenv("SYNAPSE_INGEST_TOKEN")
+                headers = {"Authorization": f"Bearer {token}"} if token else None
+                res = await client.post(FORWARD_URL, json=mapped, timeout=10.0, headers=headers)
                 status = "FORWARDED" if res.status_code == 200 else f"FORWARD_ERR_{res.status_code}"
                 async with get_db() as db:
                     await db.execute(

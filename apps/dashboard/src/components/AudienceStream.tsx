@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -161,7 +162,7 @@ export default function AudienceStream({
     const controller = new AbortController();
     liveExtras.current = [];
     const params = buildParams(requestPage, true);
-    fetch(`${API_BASE_URL}/api/messages?${params.toString()}`, { signal: controller.signal })
+    apiFetch(`${API_BASE_URL}/api/messages?${params.toString()}`, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok || id !== requestId.current) return null;
         return (await res.json()) as StreamPage;

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Bar,
@@ -175,7 +176,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
   const fetchOverview = async () => {
     try {
       const qs = buildFilterQs(true).toString();
-      const res = await fetch(`${API_BASE_URL}/api/analytics/overview?${qs}`);
+      const res = await apiFetch(`${API_BASE_URL}/api/analytics/overview?${qs}`);
       if (res.ok) {
         setOverview(await res.json());
         lastOverviewFetchRef.current = Date.now();
@@ -187,7 +188,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
 
   const refreshWssStatus = async () => {
     try {
-      const wssRes = await fetch(`${API_BASE_URL}/api/wss/status`);
+      const wssRes = await apiFetch(`${API_BASE_URL}/api/wss/status`);
       if (wssRes.ok) setWssStatus(await wssRes.json());
     } catch {
       // ignore transient poll failures
@@ -201,8 +202,8 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
         const qs = params.toString() ? `?${params.toString()}` : '';
 
         const [statsRes, wssRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/stats${qs}`),
-          fetch(`${API_BASE_URL}/api/wss/status`),
+          apiFetch(`${API_BASE_URL}/api/stats${qs}`),
+          apiFetch(`${API_BASE_URL}/api/wss/status`),
         ]);
         if (statsRes.ok) {
           setStats(await statsRes.json());
@@ -223,7 +224,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
       try {
         const params = buildDateQs();
         const qs = params.toString() ? `?${params.toString()}` : '';
-        const statsRes = await fetch(`${API_BASE_URL}/api/stats${qs}`);
+        const statsRes = await apiFetch(`${API_BASE_URL}/api/stats${qs}`);
         if (statsRes.ok) {
           setStats(await statsRes.json());
           setStatsLoaded(true);
@@ -340,7 +341,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
     setWssLoading(true);
     setWssFeedback(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/wss/connect`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/wss/connect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wss_url: cleaned }),
@@ -364,7 +365,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
     setWssLoading(true);
     setWssFeedback(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/wss/disconnect`, { method: 'POST' });
+      const res = await apiFetch(`${API_BASE_URL}/api/wss/disconnect`, { method: 'POST' });
       if (res.ok) {
         setWssStatus(await res.json());
         toast.info('Đã ngắt kết nối luồng WebSocket');

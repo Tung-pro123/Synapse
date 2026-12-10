@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { Fragment, useEffect, useState, type FormEvent } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Clock, Play, Plus, Send, Sparkles, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
@@ -126,7 +127,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    fetch(`${API_BASE_URL}/api/eval/testsets`)
+    apiFetch(`${API_BASE_URL}/api/eval/testsets`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.testsets?.length) {
@@ -137,7 +138,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
   }, []);
 
   useEffect(() => {
-    fetch(`${API_BASE_URL}/api/eval/cases?testset=${encodeURIComponent(selectedTestset)}`)
+    apiFetch(`${API_BASE_URL}/api/eval/cases?testset=${encodeURIComponent(selectedTestset)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.cases) {
@@ -151,7 +152,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
   const handleRunAllTests = async (casesOverride?: EvalCaseRow[]) => {
     setRunningEval(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/eval/run`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/eval/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -196,8 +197,8 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
     const fetchEval = async () => {
       try {
         const [statsRes, dsRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/stats`),
-          fetch(`${API_BASE_URL}/api/dataset/stats`),
+          apiFetch(`${API_BASE_URL}/api/stats`),
+          apiFetch(`${API_BASE_URL}/api/dataset/stats`),
         ]);
         let total = 0;
         let safePct = 100;
@@ -229,7 +230,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
   ) => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/demo/query`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/demo/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

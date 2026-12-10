@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from dashboard_test_auth import register_viewer, sign_in_operator
 import openpyxl
 
 from services.ai_engine.context import _detect_intent
@@ -32,6 +33,49 @@ class ModuleApiAndEvaluationTests(unittest.TestCase):
         db_mod.DB_PATH = self._orig_db
         dashboard_api.DB_PATH = self._orig_api_db
         self._tmp.cleanup()
+
+    def test_viewer_permissions_and_film_comment_history(self) -> None:
+        with patch.dict(os.environ, {"SYNAPSE_TRACK_URL": "", "SYNAPSE_LLM_URL": "",
+                                     "SYNAPSE_FILM_VIDEOS": '{"FILM002":"/media/demo.mp4"}'}):
+            with TestClient(dashboard_api.app) as client:
+                self.assertEqual(client.get("/api/films").status_code, 401)
+                viewer = register_viewer(client)
+                self.assertEqual(viewer["user"]["role"], "viewer")
+                headers = {"Authorization": f"Bearer {viewer['token']}"}
+                self.assertEqual(client.get("/api/stats", headers=headers).status_code, 403)
+                self.assertEqual(client.post("/api/chat/send", headers=headers, json={}).status_code, 403)
+                films = client.get("/api/films", headers=headers).raise_for_status().json()
+                film = next(item for item in films if item["film_id"] == "FILM002")
+                self.assertEqual(film["video_url"], "/media/demo.mp4")
+                url = "/api/films/FILM002/comments"
+                result = client.post(url, headers=headers, json={
+                    "text": "Phim hay", "request_id": str(uuid4()),
+                }).raise_for_status().json()
+                self.assertEqual(client.get(url, headers=headers).json()[0]["id"], result["id"])
+                other = register_viewer(client)
+                other_headers = {"Authorization": f"Bearer {other['token']}"}
+                public = client.get(url, headers=other_headers).raise_for_status().json()
+                self.assertEqual(public[0]["id"], result["id"])
+                support = "/api/films/FILM002/support"
+                client.post(support, headers=headers, json={
+                    "text": "Hỗ trợ mình với", "request_id": str(uuid4()),
+                }).raise_for_status()
+                self.assertEqual(len(client.get(support, headers=headers).json()), 1)
+                self.assertEqual(client.get(support, headers=other_headers).json(), [])
+                self.assertEqual(client.get(url, headers=other_headers).json(), public)
+                reply = {"request_id": str(uuid4()), "text": "Đồng ý", "parent_id": result["id"]}
+                client.post(url, headers=other_headers, json=reply).raise_for_status()
+                self.assertEqual(client.get(url, headers=headers).json()[-1]["parent_id"], result["id"])
+                self.assertEqual(client.post("/api/films/FILM001/comments", headers=headers, json=reply).status_code, 404)
+                report_url = f"{url}/{result['id']}/report"
+                for _ in range(2):
+                    client.post(report_url, headers=other_headers, json={"reason": "spoiler"}).raise_for_status()
+                import sqlite3
+                with sqlite3.connect(self.dash_db) as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM film_comment_reports").fetchone()[0], 1)
+                connection.close()
+                sign_in_operator(client)
+                self.assertEqual(client.get("/api/stats").status_code, 200)
 
     def test_retrieval_metrics_hand_computed(self) -> None:
         res = retrieval_metrics(["A", "B", "C"], ["A", "D"], k=10)
@@ -91,6 +135,7 @@ class ModuleApiAndEvaluationTests(unittest.TestCase):
     def test_film_reviews_and_conversation_use_the_same_engagement_counts(self) -> None:
         with patch.dict(os.environ, {"SYNAPSE_TRACK_DB": "", "SYNAPSE_TRACK_URL": "", "SYNAPSE_LLM_URL": ""}):
             with TestClient(dashboard_api.app) as client:
+                sign_in_operator(client)
                 def send(text, film_id="FILM002", time="2026-09-28 16:15:32", request_id=None):
                     payload = {
                         "conversation_id": "film-feedback-demo",
@@ -156,6 +201,7 @@ class ModuleApiAndEvaluationTests(unittest.TestCase):
             dashboard_api, "_ensure_official_kb_loaded", noop_load
         ):
             with TestClient(dashboard_api.app) as client:
+                sign_in_operator(client)
                 # 1. /api/eval/testsets & /api/eval/run (core_v1 + deterministic)
                 ts_resp = client.get("/api/eval/testsets")
                 self.assertEqual(ts_resp.status_code, 200)

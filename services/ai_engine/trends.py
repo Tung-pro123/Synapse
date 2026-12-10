@@ -26,7 +26,7 @@ DASHBOARD_COMMENT_SQL = """
            m.created_at, a.sentiment, a.intent, a.action, f.title AS film_title
     FROM messages m JOIN ai_results a ON m.message_id = a.message_id
     LEFT JOIN kb_films f ON f.film_id = upper(json_extract(m.metadata_json, '$.film_id'))
-    WHERE a.intent != 'human_support_reply'
+    WHERE a.intent != 'human_support_reply' AND m.channel != 'film_support'
 """
 METRICS = {
     "positive": "bình luận tích cực",

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Download, FileSpreadsheet, FileText, Table2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { apiFetch } from '../lib/api';
 
 export interface ExportRow {
   [key: string]: string | number | boolean | null | undefined;
@@ -45,22 +46,26 @@ export default function ExportMenu({ filenamePrefix, getRows, serverUrl, label =
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  const triggerServerDownload = (fmt: 'csv' | 'xlsx') => {
+  const triggerServerDownload = async (fmt: 'csv' | 'xlsx') => {
     if (!serverUrl) return false;
-    const url = serverUrl(fmt);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${filenamePrefix}.${fmt}`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    toast.success(`Đang tải xuống ${filenamePrefix}.${fmt}`);
+    try {
+      const response = await apiFetch(serverUrl(fmt));
+      if (!response.ok) throw new Error();
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${filenamePrefix}.${fmt}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      toast.error('Không tải được báo cáo.');
+    }
     return true;
   };
 
   const handleExportCSV = async () => {
     setOpen(false);
-    if (triggerServerDownload('csv')) return;
+    if (await triggerServerDownload('csv')) return;
     if (!getRows) return;
     const rows = await getRows();
     if (!rows.length) {
@@ -78,7 +83,7 @@ export default function ExportMenu({ filenamePrefix, getRows, serverUrl, label =
 
   const handleExportExcel = async () => {
     setOpen(false);
-    if (triggerServerDownload('xlsx')) return;
+    if (await triggerServerDownload('xlsx')) return;
     if (!getRows) return;
     const rows = await getRows();
     if (!rows.length) {

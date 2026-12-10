@@ -7,6 +7,8 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useWebSocket } from './hooks/useWebSocket';
 import { API_BASE_URL, DEFAULT_PREFERENCES, WS_URL, type AppPreferences, type DashboardStats, type UserProfile } from './types';
 import AuthPage from './components/AuthPage';
+import FilmPage from './components/FilmPage';
+import { apiFetch } from './lib/api';
 import ConversationsView from './components/ConversationsView';
 import DateRangePicker, { type DateRange } from './components/DateRangePicker';
 import DemoEvaluation from './components/DemoEvaluation';
@@ -58,9 +60,17 @@ export function App() {
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => !!localStorage.getItem('synapse_token'));
   const [pendingEscalations, setPendingEscalations] = useState(0);
   const [dateRange, setDateRange] = useState<DateRange | null>(null);
-  const { isConnected, inbox } = useWebSocket(WS_URL);
+  const isOperator = user?.role === 'admin' || user?.role === 'operator';
+  const { isConnected, inbox } = useWebSocket(WS_URL, isOperator && token ? token : null);
 
   useEffect(() => {
+    if (user?.role === 'viewer' && window.location.pathname !== '/phim') {
+      window.history.replaceState({}, '', '/phim');
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!isOperator) return;
     const params = new URLSearchParams();
     if (dateRange) {
       const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
@@ -70,7 +80,7 @@ export function App() {
     }
     const qs = params.toString();
     let cancelled = false;
-    fetch(`${API_BASE_URL}/api/stats${qs ? `?${qs}` : ''}`)
+    apiFetch(`${API_BASE_URL}/api/stats${qs ? `?${qs}` : ''}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((stats: DashboardStats | null) => {
         if (!cancelled && stats) setPendingEscalations(stats.pending_escalations || 0);
@@ -79,7 +89,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [dateRange]);
+  }, [dateRange, isOperator]);
 
   useEffect(() => {
     localStorage.setItem('synapse_preferences', JSON.stringify(preferences));
@@ -171,6 +181,10 @@ export function App() {
     );
   }
 
+  if (!isOperator || window.location.pathname.replace(/\/$/, '') === '/phim') {
+    return <FilmPage onLogout={handleLogout} canManage={isOperator} viewerId={user.id} />;
+  }
+
   if (activeTab === 'err404' || activeTab === 'err500') {
     return (
       <TooltipProvider>
@@ -224,6 +238,7 @@ export function App() {
               <div className="flex items-center gap-2 text-sm font-medium">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
                 <span>LumaPlay Track 2</span>
+                <a className="underline underline-offset-4" href="/phim">Trang phim</a>
               </div>
             </div>
 

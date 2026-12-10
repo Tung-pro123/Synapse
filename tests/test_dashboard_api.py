@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from dashboard_test_auth import sign_in_operator
 
 from services.sync_and_eval import dashboard_api, db as db_mod
 
@@ -108,6 +109,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         }
         with patch.dict(os.environ, env_patch), patch.object(dashboard_api, "_ensure_official_kb_loaded", noop_load):
             with TestClient(dashboard_api.app) as client:
+                sign_in_operator(client)
                 import asyncio
 
                 asyncio.run(run_one_import())

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { API_BASE_URL, type WSMessage } from '../types';
@@ -161,7 +162,7 @@ export default function WordCloudChart({ dateRange, inbox }: WordCloudChartProps
     let cancelled = false;
     const load = async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/api/analytics/wordcloud${query}`);
+        const res = await apiFetch(`${API_BASE_URL}/api/analytics/wordcloud${query}`);
         if (!res.ok || cancelled) return;
         setData(await res.json());
       } catch {

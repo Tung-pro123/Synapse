@@ -1,3 +1,4 @@
+import { apiFetch } from './api';
 import { useEffect, useState } from 'react';
 import { API_BASE_URL } from '../types';
 
@@ -14,8 +15,8 @@ let inflightPromise: Promise<TitleCatalog> | null = null;
 async function fetchCatalog(): Promise<TitleCatalog> {
   if (cachedCatalog) return cachedCatalog;
   if (!inflightPromise) {
-    inflightPromise = fetch(`${API_BASE_URL}/api/kb/catalog`)
-      .then((res) => (res.ok ? res.json() : EMPTY_CATALOG))
+    inflightPromise = apiFetch(`${API_BASE_URL}/api/kb/catalog`)
+      .then((res) => { if (!res.ok) throw new Error(); return res.json(); })
       .then((data: TitleCatalog) => {
         cachedCatalog = {
           films: data?.films ?? {},

@@ -11,6 +11,13 @@ from services.streaming.review_store import REVIEW_SCHEMA
 DB_PATH = Path(os.getenv("SYNAPSE_DASHBOARD_DB") or Path(__file__).resolve().parent / "synapse.db")
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS film_comment_reports (
+    message_id TEXT NOT NULL REFERENCES messages(message_id),
+    reporter_id INTEGER NOT NULL REFERENCES users(id),
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, reporter_id)
+);
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 

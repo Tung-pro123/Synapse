@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
 import { Database, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
@@ -79,7 +80,7 @@ export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsPro
   };
 
   const fetchLogPage = async (offset: number, append: boolean) => {
-    const logsRes = await fetch(`${API_BASE_URL}/api/wss/logs?limit=${PAGE_SIZE}&offset=${offset}`);
+    const logsRes = await apiFetch(`${API_BASE_URL}/api/wss/logs?limit=${PAGE_SIZE}&offset=${offset}`);
     if (!logsRes.ok) return;
     applyLogPage(await logsRes.json(), append);
     pageOffset.current = offset;
@@ -88,9 +89,9 @@ export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsPro
   const fetchAux = async () => {
     try {
       const [dsRes, statusRes, valRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/dataset/stats`),
-        fetch(`${API_BASE_URL}/api/wss/status`),
-        fetch(`${API_BASE_URL}/api/dataset/validate`),
+        apiFetch(`${API_BASE_URL}/api/dataset/stats`),
+        apiFetch(`${API_BASE_URL}/api/wss/status`),
+        apiFetch(`${API_BASE_URL}/api/dataset/validate`),
       ]);
       if (dsRes.ok) {
         const ds = await dsRes.json();
@@ -132,7 +133,7 @@ export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsPro
   const handleReloadExcel = async () => {
     setReloadingExcel(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/dataset/reload`, { method: 'POST' });
+      const res = await apiFetch(`${API_BASE_URL}/api/dataset/reload`, { method: 'POST' });
       if (res.ok) {
         const ds = await res.json();
         setDatasetStats(ds.tables || {});

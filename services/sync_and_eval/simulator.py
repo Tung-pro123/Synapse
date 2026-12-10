@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import csv
 import json
+import os
 from pathlib import Path
 import random
 from typing import Any
@@ -134,7 +135,9 @@ async def send_event(
     """Send a single event bounded by concurrency semaphore."""
     async with semaphore:
         try:
-            response = await client.post(api_url, json=payload, timeout=10.0)
+            token = os.getenv("SYNAPSE_INGEST_TOKEN")
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            response = await client.post(api_url, json=payload, timeout=10.0, headers=headers)
             if response.status_code == 200:
                 stats["ok"] += 1
             else:

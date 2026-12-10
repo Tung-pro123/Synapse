@@ -8,11 +8,14 @@ function resolveSocketUrl(url: string): string {
   return `${proto}//${window.location.host}${path}`;
 }
 
-export function useWebSocket(url: string) {
+export function useWebSocket(url: string, token: string | null) {
   const [isConnected, setIsConnected] = useState(false);
   const [inbox, setInbox] = useState<WSMessage[]>([]);
 
   useEffect(() => {
+    setIsConnected(false);
+    setInbox([]);
+    if (!token) return;
     let disposed = false;
     let reconnectTimer: number | undefined;
     let socket: WebSocket | null = null;
@@ -27,6 +30,7 @@ export function useWebSocket(url: string) {
 
       next.onopen = () => {
         if (disposed || socket !== next) return;
+        next.send(token);
         setIsConnected(true);
       };
 
@@ -43,12 +47,12 @@ export function useWebSocket(url: string) {
         }
       };
 
-      next.onclose = () => {
+      next.onclose = (event) => {
         if (socket !== next) return;
         socket = null;
         if (!disposed) {
           setIsConnected(false);
-          reconnectTimer = window.setTimeout(connect, 2000);
+          if (event.code !== 1008) reconnectTimer = window.setTimeout(connect, 2000);
         }
       };
     };
@@ -69,7 +73,7 @@ export function useWebSocket(url: string) {
         current.close();
       }
     };
-  }, [url]);
+  }, [url, token]);
 
   return { isConnected, lastMessage: inbox[inbox.length - 1] ?? null, inbox };
 }

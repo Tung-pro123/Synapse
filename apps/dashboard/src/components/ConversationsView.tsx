@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { BookOpen, CheckCheck, Clock, CornerDownRight, GitBranch, LoaderCircle, Plus, Search, Send, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -100,7 +101,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
     }
     const cleanId = uri.replace('kb://lumaplay/', '');
     try {
-      const res = await fetch(`${API_BASE_URL}/api/kb/source/${encodeURIComponent(cleanId)}`);
+      const res = await apiFetch(`${API_BASE_URL}/api/kb/source/${encodeURIComponent(cleanId)}`);
       if (res.ok) {
         const data = await res.json();
         setCitationPreview({ msgId, ...data });
@@ -143,7 +144,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
       if (scopeFilter === 'post') params.set('post_only', 'true');
       if (scopeFilter === 'escalate') params.set('action', 'escalate');
 
-      const res = await fetch(`${API_BASE_URL}/api/conversations?${params.toString()}`);
+      const res = await apiFetch(`${API_BASE_URL}/api/conversations?${params.toString()}`);
       if (res.ok) {
         const data: ConversationThread[] = await res.json();
         setThreads(data);
@@ -232,7 +233,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
     });
 
     if (!existed && !qFilter) {
-      void fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
+      void apiFetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((fullThread: ConversationThread | null) => {
           if (!fullThread) return;
@@ -268,7 +269,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
       return next;
     });
     if (thread.messages.length > 0) {
-      void fetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
+      void apiFetch(`${API_BASE_URL}/api/conversations/${encodeURIComponent(convId)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((fullThread: ConversationThread | null) => {
           if (fullThread && selectedIdRef.current === convId) {
@@ -322,7 +323,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
     setChatDrafts((prev) => ({ ...prev, [targetConvId]: '' }));
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/chat/send`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/chat/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

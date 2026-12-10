@@ -1,4 +1,8 @@
-# Synapse — SEAL Hackathon
+# Synapse
+
+**Bắt đầu ở đây khi tiếp quản dự án:** [Bối cảnh sản phẩm, kiến trúc, hướng dẫn chạy và tiến trình](docs/ban-giao-synapse.md). Tài liệu ghi rõ phần đã có trên GitHub, phần đang phát triển trong workspace và kế hoạch phòng live.
+
+## Nền tảng ban đầu từ SEAL Hackathon
 
 Synapse chuẩn bị cho Track 2 **AI Response Engine**. Luồng mẫu nhận tương tác, giới hạn tải gọi AI, ghi kết quả và đưa tương tác vào một trong ba nhánh `reply`, `ignore`, `escalate`. [Hợp đồng JSON nội bộ](contracts/message_contract.json) là bản dùng để tích hợp trong lúc chờ đề BTC.
 

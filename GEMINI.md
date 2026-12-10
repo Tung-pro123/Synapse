@@ -1,5 +1,7 @@
 # GEMINI.md — Synapse Track 2 (LumaPlay AI Response Engine)
 
+For current product scope, viewer roles, film comments and live-room plans, start with the [Synapse project handoff](docs/ban-giao-synapse.md). The Track 2 notes below describe the original hackathon.
+
 Project instructions and engineering guardrails for **Synapse** (SEAL Hackathon Fall 2026 · Track 2).
 
 ---

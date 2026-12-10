@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 import openpyxl
 from openpyxl.styles import Font
@@ -313,11 +313,6 @@ class ConnectionManager:
     def __init__(self) -> None:
         self.active_connections: list[WebSocket] = []
 
-    async def connect(self, websocket: WebSocket) -> None:
-        """Accept and register a new WebSocket client."""
-        await websocket.accept()
-        self.active_connections.append(websocket)
-
     def disconnect(self, websocket: WebSocket) -> None:
         """Remove a disconnected WebSocket client."""
         if websocket in self.active_connections:
@@ -418,11 +413,29 @@ app.add_middleware(
 @app.middleware("http")
 async def add_owasp_security_headers(request: Request, call_next):
     """Attach OWASP-recommended security headers and disable caching on auth/profile routes."""
+    path = request.url.path
+    viewer_path = path == "/api/films" or path.startswith("/api/films/")
+    protected = path.startswith("/api/") and not path.startswith("/api/auth/")
+    ingestion = path in {"/api/events", "/mock/event"}
+    if request.method != "OPTIONS" and (protected or ingestion):
+        ingest_token = os.getenv("SYNAPSE_INGEST_TOKEN")
+        authorization = request.headers.get("authorization", "")
+        trusted_ingestor = ingestion and ingest_token and hmac.compare_digest(
+            authorization.encode(), f"Bearer {ingest_token}".encode()
+        )
+        if not trusted_ingestor:
+            try:
+                user = await get_current_user(authorization)
+                if not viewer_path and user["role"] not in {"operator", "admin"}:
+                    raise HTTPException(403, detail="Operator access required")
+                request.state.user = user
+            except HTTPException as error:
+                return JSONResponse({"detail": error.detail}, status_code=error.status_code)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    if request.url.path.startswith(("/api/auth", "/api/profile")):
+    if protected or path.startswith("/api/auth/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1004,6 +1017,107 @@ async def get_kb_source_detail(source_id: str) -> dict[str, Any]:
                 }
 
     raise HTTPException(status_code=404, detail=f"Không tìm thấy nguồn {clean_id}")
+
+
+@app.get("/api/films")
+async def public_films() -> list[dict[str, Any]]:
+    async with get_db() as db:
+        rows = await (await db.execute("""
+            SELECT film_id, title, genre, synopsis, runtime_minutes
+            FROM kb_films WHERE title != '' ORDER BY title, film_id
+        """)).fetchall()
+    videos = json.loads(os.getenv("SYNAPSE_FILM_VIDEOS") or "{}")
+    return [{**dict(row), "video_url": videos.get(row["film_id"])} for row in rows]
+
+
+class FilmComment(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    request_id: UUID
+    parent_id: str | None = None
+
+
+async def require_public_comment(db, film_id: str, comment_id: str):
+    row = await (await db.execute("""
+        SELECT m.message_id FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
+        WHERE m.message_id = ? AND m.channel = 'film_community'
+          AND m.conversation_id = 'community:' || ? || ':' || u.id
+    """, (comment_id, film_id))).fetchone()
+    if row is None:
+        raise HTTPException(404, detail="Comment not found")
+
+
+class FilmReport(BaseModel):
+    reason: Literal["spoiler", "spam", "abuse", "other"]
+
+
+@app.post("/api/films/{film_id}/comments/{comment_id}/report")
+async def report_film_comment(film_id: str, comment_id: str, body: FilmReport, request: Request):
+    async with get_db() as db:
+        await require_public_comment(db, film_id, comment_id)
+        await db.execute("""
+            INSERT INTO film_comment_reports VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id, reporter_id) DO NOTHING
+        """, (comment_id, request.state.user["id"], body.reason, utc_now_iso()))
+        await db.commit()
+    return {"status": "received"}
+
+
+@app.get("/api/films/{film_id}/comments")
+async def film_comments(film_id: str) -> list[dict[str, Any]]:
+    async with get_db() as db:
+        rows = await (await db.execute("""
+            SELECT m.message_id AS id, m.raw_text AS text, u.username AS author,
+                   json_extract(m.metadata_json, '$.community_parent_id') AS parent_id
+            FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
+            WHERE m.channel = 'film_community' AND m.conversation_id = 'community:' || ? || ':' || u.id
+            ORDER BY m.rowid DESC LIMIT 100
+        """, (film_id,))).fetchall()
+    return [dict(row) for row in reversed(rows)]
+
+
+@app.get("/api/films/{film_id}/support")
+async def film_support(film_id: str, request: Request) -> list[dict[str, Any]]:
+    conversation = f"web:{request.state.user['id']}:{film_id}"
+    async with get_db() as db:
+        rows = await (await db.execute("""
+            SELECT m.message_id AS id, m.raw_text AS text, a.reply_text AS reply
+            FROM messages m JOIN ai_results a ON a.message_id = m.message_id
+            WHERE m.conversation_id = ? AND m.raw_text != ''
+            ORDER BY a.id DESC LIMIT 100
+        """, (conversation,))).fetchall()
+    return [{**dict(row), "reply": row["reply"] or "Đã ghi nhận bình luận."} for row in reversed(rows)]
+
+
+@app.post("/api/films/{film_id}/comments")
+async def send_film_comment(film_id: str, body: FilmComment, request: Request) -> dict[str, Any]:
+    return await save_film_turn(film_id, body, request, public=True)
+
+
+@app.post("/api/films/{film_id}/support")
+async def send_film_support(film_id: str, body: FilmComment, request: Request) -> dict[str, Any]:
+    return await save_film_turn(film_id, body, request, public=False)
+
+
+async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, public: bool) -> dict[str, Any]:
+    async with get_db() as db:
+        film = await (await db.execute("SELECT 1 FROM kb_films WHERE film_id = ?", (film_id,))).fetchone()
+        if body.parent_id is not None:
+            if not public:
+                raise HTTPException(422, detail="Replies belong to public discussions")
+            await require_public_comment(db, film_id, body.parent_id)
+    if film is None:
+        raise HTTPException(404, detail="Film not found")
+    if not body.text.strip():
+        raise HTTPException(422, detail="Comment must contain text")
+    user = request.state.user
+    conversation = f"community:{film_id}:{user['id']}" if public else f"web:{user['id']}:{film_id}"
+    result = await run_demo_query(DemoQueryRequest(
+        question=body.text, film_id=film_id, question_time=utc_now_iso(),
+        conversation_id=conversation, platform="film_community" if public else "film_support",
+    ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id)
+    if public:
+        return {"id": result["message_id"], "author": user["username"]}
+    return {"id": result["message_id"], "reply_text": result["reply_text"] or "Đã ghi nhận bình luận."}
 
 
 @app.get("/api/kb/catalog")
@@ -2442,7 +2556,10 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
     return await run_demo_query(body)
 
 
-async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None) -> dict[str, Any]:
+async def run_demo_query(
+    body: DemoQueryRequest, request_id: UUID | None = None, *, viewer_id: str | None = None,
+    community_parent_id: str | None = None,
+) -> dict[str, Any]:
     await _sync_excel_and_reload_engines()
     q_text = body.question.strip()
     q_time = body.question_time.strip()
@@ -2450,7 +2567,8 @@ async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None)
     conv_id = body.conversation_id or f"CONV_DEMO_{uuid4().hex[:6]}"
     film_id = body.film_id.strip().upper()
     request_key = f"{conv_id}:{request_id}" if request_id else None
-    msg_id = f"DEMO_{hashlib.sha256(request_key.encode()).hexdigest()[:32] if request_key else uuid4().hex[:8]}"
+    prefix = "WEB" if viewer_id else "DEMO"
+    msg_id = f"{prefix}_{hashlib.sha256(request_key.encode()).hexdigest()[:32] if request_key else uuid4().hex[:8]}"
 
     history_turns: list[dict[str, Any]] = []
     parent_msg_id: str | None = None
@@ -2481,14 +2599,14 @@ async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None)
 
     envelope = {
         "type": "event",
-        "run_id": f"demo_{conv_id}",
+        "run_id": conv_id if viewer_id else f"demo_{conv_id}",
         "event_id": f"EVT_{msg_id}",
         "business_event_id": msg_id,
         "event_time": iso_time,
         "payload": {
             "message_id": msg_id,
             "conversation_id": conv_id,
-            "social_user_id": "SOC_DEMO_ANON",
+            "social_user_id": viewer_id or "SOC_DEMO_ANON",
             "platform": body.platform,
             "film_id": film_id or None,
             "parent_message_id": parent_msg_id,
@@ -2525,7 +2643,7 @@ async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None)
     event_payload = MockEventPayload(
         message_id=msg_id,
         conversation_id=conv_id,
-        user_id="SOC_DEMO_ANON",
+        user_id=viewer_id or "SOC_DEMO_ANON",
         channel=body.platform,
         text=q_text,
         timestamp=iso_time,
@@ -2541,6 +2659,7 @@ async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None)
         metadata={
             "film_id": resolved_film,
             "parent_message_id": parent_msg_id,
+            "community_parent_id": community_parent_id,
             "context_applied": context_applied,
             "context_resolution": resolved_ctx.get("context_resolution"),
             "generation_mode": result.get("trace", {}).get("generation_mode"),
@@ -2563,7 +2682,17 @@ async def run_demo_query(body: DemoQueryRequest, request_id: UUID | None = None)
 @app.websocket("/ws/dashboard")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """Stream real-time events to connected Dashboard clients."""
-    await manager.connect(websocket)
+    await websocket.accept()
+    try:
+        token = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+        user = await get_current_user(f"Bearer {token}")
+        if user["role"] not in {"operator", "admin"}:
+            raise HTTPException(403)
+    except (HTTPException, TimeoutError, WebSocketDisconnect):
+        with suppress(RuntimeError):
+            await websocket.close(code=1008)
+        return
+    manager.active_connections.append(websocket)
     try:
         while True:
             await websocket.receive_text()
@@ -3259,7 +3388,7 @@ async def list_delivery_logs(status: str = Query(default="all")) -> list[dict[st
 
 @app.post("/api/auth/register")
 async def register_user(body: RegisterRequest, request: Request) -> dict[str, Any]:
-    """Register a new operator account enforcing OWASP password policy."""
+    """Register a viewer account enforcing the password policy."""
     validate_password_strength(body.password)
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
@@ -3287,7 +3416,7 @@ async def register_user(body: RegisterRequest, request: Request) -> dict[str, An
         cursor = await db.execute(
             """
             INSERT INTO users (username, email, password_hash, role, bio, links_json, created_at)
-            VALUES (?, ?, ?, 'operator', ?, '[]', ?)
+            VALUES (?, ?, ?, 'viewer', ?, '[]', ?)
             """,
             (username, clean_email, password_hash, full_name, now),
         )
@@ -3312,7 +3441,7 @@ async def register_user(body: RegisterRequest, request: Request) -> dict[str, An
             "id": user_id,
             "username": username,
             "email": clean_email,
-            "role": "operator",
+            "role": "viewer",
             "bio": full_name,
             "links": [],
         },

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CartesianGrid,
@@ -146,7 +147,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         params.set('end_date', end.toISOString());
       }
       const qs = params.toString();
-      const res = await fetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' });
+      const res = await apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' });
       if (!res.ok) throw new Error(`Trends HTTP ${res.status}`);
       const update: TrendsResponse = await res.json();
       if (controller.signal.aborted) return;

@@ -1,3 +1,4 @@
+import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, BookPlus, CheckCircle2, Edit3, Search, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
@@ -45,7 +46,7 @@ export default function EscalationQueue({ inbox, dateRange, reviewerName }: Esca
     }
     setSavingKb(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/kb/update`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/kb/update`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -78,7 +79,7 @@ export default function EscalationQueue({ inbox, dateRange, reviewerName }: Esca
         params.set('start_date', start.toISOString());
         params.set('end_date', end.toISOString());
       }
-      const res = await fetch(`${API_BASE_URL}/api/escalations?${params.toString()}`);
+      const res = await apiFetch(`${API_BASE_URL}/api/escalations?${params.toString()}`);
       if (res.ok) setTickets(await res.json());
     } catch (err) {
       console.error('Failed to fetch escalations:', err);
@@ -121,7 +122,7 @@ export default function EscalationQueue({ inbox, dateRange, reviewerName }: Esca
     humanReply?: string,
   ) => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/escalations/${ticket.id}/resolve`, {
+      const res = await apiFetch(`${API_BASE_URL}/api/escalations/${ticket.id}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
