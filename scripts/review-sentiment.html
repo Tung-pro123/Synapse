@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Duyệt bình luận phim · Synapse</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: auto; max-width: 840px; padding: 24px; background: #f5f6f8; color: #18263b; font: 16px/1.5 Inter, system-ui, sans-serif }
+  main, fieldset { border: 1px solid #cbd3dc; border-radius: 10px; background: white; padding: 16px; margin: 12px 0 }
+  h1 { margin: 0 0 12px }
+  label, button, select { margin: 4px }
+  textarea { width: 100%; padding: 12px; font: inherit; min-height: 90px }
+  button, input, select { font: inherit }
+  button { padding: 6px 12px; cursor: pointer }
+  #notice { min-height: 1.5em; color: #174c79 }
+</style>
+<h1>Duyệt bình luận phim</h1>
+<label>Lô bình luận (.json) <input id="batchFile" type="file" accept=".json"></label><br>
+<label>Tên người duyệt <input id="reviewer" autocomplete="off"></label>
+<p role="status" id="notice"></p>
+<main hidden id="panel">
+  <strong id="position"></strong>
+  <p id="context"></p>
+  <label for="text">Bình luận gốc · Bôi đoạn chữ làm căn cứ cho từng ý kiến</label>
+  <textarea id="text" readonly></textarea>
+  <details><summary>Gợi ý AI cho lô huấn luyện</summary>
+    <label>Nạp tệp gợi ý <input id="draftFile" type="file" accept=".json"></label>
+    <button id="suggest">Xem và sửa gợi ý cho câu này</button>
+    <p>Câu đã xem gợi ý sẽ được đánh dấu là duyệt có trợ giúp.</p>
+  </details>
+  <fieldset><legend>Người viết đang làm gì?</legend>
+    <label><input type="checkbox" name="intent" value="opinion">Nhận xét</label>
+    <label><input type="checkbox" name="intent" value="question">Hỏi thông tin khác</label>
+    <label><input type="checkbox" name="intent" value="schedule_question">Hỏi lịch chiếu</label>
+    <label><input type="checkbox" name="intent" value="other">Khác</label>
+    <label><input type="checkbox" id="uncertain">Chưa đủ căn cứ để gán nhãn</label>
+  </fieldset>
+  <fieldset><legend>Ý kiến và bằng chứng</legend>
+    <select id="aspect" aria-label="Khía cạnh">
+      <option value="overall">Phim nói chung</option><option value="plot">Cốt truyện</option>
+      <option value="acting">Diễn xuất</option><option value="director">Đạo diễn</option>
+      <option value="music">Âm nhạc</option><option value="visual">Hình ảnh</option>
+      <option value="playback">Trải nghiệm phát</option>
+    </select>
+    <select id="polarity" aria-label="Cảm xúc"><option value="positive">Tích cực</option><option value="negative">Tiêu cực</option><option value="neutral">Trung tính</option></select>
+    <button id="add">Thêm đoạn đã chọn</button>
+    <ul id="spans"></ul>
+  </fieldset>
+  <button id="prev">Trước</button><button id="next">Lưu câu &amp; tiếp</button>
+  <button id="export">Tải bản duyệt đã lưu</button>
+  <p><label>Tiếp tục từ bản đã tải <input id="resume" type="file" accept=".json"></label></p>
+</main>
+<script>
+  const el = id => document.getElementById(id);
+  const intents = [...document.querySelectorAll('[name=intent]')];
+  let rows = [], index = 0, spans = [], saved = new Map(), drafts = new Map(), exposed = new Set(), dirty = false;
+  function note(message) { el('notice').textContent = message }
+  function drawSpans() {
+    el('spans').replaceChildren();
+    spans.forEach((span, i) => {
+      const li = document.createElement('li');
+      const aspect = [...el('aspect').options].find(o => o.value === span.aspect)?.text;
+      const polarity = [...el('polarity').options].find(o => o.value === span.sentiment)?.text;
+      li.append(document.createTextNode(aspect + ' · ' + polarity + ' · “' + span.evidence + '” '));
+      const remove = document.createElement('button');
+      remove.textContent = 'Bỏ';
+      remove.onclick = () => { spans.splice(i, 1); dirty = true; drawSpans() };
+      li.append(remove); el('spans').append(li);
+    });
+  }
+  function draw() {
+    const item = rows[index], old = saved.get(item.id)?.annotation;
+    el('position').textContent = 'Câu ' + (index + 1) + '/' + rows.length + ' · Đã lưu ' + saved.size;
+    el('context').textContent = item.parent_text ? 'Bình luận cha · ' + item.parent_text : '';
+    el('text').value = item.text;
+    el('uncertain').checked = old?.status === 'uncertain';
+    intents.forEach(x => x.checked = old?.intents.includes(x.value) || false);
+    spans = [...(old?.opinions || [])]; drawSpans(); dirty = false;
+    el('prev').disabled = index === 0;
+  }
+  el('batchFile').onchange = async event => {
+    if (!event.target.files.length) return;
+    try {
+      const batch = JSON.parse(await event.target.files[0].text());
+      if (!Array.isArray(batch) || !batch.length || batch.some(x => !x?.id || typeof x.text !== 'string')
+          || new Set(batch.map(x => x.id)).size !== batch.length) throw Error('Lô bình luận không hợp lệ.');
+      if ((dirty || saved.size) && !confirm('Mở lô khác sẽ đóng bản đang duyệt. Bạn đã tải bản cần giữ?')) return;
+      rows = batch; saved.clear(); drafts.clear(); exposed.clear(); index = 0; el('panel').hidden = false; el('reviewer').disabled = false; note(''); draw();
+    } catch (e) { note(e.message) }
+  };
+  intents.forEach(x => x.onchange = () => { dirty = true });
+  el('uncertain').onchange = () => { dirty = true };
+  el('draftFile').onchange = async event => {
+    if (!event.target.files.length) return;
+    try {
+      const list = JSON.parse(await event.target.files[0].text());
+      const items = new Map(rows.map(x => [x.id, x]));
+      if (!Array.isArray(list) || list.some(r => r.origin !== 'machine_draft' ||
+        !items.has(r.id) || JSON.stringify(items.get(r.id)) !== JSON.stringify(r.item))) throw Error('Tệp gợi ý không khớp lô.');
+      drafts = new Map(list.map(r => [r.id,r])); note('Đã nạp gợi ý.');
+    } catch(e) { note(e.message) }
+  };
+  el('suggest').onclick = () => {
+    const id = rows[index].id, draft = drafts.get(id)?.annotation;
+    if (!draft) return note('Câu này chưa có gợi ý hợp lệ.');
+    if (dirty && !confirm('Thay các lựa chọn hiện tại bằng gợi ý AI?')) return;
+    exposed.add(id);
+    el('uncertain').checked = draft.status === 'uncertain';
+    intents.forEach(x => x.checked = draft.intents.includes(x.value));
+    spans = [...draft.opinions]; drawSpans(); dirty = true; note('Hãy kiểm tra ý định, cảm xúc và đoạn trích trước khi lưu.');
+  };
+  el('add').onclick = () => {
+    const area = el('text'), start16 = area.selectionStart, end16 = area.selectionEnd;
+    // Browsers count UTF-16 units and normalise CRLF in textareas. Map back to the raw string.
+    const raw = rows[index].text;
+    const rawOffsets = [0];
+    let rawCount = 0;
+    for (const part of raw.match(/\r\n|[\s\S]/gu) || []) {
+      rawCount += Array.from(part).length;
+      rawOffsets.push(rawCount);
+    }
+    const start = rawOffsets[Array.from(area.value.slice(0,start16)).length];
+    const end = rawOffsets[Array.from(area.value.slice(0,end16)).length];
+    const evidence = Array.from(raw).slice(start,end).join('');
+    if (!evidence.trim()) return note('Hãy bôi một đoạn trong bình luận gốc.');
+    spans.push({aspect:el('aspect').value, sentiment:el('polarity').value, start, end, evidence});
+    intents.find(x => x.value === 'opinion').checked = true;
+    dirty = true; drawSpans(); note('');
+  };
+  el('prev').onclick = () => {
+    if (dirty && !confirm('Bỏ thay đổi của câu này?')) return;
+    index--; draw();
+  };
+  el('next').onclick = () => {
+    const reviewer = el('reviewer').value.trim(), selected = intents.filter(x => x.checked).map(x => x.value);
+    const uncertain = el('uncertain').checked;
+    if (!reviewer) return note('Điền tên người duyệt.');
+    if (uncertain && (selected.length || spans.length)) return note('Với câu chưa đủ căn cứ, bỏ chọn các nhãn và đoạn bằng chứng.');
+    if (!uncertain && (!selected.length || selected.includes('opinion') !== Boolean(spans.length)
+      || (selected.includes('other') && selected.length > 1) || (selected.includes('question') && selected.includes('schedule_question'))))
+      return note('Kiểm tra lại ý định và bằng chứng. Dùng “Khác” riêng. Với lịch chiếu, chọn ô hỏi lịch.');
+    const item = rows[index];
+    saved.set(item.id, {id:item.id, item, reviewer, assisted:exposed.has(item.id), annotation:{status:uncertain?'uncertain':'labeled', intents:selected, opinions:[...spans]}});
+    el('reviewer').disabled = true;
+    if (index + 1 < rows.length) index++;
+    note('Đã ghi trong phiên này. Tải bản duyệt để giữ khi đóng trang.'); draw();
+  };
+  el('export').onclick = () => {
+    if (!saved.size || dirty) return note('Hãy lưu câu đang duyệt trước khi tải.');
+    const url = URL.createObjectURL(new Blob([JSON.stringify([...saved.values()],null,2)], {type:'application/json'}));
+    const link = document.createElement('a'); link.href=url; link.download='review-' + el('reviewer').value.trim() + '.json'; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  el('resume').onchange = async event => {
+    if (!event.target.files.length) return;
+    try {
+      const records = JSON.parse(await event.target.files[0].text());
+      const items = new Map(rows.map(x => [x.id,x]));
+      if (!Array.isArray(records) || !records.length || !records[0].reviewer
+          || new Set(records.map(x => x.id)).size !== records.length
+          || records.some(r => r.reviewer !== records[0].reviewer || !items.has(r.id) || JSON.stringify(items.get(r.id)) !== JSON.stringify(r.item)
+                || !Array.isArray(r.annotation?.intents) || !Array.isArray(r.annotation?.opinions))) throw Error('Bản duyệt không khớp với lô này.');
+      if ((dirty || saved.size) && !confirm('Thay bản đang mở bằng bản đã tải?')) return;
+      saved = new Map(records.map(r => [r.id,r])); el('reviewer').value=records[0].reviewer; el('reviewer').disabled=true;
+      records.filter(r => r.assisted).forEach(r => exposed.add(r.id));
+      index = rows.findIndex(r => !saved.has(r.id)); if (index < 0) index = rows.length-1;
+      draw(); note('Đã khôi phục bản duyệt.');
+    } catch(e) { note(e.message) }
+  };
+</script>
+</html>

@@ -1,0 +1,61 @@
+group,text,film_praise,question
+01,"Hay ghê, phim làm mình xem lại ba lần",1,0
+01,"Hay ghê, app văng ba lần 🙃",0,0
+02,Phim này hay lắm,1,0
+02,Phim này hay không?,0,1
+03,Nhạc hay mà đoạn kết hụt hẫng,1,0
+03,Nhạc dở mà đoạn kết hụt hẫng,0,0
+04,Tập sau khi nào ra?,0,1
+04,"Hay quá, tập sau khi nào ra?",1,1
+05,Hình phim đẹp từng khung,1,0
+05,Hình phim đứng từng khung,0,0
+06,Diễn viên diễn rất tự nhiên,1,0
+06,Diễn viên diễn có tự nhiên không?,0,1
+07,Mình thích cái kết phim này,1,0
+07,Mình không thích cái kết phim này,0,0
+08,Phim làm mình mê từ đầu,1,0
+08,Phim làm mình mệt từ đầu,0,0
+09,Âm nhạc làm mình nổi da gà vì quá hay,1,0
+09,Âm nhạc làm mình nổi da gà vì quá dở,0,0
+10,Nhịp phim chậm mà cuốn,1,0
+10,Nhịp phim chậm mà buồn ngủ,0,0
+11,App cứ đứng hình dù phim rất hay,1,0
+11,App cứ đứng hình dù mạng rất nhanh,0,0
+12,Chờ 40 phút mà phim đáng xem thật,1,0
+12,Chờ 40 phút mà phim vẫn chưa vào được 🙃,0,0
+13,Đạo diễn xử lý cảnh cuối quá khéo,1,0
+13,Đạo diễn xử lý cảnh cuối quá vụng,0,0
+14,Tập này đáng xem,1,0
+14,Tập này có đáng xem ko bạn,0,1
+15,Nội dung cuốn dù app lag,1,0
+15,Nội dung nhạt còn app lag,0,0
+16,Mình thích nhạc mở đầu phim,1,0
+16,Mình muốn biết tên nhạc mở đầu phim?,0,1
+17,Dàn diễn viên đỉnh thật 😍,1,0
+17,Dàn diễn viên có đỉnh thật ko mn?,0,1
+18,Phần hai có lịch chưa?,0,1
+18,Phần hai cuốn ghê có lịch tập mới chưa?,1,1
+19,Hiệu ứng đoạn này đẹp quá,1,0
+19,Hiệu ứng đoạn này rối mắt quá,0,0
+20,Đáng tiền vì bộ phim xuất sắc,1,0
+20,Đáng tiền vì app chạy rất ổn,0,0
+21,Mê cách dựng phim của đạo diễn,1,0
+21,Chê cách dựng phim của đạo diễn,0,0
+22,Nhạc phim này cuốn lắm nha,1,0
+22,Nhạc phim này cuốn lắm hả?,0,1
+23,Tui tua lại vì cảnh đó quá đẹp,1,0
+23,Tui tua lại vì cảnh đó bị giật,0,0
+24,Phim hay còn âm thanh trên app rè quá,1,0
+24,Phim chán còn âm thanh trên app rè quá,0,0
+25,Tập cuối làm mình rất hài lòng,1,0
+25,Tập cuối làm mình rất thất vọng,0,0
+26,Hay nhất là nhạc đoạn kết,1,0
+26,Hay nhất là nhạc đoạn kết hả mọi người?,0,1
+27,Khung hình đẹp nhưng phim dài quá,1,0
+27,Khung hình tối mà phim dài quá,0,0
+28,Không thể chê được diễn xuất này,1,0
+28,Không thể khen được diễn xuất này,0,0
+29,Phim hay hơn mình tưởng,1,0
+29,Phim có hay hơn phần trước không?,0,1
+30,Giới thiệu phim này vì kịch bản quá tốt,1,0
+30,Giới thiệu giúp phim nào có kịch bản tốt?,0,1
