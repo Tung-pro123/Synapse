@@ -8,6 +8,7 @@ _QUESTION = re.compile(
     r"\b(?:co\s+(?:hay|te|chan|dang xem)\b.*\b(?:khong|ko|k|hong|hem)\b|"
     r"co\s+(?:hay|te|chan|dang xem)(?:\s+(?:a|nhi|vay|ban))?$|"
     r"(?:hay|te|chan)\s+(?:khong|ko|k|hong|hem)\b|"
+    r"duoc\s+khen\s+gi|bi\s+che\s+gi|khen\s+che\s+gi|noi\s+gi\s+ve|phan\s+anh\s+gi|"
     r"bao nhieu|may luot|may sao|the nao|nhu nao|ra sao|cho hoi|nen xem|"
     r"khi nao|may gio|lam sao|sao lai|co nen|dang xem khong|"
     r"sao roi|co\s+(?:phu de|thuyet minh|tren|chieu)\b.*\b(?:khong|ko|k)\b)\b"

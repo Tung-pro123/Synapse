@@ -229,6 +229,28 @@ CREATE INDEX IF NOT EXISTS idx_kb_knowledge_film ON kb_knowledge(film_id);
 CREATE INDEX IF NOT EXISTS idx_kb_knowledge_valid ON kb_knowledge(valid_from, valid_to);
 CREATE INDEX IF NOT EXISTS idx_kb_schedule_film ON kb_schedule_history(film_id);
 CREATE INDEX IF NOT EXISTS idx_kb_episodes_film ON kb_episodes(film_id);
+
+CREATE TABLE IF NOT EXISTS comment_sentiment_analyses (
+    message_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    film_id TEXT,
+    content_version INTEGER NOT NULL DEFAULT 1,
+    analysis_version TEXT NOT NULL,
+    parent_id TEXT,
+    parent_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('labeled', 'uncertain', 'pending', 'skipped')),
+    routing TEXT NOT NULL,
+    intents_json TEXT NOT NULL DEFAULT '[]',
+    opinions_json TEXT NOT NULL DEFAULT '[]',
+    has_film_praise INTEGER NOT NULL DEFAULT 0,
+    has_overall_praise INTEGER NOT NULL DEFAULT 0,
+    has_playback_issue INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comment_absa_film_src ON comment_sentiment_analyses(film_id, source, status);
 """
 
 
@@ -248,6 +270,10 @@ async def init_db(db_path: Path | None = None) -> None:
         }
         if "metadata_json" not in msg_cols:
             await db.execute("ALTER TABLE messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")
+        if "content_version" not in msg_cols:
+            await db.execute("ALTER TABLE messages ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1")
+        if "updated_at" not in msg_cols:
+            await db.execute("ALTER TABLE messages ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
         migrations = [
             ("bio", "ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''"),
             ("links_json", "ALTER TABLE users ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'"),

@@ -34,6 +34,7 @@ from services.ai_engine.feedback import film_feedback_question, film_review_sent
 from services.ai_engine.trends import (
     DASHBOARD_COMMENT_SQL, dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
 )
+from services.streaming.sentiment_runtime import aggregate_absa_rows, analyze_comment_absa
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
 from services.sync_and_eval.evaluation import (
     list_testsets as eval_list_testsets,
@@ -46,6 +47,170 @@ from services.sync_and_eval.wss_ingestor import WssStreamManager
 
 LOG = logging.getLogger(__name__)
 _fallback_engine: LumaResponseEngine | None = None
+_PENDING_ABSA_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _absa_shadow_allows(film_id: str | None) -> bool:
+    """Restrict live ABSA background analysis to configured shadow films when env var is set."""
+    raw = os.getenv("SYNAPSE_ABSA_SHADOW_FILMS", "").strip()
+    if not raw:
+        return True
+    allowed = {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
+    return bool(film_id and film_id.strip().upper() in allowed)
+
+
+async def upsert_comment_sentiment_analysis(
+    db,
+    *,
+    message_id: str,
+    source: str,
+    film_id: str | None,
+    content_version: int,
+    analysis_version: str,
+    parent_id: str | None,
+    parent_text: str,
+    status: str,
+    routing: str,
+    intents: list[str],
+    opinions: list[dict[str, Any]],
+    has_film_praise: bool,
+    has_overall_praise: bool,
+    has_playback_issue: bool,
+    confidence: float,
+    latency_ms: int,
+    created_at: str,
+    updated_at: str,
+) -> bool:
+    """Monotonically upsert ABSA row; older content_version or timestamp never overwrites newer edits."""
+    if source in {"film_support", "human_support_reply"}:
+        return False
+    cur = await db.execute(
+        """
+        INSERT INTO comment_sentiment_analyses (
+            message_id, source, film_id, content_version, analysis_version,
+            parent_id, parent_text, status, routing, intents_json, opinions_json,
+            has_film_praise, has_overall_praise, has_playback_issue,
+            confidence, latency_ms, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(message_id) DO UPDATE SET
+            source = excluded.source,
+            film_id = excluded.film_id,
+            content_version = excluded.content_version,
+            analysis_version = excluded.analysis_version,
+            parent_id = excluded.parent_id,
+            parent_text = excluded.parent_text,
+            status = excluded.status,
+            routing = excluded.routing,
+            intents_json = excluded.intents_json,
+            opinions_json = excluded.opinions_json,
+            has_film_praise = excluded.has_film_praise,
+            has_overall_praise = excluded.has_overall_praise,
+            has_playback_issue = excluded.has_playback_issue,
+            confidence = excluded.confidence,
+            latency_ms = excluded.latency_ms,
+            updated_at = excluded.updated_at
+        WHERE excluded.content_version > comment_sentiment_analyses.content_version
+           OR (
+               excluded.content_version = comment_sentiment_analyses.content_version
+               AND (
+                   comment_sentiment_analyses.status = 'pending'
+                   OR julianday(excluded.updated_at) >= julianday(comment_sentiment_analyses.updated_at)
+               )
+           )
+        """,
+        (
+            message_id,
+            source,
+            film_id,
+            int(content_version),
+            analysis_version,
+            parent_id,
+            parent_text,
+            status,
+            routing,
+            json.dumps(intents, ensure_ascii=False),
+            json.dumps(opinions, ensure_ascii=False),
+            int(bool(has_film_praise)),
+            int(bool(has_overall_praise)),
+            int(bool(has_playback_issue)),
+            float(confidence),
+            int(latency_ms),
+            created_at,
+            updated_at,
+        ),
+    )
+    return cur.rowcount > 0
+
+
+async def _run_public_absa_job(
+    *,
+    message_id: str,
+    source: str,
+    film_id: str | None,
+    text: str,
+    parent_id: str | None,
+    parent_text: str,
+    content_version: int,
+    created_at: str,
+    allow_llm: bool | None = None,
+) -> None:
+    """Analyze a public comment off the request critical path and persist version-safely."""
+    try:
+        res = await asyncio.to_thread(
+            analyze_comment_absa,
+            text,
+            parent_text=parent_text,
+            comment_id=message_id,
+            source=source,
+            allow_llm=allow_llm,
+        )
+        async with get_db() as db:
+            await upsert_comment_sentiment_analysis(
+                db,
+                message_id=message_id,
+                source=source,
+                film_id=film_id,
+                content_version=content_version,
+                analysis_version=str(res["model_version"]),
+                parent_id=parent_id,
+                parent_text=parent_text,
+                status=str(res["status"]),
+                routing=str(res["routing"]),
+                intents=list(res["intents"]),
+                opinions=list(res["opinions"]),
+                has_film_praise=bool(res["has_film_praise"]),
+                has_overall_praise=bool(res["has_overall_praise"]),
+                has_playback_issue=bool(res["has_playback_issue"]),
+                confidence=float(res["confidence"]),
+                latency_ms=int(round(float(res["latency_ms"]))),
+                created_at=created_at,
+                updated_at=utc_now_iso(),
+            )
+            await db.commit()
+    except Exception:
+        LOG.exception("Background ABSA job failed for %s (v%s)", message_id, content_version)
+
+
+def _schedule_public_absa_job(**kwargs: Any) -> asyncio.Task[Any]:
+    """Launch background ABSA task and retain strong reference for deterministic flushing."""
+    task = asyncio.create_task(_run_public_absa_job(**kwargs))
+    _PENDING_ABSA_TASKS.add(task)
+    task.add_done_callback(_PENDING_ABSA_TASKS.discard)
+    return task
+
+
+async def flush_sentiment_jobs() -> int:
+    """Await currently pending background ABSA tasks on the active event loop."""
+    loop = asyncio.get_running_loop()
+    flushed = 0
+    while True:
+        pending = [t for t in list(_PENDING_ABSA_TASKS) if not t.done() and t.get_loop() is loop]
+        if not pending:
+            break
+        flushed += len(pending)
+        await asyncio.gather(*pending, return_exceptions=True)
+    return flushed
 
 
 def _get_fallback_engine() -> LumaResponseEngine:
@@ -392,6 +557,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        await flush_sentiment_jobs()
         if task:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -1036,6 +1202,16 @@ class FilmComment(BaseModel):
     parent_id: str | None = None
 
 
+class FilmCommentEdit(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
+class AbsaReprocessRequest(BaseModel):
+    film_id: str | None = None
+    only_pending: bool = False
+    allow_llm: bool | None = None
+
+
 async def require_public_comment(db, film_id: str, comment_id: str):
     row = await (await db.execute("""
         SELECT m.message_id FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
@@ -1067,12 +1243,58 @@ async def film_comments(film_id: str) -> list[dict[str, Any]]:
     async with get_db() as db:
         rows = await (await db.execute("""
             SELECT m.message_id AS id, m.raw_text AS text, u.username AS author,
-                   json_extract(m.metadata_json, '$.community_parent_id') AS parent_id
+                   u.id AS author_id,
+                   json_extract(m.metadata_json, '$.community_parent_id') AS parent_id,
+                   m.content_version AS content_version
             FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
             WHERE m.channel = 'film_community' AND m.conversation_id = 'community:' || ? || ':' || u.id
             ORDER BY m.rowid DESC LIMIT 100
         """, (film_id,))).fetchall()
     return [dict(row) for row in reversed(rows)]
+
+
+@app.patch("/api/films/{film_id}/comments/{comment_id}")
+async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit, request: Request) -> dict[str, Any]:
+    cleaned = body.text.strip()
+    if not cleaned:
+        raise HTTPException(422, detail="Comment must contain text")
+    user = request.state.user
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        row = await (await db.execute("""
+            SELECT m.message_id, m.user_id, m.content_version, m.created_at,
+                   json_extract(m.metadata_json, '$.community_parent_id') AS parent_id
+            FROM messages m
+            WHERE m.message_id = ? AND m.channel = 'film_community'
+              AND m.conversation_id = 'community:' || ? || ':' || ?
+        """, (comment_id, film_id, user["id"]))).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Comment not found or not owned by user")
+        new_version = int(row["content_version"] or 1) + 1
+        parent_id = row["parent_id"]
+        parent_text = ""
+        if parent_id:
+            p_row = await (await db.execute("SELECT raw_text FROM messages WHERE message_id = ?", (parent_id,))).fetchone()
+            if p_row:
+                parent_text = str(p_row["raw_text"] or "")
+        await db.execute(
+            "UPDATE messages SET raw_text = ?, content_version = ?, updated_at = ? WHERE message_id = ?",
+            (cleaned, new_version, now_iso, comment_id),
+        )
+        await db.commit()
+
+    if _absa_shadow_allows(film_id):
+        _schedule_public_absa_job(
+            message_id=comment_id,
+            source="film_community",
+            film_id=film_id,
+            text=cleaned,
+            parent_id=parent_id,
+            parent_text=parent_text,
+            content_version=new_version,
+            created_at=str(row["created_at"] or now_iso),
+        )
+    return {"id": comment_id, "text": cleaned, "content_version": new_version}
 
 
 @app.get("/api/films/{film_id}/support")
@@ -1116,8 +1338,151 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
         conversation_id=conversation, platform="film_community" if public else "film_support",
     ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id)
     if public:
+        if _absa_shadow_allows(film_id):
+            msg_id = result["message_id"]
+            async with get_db() as db:
+                existing = await (
+                    await db.execute(
+                        "SELECT content_version, status FROM comment_sentiment_analyses WHERE message_id = ?",
+                        (msg_id,),
+                    )
+                ).fetchone()
+                msg_row = await (
+                    await db.execute("SELECT content_version, created_at FROM messages WHERE message_id = ?", (msg_id,))
+                ).fetchone()
+                c_ver = int(msg_row["content_version"] or 1) if msg_row else 1
+                m_created = str(msg_row["created_at"] or utc_now_iso()) if msg_row else utc_now_iso()
+                parent_text = ""
+                if body.parent_id:
+                    p_row = await (
+                        await db.execute("SELECT raw_text FROM messages WHERE message_id = ?", (body.parent_id,))
+                    ).fetchone()
+                    if p_row:
+                        parent_text = str(p_row["raw_text"] or "")
+                should_schedule = existing is None or int(existing["content_version"] or 0) < c_ver or existing["status"] == "pending"
+                if existing is None:
+                    await upsert_comment_sentiment_analysis(
+                        db,
+                        message_id=msg_id,
+                        source="film_community",
+                        film_id=film_id,
+                        content_version=c_ver,
+                        analysis_version="pending",
+                        parent_id=body.parent_id,
+                        parent_text=parent_text,
+                        status="pending",
+                        routing="queued",
+                        intents=[],
+                        opinions=[],
+                        has_film_praise=False,
+                        has_overall_praise=False,
+                        has_playback_issue=False,
+                        confidence=0.0,
+                        latency_ms=0,
+                        created_at=m_created,
+                        updated_at=m_created,
+                    )
+                    await db.commit()
+            if should_schedule:
+                _schedule_public_absa_job(
+                    message_id=msg_id,
+                    source="film_community",
+                    film_id=film_id,
+                    text=body.text.strip(),
+                    parent_id=body.parent_id,
+                    parent_text=parent_text,
+                    content_version=c_ver,
+                    created_at=m_created,
+                )
         return {"id": result["message_id"], "author": user["username"]}
     return {"id": result["message_id"], "reply_text": result["reply_text"] or "Đã ghi nhận bình luận."}
+
+
+@app.get("/api/films/{film_id}/absa")
+async def get_film_absa_summary(film_id: str) -> dict[str, Any]:
+    """Return aggregated public ABSA sentiment breakdown for a single film."""
+    fid = film_id.strip().upper()
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT message_id, source, film_id, content_version, analysis_version,
+                       status, routing, intents_json AS intents, opinions_json AS opinions,
+                       has_film_praise, has_overall_praise, has_playback_issue, created_at
+                FROM comment_sentiment_analyses
+                WHERE upper(coalesce(film_id, '')) = ? AND source != 'film_support' AND status != 'skipped'
+                ORDER BY created_at DESC, message_id
+                """,
+                (fid,),
+            )
+        ).fetchall()
+    summary = aggregate_absa_rows([dict(r) for r in rows])
+    return {"film_id": fid, **summary}
+
+
+@app.post("/api/analytics/absa/flush")
+async def flush_absa_background_jobs(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, int]:
+    """Wait for queued public-comment ABSA jobs to persist before reading updated metrics."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    flushed = await flush_sentiment_jobs()
+    return {"flushed": flushed}
+
+
+@app.post("/api/analytics/absa/reprocess")
+async def reprocess_absa_comments(
+    body: AbsaReprocessRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Re-run public film comments through ABSA v2 (operator/admin backfill or shadow rollout)."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    target_film = body.film_id.strip().upper() if body.film_id else None
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT m.message_id, m.raw_text, m.content_version, m.created_at,
+                       upper(json_extract(m.metadata_json, '$.film_id')) AS film_id,
+                       json_extract(m.metadata_json, '$.community_parent_id') AS parent_id,
+                       s.status AS existing_status
+                FROM messages m
+                LEFT JOIN comment_sentiment_analyses s ON s.message_id = m.message_id
+                WHERE m.channel = 'film_community' AND m.raw_text != ''
+                  AND (? IS NULL OR upper(json_extract(m.metadata_json, '$.film_id')) = ?)
+                  AND (? = 0 OR s.status IS NULL OR s.status IN ('pending', 'uncertain'))
+                ORDER BY m.rowid ASC
+                """,
+                (target_film, target_film, int(body.only_pending)),
+            )
+        ).fetchall()
+        parent_ids = {str(r["parent_id"]) for r in rows if r["parent_id"]}
+        parent_map: dict[str, str] = {}
+        if parent_ids:
+            placeholders = ",".join("?" for _ in parent_ids)
+            p_rows = await (
+                await db.execute(
+                    f"SELECT message_id, raw_text FROM messages WHERE message_id IN ({placeholders})",
+                    tuple(parent_ids),
+                )
+            ).fetchall()
+            parent_map = {str(pr["message_id"]): str(pr["raw_text"] or "") for pr in p_rows}
+
+    processed = 0
+    for r in rows:
+        await _run_public_absa_job(
+            message_id=str(r["message_id"]),
+            source="film_community",
+            film_id=str(r["film_id"] or "") or None,
+            text=str(r["raw_text"]),
+            parent_id=r["parent_id"],
+            parent_text=parent_map.get(str(r["parent_id"]), "") if r["parent_id"] else "",
+            content_version=int(r["content_version"] or 1),
+            created_at=str(r["created_at"]),
+            allow_llm=body.allow_llm,
+        )
+        processed += 1
+    return {"processed": processed, "film_id": target_film}
 
 
 @app.get("/api/kb/catalog")
@@ -1812,6 +2177,41 @@ async def get_film_sentiment_trends(
         latest_event["film_total"] = film_stats.get(fid, {}).get("total")
         latest_event["film_positive"] = film_stats.get(fid, {}).get("positive")
 
+    async with get_db() as db:
+        absa_rows = await (
+            await db.execute(
+                """
+                SELECT message_id, source, film_id, content_version, analysis_version,
+                       status, routing, intents_json AS intents, opinions_json AS opinions,
+                       has_film_praise, has_overall_praise, has_playback_issue, created_at
+                FROM comment_sentiment_analyses
+                WHERE source != 'film_support' AND status != 'skipped'
+                ORDER BY created_at DESC, message_id
+                """
+            )
+        ).fetchall()
+
+    absa_filtered = [
+        dict(r)
+        for r in absa_rows
+        if _in_window(parse_iso_datetime(r["created_at"]), start_dt, end_dt)
+    ]
+    absa_global = aggregate_absa_rows(absa_filtered)
+    by_film_groups: dict[str, list[dict[str, Any]]] = {}
+    for item in absa_filtered:
+        f_key = str(item.get("film_id") or "").strip().upper()
+        if f_key:
+            by_film_groups.setdefault(f_key, []).append(item)
+    absa_films = [
+        {
+            "film_id": fid,
+            "title": film_lookup.get(fid, {}).get("title") or fid,
+            **aggregate_absa_rows(group_rows),
+        }
+        for fid, group_rows in by_film_groups.items()
+    ]
+    absa_films.sort(key=lambda item: (item["film_praise_comments"], item["denominator_public_comments"]), reverse=True)
+
     return {
         "summary": {
             "total_analyzed": total_all,
@@ -1826,7 +2226,7 @@ async def get_film_sentiment_trends(
             "window_start": _iso(window_start),
             "window_end": _iso(window_end),
             "split_at": _iso(split_at),
-            "sources": ["messages", "ai_results", "kb_films", "kb_episodes", "kb_schedule_history", "kb_knowledge"],
+            "sources": ["messages", "ai_results", "comment_sentiment_analyses", "kb_films", "kb_episodes", "kb_schedule_history", "kb_knowledge"],
             "counts": {
                 "messages_analyzed": total_all,
                 "film_mentions": sum(film["total"] for film in film_stats.values()),
@@ -1841,6 +2241,11 @@ async def get_film_sentiment_trends(
         "positive_highlights": [item for _, item in highlights[:8]],
         "latest_track_event": latest_event,
         "tmdb_films": [dict(row) for row in tmdb_rows],
+        "absa_summary": {
+            **absa_global,
+            "analysis_version": "absa_v2",
+            "films": absa_films[:12],
+        },
     }
 
 

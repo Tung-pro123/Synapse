@@ -352,16 +352,43 @@ def split_corpus(
     synapse_ratios: tuple[float, float, float] = (0.6, 0.2, 0.2),
     contrast_path: Path | None = None,
     corpus_sha256: str | None = None,
+    preserve_splits_dir: Path | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Split corpus into leak-free reproducible train/validation/test splits and return manifest."""
     components = build_grouped_components(records)
     rng = random.Random(seed)
 
+    preserved_id_to_split: dict[str, str] = {}
+    if preserve_splits_dir is not None:
+        for sp_name in SPLIT_NAMES:
+            sp_file = Path(preserve_splits_dir) / f"{sp_name}.jsonl"
+            if sp_file.exists():
+                for row in read_rows(sp_file):
+                    preserved_id_to_split[str(row["id"])] = sp_name
+
+    def _partition_bucket(groups: list[list[dict[str, Any]]], bucket_ratios: tuple[float, float, float]) -> dict[str, list[list[dict[str, Any]]]]:
+        pinned: dict[str, list[list[dict[str, Any]]]] = {n: [] for n in SPLIT_NAMES}
+        unpinned: list[list[dict[str, Any]]] = []
+        if not preserved_id_to_split:
+            return _allocate_bucket_groups(groups, bucket_ratios, rng)
+        for grp in groups:
+            touched = {preserved_id_to_split[str(r["id"])] for r in grp if str(r["id"]) in preserved_id_to_split}
+            if not touched:
+                unpinned.append(grp)
+            elif "test" in touched:
+                pinned["test"].append(grp)
+            elif "validation" in touched:
+                pinned["validation"].append(grp)
+            else:
+                pinned["train"].append(grp)
+        alloc = _allocate_bucket_groups(unpinned, bucket_ratios, rng) if unpinned else {n: [] for n in SPLIT_NAMES}
+        return {n: pinned[n] + alloc[n] for n in SPLIT_NAMES}
+
     vimovie_groups = [g for g in components if _source_bucket(g) == "vimovieabsa"]
     synapse_groups = [g for g in components if _source_bucket(g) == "synapse_btc"]
 
-    alloc_vm = _allocate_bucket_groups(vimovie_groups, ratios, rng)
-    alloc_syn = _allocate_bucket_groups(synapse_groups, synapse_ratios, rng)
+    alloc_vm = _partition_bucket(vimovie_groups, ratios)
+    alloc_syn = _partition_bucket(synapse_groups, synapse_ratios)
 
     splits: dict[str, list[dict[str, Any]]] = {}
     group_counts: dict[str, int] = {}
@@ -375,8 +402,9 @@ def split_corpus(
     integrity = verify_split_integrity(splits, contrast_path=contrast_path)
 
     manifest = {
-        "split_version": "synapse_grouped_split_v1",
+        "split_version": "synapse_grouped_split_v2" if preserve_splits_dir else "synapse_grouped_split_v1",
         "provenance_note": UPSTREAM_PROVENANCE_NOTE,
+        "preserve_splits_dir": str(preserve_splits_dir) if preserve_splits_dir else None,
         "seed": seed,
         "ratios": {"vimovieabsa": list(_validate_ratios(ratios)), "synapse_btc": list(_validate_ratios(synapse_ratios))},
         "corpus_sha256": corpus_sha256,
@@ -462,6 +490,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ratios", type=float, nargs=3, default=(0.8, 0.1, 0.1))
     parser.add_argument("--synapse-ratios", type=float, nargs=3, default=(0.6, 0.2, 0.2))
+    parser.add_argument("--preserve-splits-dir", type=Path, default=None)
     args = parser.parse_args()
 
     corpus_bytes = args.corpus.read_bytes()
@@ -474,6 +503,7 @@ def main() -> None:
         synapse_ratios=tuple(args.synapse_ratios),
         contrast_path=args.contrasts,
         corpus_sha256=corpus_sha,
+        preserve_splits_dir=args.preserve_splits_dir,
     )
     baseline_report = evaluate_rule_baseline(splits)
 

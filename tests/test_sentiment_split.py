@@ -153,3 +153,50 @@ class SentimentSplitTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "Split leakage detected on upstream_ids"):
             verify_split_integrity(leaked)
+
+    def test_btc_core_grouping_and_preserve_splits_dir_keep_v2_disjoint(self) -> None:
+        from services.streaming.sentiment_expand import btc_core_skeleton, btc_family_id
+
+        sk1 = btc_core_skeleton(
+            "@LumaPlay Đang xem Mùa nước Bãi Sậy trên TV thì hiện V502.",
+            film_titles=["mua nuoc bai say", "loi hen doc gio"],
+        )
+        sk2 = btc_core_skeleton(
+            "Ad ơi, dang xem Loi hen Doc Gio tren laptop thi hien V502!!!",
+            film_titles=["mua nuoc bai say", "loi hen doc gio"],
+        )
+        self.assertEqual(sk1, sk2)
+        self.assertEqual(btc_family_id(sk1), btc_family_id(sk2))
+
+        with TemporaryDirectory() as tmp:
+            preserve_dir = Path(tmp) / "v1_splits"
+            preserve_dir.mkdir(parents=True)
+            v1_train_row = {
+                "id": "vimovie:1:U1", "source": "vimovieabsa", "upstream_id": "U1", "text": "Phim tốt",
+                "aspect_labels": {"overall": "positive", "plot": "none", "acting": "none", "director": "none", "music": "none", "visual": "none"},
+                "text_key": text_key("Phim tốt"),
+            }
+            v1_val_row = {
+                "id": "vimovie:2:U2", "source": "vimovieabsa", "upstream_id": "U2", "text": "Phim ổn",
+                "aspect_labels": {"overall": "neutral", "plot": "none", "acting": "none", "director": "none", "music": "none", "visual": "none"},
+                "text_key": text_key("Phim ổn"),
+            }
+            v1_test_row = {
+                "id": "vimovie:3:U3", "source": "vimovieabsa", "upstream_id": "U3", "text": "Phim tệ",
+                "aspect_labels": {"overall": "negative", "plot": "none", "acting": "none", "director": "none", "music": "none", "visual": "none"},
+                "text_key": text_key("Phim tệ"),
+            }
+            from services.streaming.data_io import write_rows
+            write_rows(preserve_dir / "train.jsonl", [v1_train_row])
+            write_rows(preserve_dir / "validation.jsonl", [v1_val_row])
+            write_rows(preserve_dir / "test.jsonl", [v1_test_row])
+
+            extra_rows = _authored_corpus_rows()[:6]
+            all_rows = [v1_train_row, v1_val_row, v1_test_row, *extra_rows]
+            splits_v2, manifest_v2 = split_corpus(all_rows, seed=42, preserve_splits_dir=preserve_dir)
+            split_of = {r["id"]: sp for sp, rows in splits_v2.items() for r in rows}
+            self.assertEqual(split_of["vimovie:1:U1"], "train")
+            self.assertEqual(split_of["vimovie:2:U2"], "validation")
+            self.assertEqual(split_of["vimovie:3:U3"], "test")
+            self.assertEqual(manifest_v2["split_version"], "synapse_grouped_split_v2")
+            self.assertTrue(all(manifest_v2["integrity"]["checks"].values()))

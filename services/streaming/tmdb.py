@@ -4,7 +4,7 @@ import json
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .classification import classify_review
+from .classification import classify_review_with_absa
 
 
 def movie_reviews(movie_id, language, max_pages, token):
@@ -34,7 +34,8 @@ def movie_reviews(movie_id, language, max_pages, token):
                     "film_id": f"tmdb:movie:{movie_id}",
                     "source_url": review.get("url"),
                     "updated_at": review.get("updated_at") or review["created_at"],
-                    "classification": classify_review(text),
+                    "language": language,
+                    "classification": classify_review_with_absa(text, language=language),
                 },
             }
         if page >= data["total_pages"]:

@@ -7,7 +7,7 @@ import { apiFetch } from '../lib/api';
 import { emptyFilmPreferences, filmGenres, recommendFilms, searchable } from '../lib/filmRecommendations';
 import type { Film, FilmPreferences } from '../lib/filmRecommendations';
 
-type Turn = { id: string; film: string; text: string; author?: string; reply?: string; failed?: boolean; parent_id?: string };
+type Turn = { id: string; film: string; text: string; author?: string; author_id?: number; reply?: string; failed?: boolean; parent_id?: string };
 
 const artworks = ['peaks', 'city', 'forest', 'coast', 'lake', 'sky'];
 function artwork(film: Film) {
@@ -76,7 +76,7 @@ export default function FilmPage({ onLogout, canManage, viewerId }: {onLogout: (
         <a href="/phim" onClick={event => navigate(event, null)}><ArrowLeft size={16} aria-hidden="true"/> Về kho phim</a>
       </div>
       {film
-        ? <FilmDetail key={film.film_id} film={film} heading={heading}/>
+        ? <FilmDetail key={film.film_id} film={film} heading={heading} viewerId={viewerId}/>
         : <section className="cinema-section">
             <h1 ref={heading} tabIndex={-1}>Chi tiết phim</h1>
             <p role="status">{status || 'Không tìm thấy phim này.'}</p>
@@ -165,7 +165,7 @@ function FilmRecommendations({ films, genres, viewerId, navigate }: {
   </section>;
 }
 
-function FilmDetail({ film, heading }: { film: Film; heading: React.RefObject<HTMLHeadingElement | null> }) {
+function FilmDetail({ film, heading, viewerId }: { film: Film; heading: React.RefObject<HTMLHeadingElement | null>; viewerId: number }) {
   const player = useRef<HTMLVideoElement>(null);
   const [videoError, setVideoError] = useState(false);
   const [mode, setMode] = useState<'comments' | 'support'>('comments');
@@ -194,16 +194,36 @@ function FilmDetail({ film, heading }: { film: Film; heading: React.RefObject<HT
         <button aria-pressed={mode === 'comments'} onClick={() => setMode('comments')}>Bình luận cộng đồng</button>
         <button aria-pressed={mode === 'support'} onClick={() => setMode('support')}>Chat riêng với hỗ trợ</button>
       </nav>
-      <FilmDiscussion key={film.film_id + mode} selected={film.film_id} mode={mode}/>
+      <FilmDiscussion key={film.film_id + mode} selected={film.film_id} mode={mode} viewerId={viewerId}/>
     </section>
   </>;
 }
 
-function FilmDiscussion({ selected, mode }: { selected: string; mode: 'comments' | 'support' }) {
+function FilmDiscussion({ selected, mode, viewerId }: { selected: string; mode: 'comments' | 'support'; viewerId: number }) {
   const [parent, setParent] = useState<Turn | null>(null);
   const [reportTarget, setReportTarget] = useState('');
+  const [editingId, setEditingId] = useState('');
+  const [editingText, setEditingText] = useState('');
   const [notice, setNotice] = useState('');
   const composer = useRef<HTMLTextAreaElement>(null);
+  async function saveEdit(id: string) {
+    const cleaned = editingText.trim();
+    if (!cleaned) return;
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/api/films/${encodeURIComponent(selected)}/comments/${encodeURIComponent(id)}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: cleaned }),
+      });
+      if (!response.ok) throw new Error();
+      writeVersion.current += 1;
+      setHistory(prev => ({
+        ...prev,
+        [selected]: (prev[selected] ?? []).map(item => item.id === id ? { ...item, text: cleaned } : item),
+      }));
+      setEditingId('');
+      setEditingText('');
+      setNotice('Đã cập nhật bình luận.');
+    } catch { setNotice('Chưa sửa được bình luận. Bạn có thể thử lại.'); }
+  }
   async function report(id: string, reason: string) {
     try {
       const response = await apiFetch(`${API_BASE_URL}/api/films/${encodeURIComponent(selected)}/comments/${encodeURIComponent(id)}/report`, {
@@ -260,7 +280,7 @@ function FilmDiscussion({ selected, mode }: { selected: string; mode: 'comments'
       if (!response.ok) throw new Error();
       const data = await response.json();
       writeVersion.current += 1;
-      const saved = { ...turn, id: data.id, author: data.author, reply: data.reply_text };
+      const saved = { ...turn, id: data.id, author: data.author, author_id: viewerId, reply: data.reply_text };
       setHistory(prev => ({ ...prev, [turn.film]: [...(prev[turn.film] ?? []).filter(item => item.id !== saved.id), saved] }));
       setTurns(prev => prev.filter(item => item.id !== turn.id));
     } catch {
@@ -278,13 +298,23 @@ function FilmDiscussion({ selected, mode }: { selected: string; mode: 'comments'
             {t.author && <strong>{t.author}</strong>}<p className="break-words">{t.text}</p>
             {t.reply && <p className="cinema-answer"><strong>Synapse AI</strong>{t.reply}</p>}
             {(t.failed || turns.includes(t)) && <p className="mt-1 text-sm text-stone-600">{t.failed ? 'Gửi chưa thành công.' : 'Đang gửi…'}</p>}
-            {mode === 'comments' && t.author && <div className="flex gap-4 text-sm">
+            {mode === 'comments' && t.author && <div className="flex flex-wrap gap-4 text-sm">
               <button onClick={() => { setParent(t); composer.current?.focus(); }}>Trả lời</button>
+              {t.author_id === viewerId && (
+                <button onClick={() => { setEditingId(t.id); setEditingText(t.text); setNotice(''); }}>Sửa</button>
+              )}
               <button onClick={() => { setReportTarget(t.id); setNotice(''); }}>Báo cáo</button>
               {reportTarget === t.id && <select aria-label="Lý do báo cáo" value="" onChange={e => void report(t.id, e.target.value)}>
                 <option disabled value="">Chọn lý do</option><option value="spoiler">Tiết lộ nội dung</option><option value="spam">Spam</option><option value="abuse">Quấy rối</option><option value="other">Khác</option>
               </select>}
             </div>}
+            {mode === 'comments' && editingId === t.id && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                <input aria-label="Nội dung chỉnh sửa" className="flex-1 rounded border px-2 py-1 text-sm" maxLength={500} value={editingText} onChange={e => setEditingText(e.target.value)} />
+                <button type="button" className="rounded bg-teal-800 px-3 py-1 text-xs text-white" onClick={() => void saveEdit(t.id)}>Lưu sửa</button>
+                <button type="button" className="text-xs underline" onClick={() => setEditingId('')}>Hủy</button>
+              </div>
+            )}
             {t.failed && <button disabled={busy} className="underline" onClick={() => send({...t, failed:false})}>Thử lại</button>}
           </article>)}</div>
           <form onSubmit={e => { e.preventDefault(); if (draft.trim() && !busy) { void send({id:crypto.randomUUID(), film:selected, text:draft.trim(), parent_id:parent?.id}); setParent(null); } }}>

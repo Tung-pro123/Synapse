@@ -18,7 +18,7 @@ from .text_utils import VN_TZ, format_vn_datetime, parse_iso_datetime, strip_acc
 SOURCE_TABLE = "Track 2 / Social_Events"
 DASHBOARD_SOURCE_TABLE = "Social_Events / Nhận xét giả lập"
 FILM_SOURCE_ID_RE = re.compile(
-    r"TREND_film_(FILM\d{1,10})_(all|facebook|youtube|tiktok)_(\d{1,10})_(\d{1,10})_(\d{1,18})_(archive|dashboard)"
+    r"TREND_film_(FILM\d{1,10})_(all|facebook|youtube|tiktok)_(\d{1,10})_(\d{1,10}(?:u\d{6})?)_(\d{1,18})_(archive|dashboard)"
     r"(?:_(\d{1,18}))?"
 )
 DASHBOARD_COMMENT_SQL = """
@@ -36,7 +36,7 @@ METRICS = {
 }
 PLATFORMS = {"facebook": "Facebook", "youtube": "YouTube", "tiktok": "TikTok"}
 SOURCE_ID_RE = re.compile(
-    r"TREND_(positive_rate|positive|total|negative)_(all|facebook|youtube|tiktok)_(\d{1,10})_(\d{1,10})_(\d{1,18})_([1-3])"
+    r"TREND_(positive_rate|positive|total|negative)_(all|facebook|youtube|tiktok)_(\d{1,10})_(\d{1,10}(?:u\d{6})?)_(\d{1,18})_([1-3])"
 )
 RANKING_RE = re.compile(
     r"\b(?:dang hot|phim hot|hot nhat|top phim|trending|bang xep hang|nhieu nguoi xem nhat|xem nhieu nhat|"
@@ -66,8 +66,21 @@ class TrendQuery:
     metric: str
     platform: str
     start: int
-    cutoff: int
+    cutoff: float | int
     limit: int
+
+
+def _encode_cutoff_token(cutoff: float | int) -> str:
+    sec = int(cutoff)
+    us = int(round((float(cutoff) - sec) * 1_000_000))
+    return f"{sec}u{us:06d}" if us > 0 else str(sec)
+
+
+def _decode_cutoff_token(token: str) -> float | int:
+    if "u" in token:
+        sec_s, us_s = token.split("u", 1)
+        return int(sec_s) + (int(us_s) / 1_000_000.0)
+    return int(token)
 
 
 @dataclass
@@ -194,7 +207,8 @@ def build_trend_query(text: str, as_of: datetime, effective_time: datetime) -> T
 
     top = re.search(r"\btop\s*(\d+)\b", query)
     limit = min(3, max(1, int(top[1]))) if top else (3 if re.search(r"\b(?:top|nhung phim|bang xep hang)\b", query) else 1)
-    return TrendQuery(metric, next(iter(platforms), "all"), int(start.timestamp()) if start else 0, int(cutoff.timestamp()), limit)
+    cutoff_val: float | int = cutoff.timestamp() if cutoff.microsecond > 0 else int(cutoff.timestamp())
+    return TrendQuery(metric, next(iter(platforms), "all"), int(start.timestamp()) if start else 0, cutoff_val, limit)
 
 
 def dashboard_comment_sentiment(row: sqlite3.Row) -> str | None:
@@ -261,6 +275,78 @@ def _dashboard_film_counts(
     return counts, latest, boundary
 
 
+_ABSA_ASPECT_VI = {
+    "overall": "tổng thể phim",
+    "plot": "cốt truyện",
+    "acting": "diễn xuất",
+    "director": "đạo diễn",
+    "music": "âm nhạc",
+    "visual": "hình ảnh",
+    "playback": "trải nghiệm phát",
+}
+
+
+def _dashboard_absa_summary(dashboard_db: Path, film_id: str, query: TrendQuery) -> dict | None:
+    """Aggregate public ABSA analyses for one film matching Dashboard /api/analytics/trends."""
+    import json
+
+    with closing(sqlite3.connect(f"{dashboard_db.resolve().as_uri()}?mode=ro", uri=True, timeout=3)) as db:
+        db.row_factory = sqlite3.Row
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_sentiment_analyses'"
+        ).fetchone()
+        if not has_tbl:
+            return None
+        rows = db.execute(
+            """
+            SELECT status, opinions_json, has_film_praise, has_overall_praise, has_playback_issue, created_at
+            FROM comment_sentiment_analyses
+            WHERE upper(coalesce(film_id, '')) = ? AND source != 'film_support' AND status != 'skipped'
+            """,
+            (film_id,),
+        ).fetchall()
+
+    total = 0
+    film_praise = 0
+    overall_praise = 0
+    playback_issues = 0
+    uncertain = 0
+    film_pos_aspects: Counter[str] = Counter()
+    film_neg_aspects: Counter[str] = Counter()
+
+    for row in rows:
+        when = parse_iso_datetime(row["created_at"])
+        if when is None or not query.start <= when.timestamp() <= query.cutoff:
+            continue
+        total += 1
+        if row["status"] == "uncertain":
+            uncertain += 1
+            continue
+        film_praise += int(row["has_film_praise"] or 0)
+        overall_praise += int(row["has_overall_praise"] or 0)
+        playback_issues += int(row["has_playback_issue"] or 0)
+        for op in json.loads(row["opinions_json"] or "[]"):
+            asp = op.get("aspect")
+            sent = op.get("sentiment")
+            if asp in _ABSA_ASPECT_VI and asp != "playback":
+                if sent == "positive":
+                    film_pos_aspects[asp] += 1
+                elif sent == "negative":
+                    film_neg_aspects[asp] += 1
+
+    if total == 0:
+        return None
+    return {
+        "total": total,
+        "film_praise": film_praise,
+        "overall_praise": overall_praise,
+        "playback_issues": playback_issues,
+        "uncertain": uncertain,
+        "pos_aspects": film_pos_aspects,
+        "neg_aspects": film_neg_aspects,
+    }
+
+
 def film_feedback_source(
     archive: Path | None, dashboard_db: Path | None, kb: KnowledgeBase, film_id: str,
     query: TrendQuery, snapshot: int | None = None, archive_snapshot: int | None = None,
@@ -305,13 +391,32 @@ def film_feedback_source(
         response = f"{title} có {total} bình luận{platform} ({breakdown}).{rate_note}{demo_note}"
     else:
         response = f"Chưa ghi nhận bình luận về {title}{platform} trong khoảng thời gian bạn hỏi."
+
+    absa_note = ""
+    if dashboard_db is not None and query.platform == "all":
+        absa_stat = _dashboard_absa_summary(dashboard_db, film_id, query)
+        if absa_stat and absa_stat["total"] > 0:
+            pos_parts = [
+                f"{cnt} { _ABSA_ASPECT_VI[asp] }"
+                for asp, cnt in absa_stat["pos_aspects"].most_common(3)
+            ]
+            pos_detail = f" ({', '.join(pos_parts)})" if pos_parts else ""
+            absa_note = (
+                f" Phân tích ABSA trên {absa_stat['total']} bình luận công khai: "
+                f"{absa_stat['film_praise']} lượt khen phim{pos_detail}, "
+                f"{absa_stat['overall_praise']} khen tổng thể, "
+                f"{absa_stat['playback_issues']} phản ánh lỗi phát."
+            )
+            response += absa_note
+
     scope = "dashboard" if dashboard_db is not None else "archive"
+    cutoff_tok = _encode_cutoff_token(query.cutoff)
     return {
-        "source_id": f"TREND_film_{film_id}_{query.platform}_{query.start}_{query.cutoff}_{boundary}_{scope}{source_suffix}",
+        "source_id": f"TREND_film_{film_id}_{query.platform}_{query.start}_{cutoff_tok}_{boundary}_{scope}{source_suffix}",
         "source_table": DASHBOARD_SOURCE_TABLE if dashboard_db is not None else SOURCE_TABLE,
         "title": f"Tương tác phim · {title}",
         "content": f"{time_range} (UTC+7){platform}. {title} có {total} bình luận ({breakdown}), "
-                   f"{demo} bình luận giả lập.{rate_note}"
+                   f"{demo} bình luận giả lập.{rate_note}{absa_note}"
                    f"{f' Bản ghi mới nhất: {format_vn_datetime(latest)}.' if latest and total else ''}",
         "answer": response,
         "valid_to": cutoff.isoformat(),
@@ -357,8 +462,9 @@ def trend_source(
     if latest:
         answer += f" Dữ liệu đến {latest.astimezone(VN_TZ):%d/%m/%Y}."
 
+    cutoff_tok = _encode_cutoff_token(query.cutoff)
     return {
-        "source_id": f"TREND_{query.metric}_{query.platform}_{query.start}_{query.cutoff}_{boundary}_{query.limit}",
+        "source_id": f"TREND_{query.metric}_{query.platform}_{query.start}_{cutoff_tok}_{boundary}_{query.limit}",
         "source_table": SOURCE_TABLE,
         "title": "Xu hướng phim · Track 2",
         "content": f"{period} (UTC+7){platform}. Chỉ số xếp hạng: {metric}. Kết quả: {ranked_text}. "
@@ -377,7 +483,7 @@ def resolve_trend_source(
         film_id, platform, start, cutoff, snapshot, scope, archive_snapshot = film_match.groups()
         if scope == "dashboard" and dashboard_db is None:
             return None
-        query = TrendQuery("total", platform, int(start), int(cutoff), 1)
+        query = TrendQuery("total", platform, int(start), _decode_cutoff_token(cutoff), 1)
         return film_feedback_source(
             archive, dashboard_db if scope == "dashboard" else None, kb, film_id, query, int(snapshot),
             int(archive_snapshot) if archive_snapshot is not None else None,
@@ -386,4 +492,4 @@ def resolve_trend_source(
     if match is None:
         return None
     metric, platform, start, cutoff, snapshot, limit = match.groups()
-    return trend_source(archive, kb, TrendQuery(metric, platform, int(start), int(cutoff), int(limit)), int(snapshot))
+    return trend_source(archive, kb, TrendQuery(metric, platform, int(start), _decode_cutoff_token(cutoff), int(limit)), int(snapshot))

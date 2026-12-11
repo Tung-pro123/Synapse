@@ -1,0 +1,613 @@
+"""Unified runtime Vietnamese ABSA analyzer combining ViSoBERT v2, clause evidence & LLM routing."""
+
+from __future__ import annotations
+
+from collections import Counter
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+import json
+
+from services.ai_engine.feedback import film_review_sentiment
+from services.ai_engine.text_utils import strip_accents
+
+from .sentiment_absa import (
+    ASPECT_CLASSES,
+    ASPECTS,
+    FILM_ASPECTS,
+    INTENTS,
+    POLARITIES,
+    _build_model_and_dataset_classes,
+    collect_raw_logits,
+    _predictions_from_raw_logits,
+)
+from .sentiment_pilot import canonical
+from .sentiment_router import (
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_TEACHER_MODEL,
+    RouteLLMClassifier,
+    query_ollama_teacher,
+)
+
+DEFAULT_MODEL_DIR = Path("tmp/sentiment-models/visobert-absa-v2")
+DEFAULT_ROUTER_PATH = Path("tmp/sentiment-models/routellm-v2.json")
+
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[,;.!?\n]+|\b(?:nhưng|mà|dù|tuy|còn|but)\b)", re.IGNORECASE)
+_QUESTION_RE = re.compile(
+    r"(?:\?\s*$|\b(?:co\s+.+\s*(?:khong|ko|k|hong|chu|nhi|vay)|hay\s+khong|hay\s+ko|nao\s+co|"
+    r"bao\s+nhieu|gia\s+sao|ten\s+gi|the\s+loai\s+gi|goi\s+nao|goi\s+gi|goi\s+y|de\s+xuat|tu\s+van|"
+    r"duoc\s+khong|duoc\s+ko|phai\s+khong|phai\s+ko|ha\s+ad|ha\s+mn|ha\s+ban|that\s+ko|that\s+khong)\b)",
+    re.IGNORECASE,
+)
+_SCHEDULE_RE = re.compile(
+    r"\b(?:tap\s*(?:moi|sau|tiep|\d+)\s*(?:khi\s+nao|bao\s+gio|may\s+gio|thu\s+may|chieu|ra|mo|co\s+lich)|"
+    r"lich\s*(?:chieu|phat)|bao\s+gio\s+co\s+phan|khi\s+nao\s+(?:ra|chieu|mo)|may\s+gio\s+chieu)\b",
+    re.IGNORECASE,
+)
+_PLAYBACK_NEG_RE = re.compile(
+    r"\b(?:v502|e103|e403|lag+|giat|dung\s+hinh|dung\s+cung|vang|xoay\s+(?:vong|tit|mai)|"
+    r"khung|be\s+hat|vo\s+net|mat\s+tieng|lech\s+(?:tieng|phu\s+de|sub)|treo|den\s+man\s+hinh|"
+    r"re\s+re|loi\s+phat|khong\s+(?:mo|phat|tai)\s+duoc|mo\s+khong\s+duoc|chua\s+thay\s+nut\s+phat)\b",
+    re.IGNORECASE,
+)
+_PLAYBACK_POS_RE = re.compile(
+    r"\b(?:het\s+(?:loi\s+v502|giat|khung|lag|dung\s+hinh)|app\s+(?:chay\s+)?(?:(?:rat|cuc|sieu|qua|kha)\s+)?(?:muot|on|em|nhanh|xin|on\s+dinh)|"
+    r"trinh\s+phat\s+(?:(?:rat|cuc|sieu|qua|kha)\s+)?(?:muot|on|nhanh|em)|ung\s+dung\s+(?:(?:rat|cuc|sieu|qua|kha)\s+)?(?:muot|on|nhanh)|phat\s+ngon|xem\s+duoc\s+.+\s*roi|"
+    r"khop\s+(?:khau\s+hinh|tieng|phu\s+de)|tai\s+nhanh|load\s+vu\s+vu)\b",
+    re.IGNORECASE,
+)
+_SARCASM_PREFIX_RE = re.compile(r"\b(?:hay\s+ghe|tuyet\s+voi|tuyet\s+cu\s+meo|dinh\s+cao|xuat\s+sac)\b", re.IGNORECASE)
+_NEGATION_PREFIX_RE = re.compile(r"\b(?:khong\s+the\s+khen|chang\s+the\s+khen|khong\s+me\s+noi|noi\s+(?:ca\s+)?da\s+ga\s+vi\s+(?:qua\s+do|choi))\b", re.IGNORECASE)
+_AMBIGUOUS_RE = re.compile(
+    r"^(?:(?:vay\s+)?(?:con\s+)?(?:cai\s+(?:do|kia|nay)|cho\s+do|tap\s+do|ban\s+kia|the\s+a|nhu\s+vay)|cái\s+đó)"
+    r"\s*(?:thi\s+)?(?:sao|the\s+nao|on(?:\s+(?:chua|ko|khong))?)\s*(?:nhi|a|vay)?[?!.\s]*$",
+    re.IGNORECASE,
+)
+
+_ASPECT_LEXICON = {
+    "music": ("nhac", "am nhac", "giai dieu", "ost", "soundtrack", "bai hat", "ban phoi"),
+    "plot": ("cot truyen", "kich ban", "noi dung", "mach truyen", "tinh tiet", "doan ket", "cai ket", "plot twist", "nut that"),
+    "acting": ("dien vien", "dien xuat", "nam chinh", "nu chinh", "nam phu", "nu phu", "thoai", "vai dien", "dong dat"),
+    "director": ("dao dien", "dan dung", "dung phim", "cu may", "goc may", "xu ly canh"),
+    "visual": ("hinh anh", "khung hinh", "mau phim", "anh sang", "ky xao", "hieu ung", "quay phim", "bo cuc"),
+    "playback": ("app", "ung dung", "trinh phat", "web", "v502", "e103", "e403", "lag", "giat", "vang", "dung hinh", "xoay", "tieng", "phu de", "load"),
+}
+
+_POS_CUES_ACCENTED = (
+    "hay quá", "hay lắm", "hay thật", "hay thiệt", "hay ghê", "cuốn", "đỉnh", "xuất sắc", "tuyệt",
+    "mượt", "đẹp", "khéo", "tinh tế", "sâu sắc", "bõ công", "đáng xem", "đáng coi", "5 sao",
+    "mê ly", "mãn nhãn", "diễn đạt", "đóng đạt", "hấp dẫn", "lôi cuốn", "chất lượng", "hài lòng",
+    "thích", "ngoạn mục", "nghe lại mấy lần", "phát ngon", "ổn áp",
+)
+_NEG_CUES_ACCENTED = (
+    "dở", "chán", "tệ", "nhạt", "rối", "gượng", "sượng", "hụt hẫng", "vụng", "rối mắt",
+    "lê thê", "nhàm", "buồn ngủ", "khó chịu", "phát bực", "phí tiền", "thất vọng",
+    "giật", "lag", "văng", "treo", "đứng hình", "chói tai", "rè rè", "tối đen", "bể hạt", "cứng đơ",
+)
+_POS_CUES_PLAIN = (
+    "hay qua", "hay lam", "hay that", "hay vcl", "cuon", "xuat sac", "muot", "5 sao",
+    "dang xem", "man nhan", "hap dan", "loi cuon", "phat ngon",
+)
+_NEG_CUES_PLAIN = (
+    "phim do", "do qua", "do that", "do te", "chan that", "chan om", "te hai", "that vong",
+    "hut hang", "cung do", "le the", "buon ngu", "kho chiu", "phat buc", "laggg", "giat lag",
+)
+_NEU_CUES = ("tam duoc", "tam on", "binh thuong", "tron vai", "trung binh", "tron tria", "vua van")
+
+
+_RUNTIME_LOCK = threading.Lock()
+_CACHED_BUNDLE: dict[str, Any] = {}
+
+
+def _split_clauses_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split text on punctuation/conjunctions while preserving exact Unicode code-point offsets."""
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    for match in _CLAUSE_SPLIT_RE.finditer(text):
+        seg_start, seg_end = pos, match.start()
+        raw_seg = text[seg_start:seg_end]
+        left_trim = len(raw_seg) - len(raw_seg.lstrip())
+        right_trim = len(raw_seg) - len(raw_seg.rstrip())
+        s = seg_start + left_trim
+        e = seg_end - right_trim
+        if s < e and text[s:e].strip():
+            spans.append((s, e, text[s:e]))
+        pos = match.end()
+    if pos < len(text):
+        raw_seg = text[pos:]
+        left_trim = len(raw_seg) - len(raw_seg.lstrip())
+        right_trim = len(raw_seg) - len(raw_seg.rstrip())
+        s = pos + left_trim
+        e = len(text) - right_trim
+        if s < e and text[s:e].strip():
+            spans.append((s, e, text[s:e]))
+    if not spans and text.strip():
+        stripped = text.strip()
+        idx = text.find(stripped)
+        spans.append((idx, idx + len(stripped), stripped))
+    return spans
+
+
+def _detect_clause_aspect(clause_plain: str) -> str:
+    for aspect, keywords in _ASPECT_LEXICON.items():
+        if any(re.search(rf"\b{re.escape(kw)}\b", clause_plain) for kw in keywords):
+            return aspect
+    return "overall"
+
+
+def deterministic_absa(text: str, *, parent_text: str = "") -> dict[str, Any]:
+    """Fast clause-aware ABSA fallback used when PyTorch/checkpoint is disabled or unavailable."""
+    raw_text = str(text or "")
+    plain_full = strip_accents(raw_text).casefold().strip()
+    if not raw_text.strip():
+        return {"status": "uncertain", "intents": [], "opinions": []}
+
+    if _AMBIGUOUS_RE.match(plain_full) and not str(parent_text or "").strip():
+        return {"status": "uncertain", "intents": [], "opinions": []}
+
+    clauses = _split_clauses_with_spans(raw_text)
+    opinions: list[dict[str, Any]] = []
+    intents: set[str] = set()
+    used_aspects: set[str] = set()
+
+    has_pb_issue_anywhere = bool(_PLAYBACK_NEG_RE.search(plain_full))
+
+    for s, e, snippet in clauses:
+        cl_plain = " " + strip_accents(snippet).casefold() + " "
+        is_sched = bool(_SCHEDULE_RE.search(cl_plain))
+        is_q = is_sched or "?" in snippet or bool(_QUESTION_RE.search(cl_plain))
+
+        if is_sched:
+            intents.add("schedule_question")
+        elif is_q:
+            intents.add("question")
+
+        # Playback errors/praise first so app feedback never pollutes film praise
+        if _PLAYBACK_NEG_RE.search(cl_plain):
+            if "playback" not in used_aspects:
+                opinions.append({"aspect": "playback", "sentiment": "negative", "start": s, "end": e, "evidence": snippet, "confidence": 0.88})
+                used_aspects.add("playback")
+            continue
+        if _PLAYBACK_POS_RE.search(cl_plain):
+            if "playback" not in used_aspects:
+                opinions.append({"aspect": "playback", "sentiment": "positive", "start": s, "end": e, "evidence": snippet, "confidence": 0.88})
+                used_aspects.add("playback")
+            continue
+
+        # Sarcasm guard ("Hay ghê" paired with playback complaint in same comment)
+        if _SARCASM_PREFIX_RE.search(cl_plain) and has_pb_issue_anywhere:
+            continue
+
+        # Pure question/recommendation asks shouldn't emit positive opinions
+        if is_q and not re.search(r"\b(?:nhung|tuy|du)\b", cl_plain):
+            continue
+
+        # Negated praise / inverted idioms
+        aspect = _detect_clause_aspect(cl_plain)
+        if _NEGATION_PREFIX_RE.search(cl_plain):
+            if aspect not in used_aspects:
+                opinions.append({"aspect": aspect, "sentiment": "negative", "start": s, "end": e, "evidence": snippet, "confidence": 0.85})
+                used_aspects.add(aspect)
+            continue
+
+        # Standard sentiment cues (accented exact cues first to avoid "đó" vs "dở" collisions)
+        cl_acc = " " + snippet.casefold() + " "
+        sentiment: str | None = None
+        if any(re.search(rf"\b{re.escape(w)}\b", cl_plain) for w in _NEU_CUES):
+            sentiment = "neutral"
+        elif any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", cl_acc) for w in _NEG_CUES_ACCENTED) or any(
+            re.search(rf"\b{re.escape(w)}\b", cl_plain) for w in _NEG_CUES_PLAIN
+        ):
+            sentiment = "negative"
+        elif any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", cl_acc) for w in _POS_CUES_ACCENTED) or any(
+            re.search(rf"\b{re.escape(w)}\b", cl_plain) for w in _POS_CUES_PLAIN
+        ):
+            sentiment = "positive"
+        else:
+            fallback_sent = film_review_sentiment(snippet, has_film=True)
+            if fallback_sent in POLARITIES:
+                sentiment = fallback_sent
+
+        if sentiment in POLARITIES:
+            if aspect == "overall" and parent_text:
+                p_plain = strip_accents(parent_text).casefold()
+                if any(kw in p_plain for kw in _ASPECT_LEXICON["playback"]):
+                    aspect = "playback"
+            if aspect not in used_aspects:
+                opinions.append({"aspect": aspect, "sentiment": sentiment, "start": s, "end": e, "evidence": snippet, "confidence": 0.84})
+                used_aspects.add(aspect)
+
+    if opinions:
+        intents.add("opinion")
+    if not intents:
+        if _SCHEDULE_RE.search(plain_full):
+            intents.add("schedule_question")
+        elif "?" in raw_text or _QUESTION_RE.search(plain_full):
+            intents.add("question")
+        else:
+            intents.add("other")
+
+    if "schedule_question" in intents and "question" in intents:
+        intents.discard("question")
+    if "other" in intents and len(intents) > 1:
+        intents.discard("other")
+
+    # Save confidences before canonical strips extra fields
+    conf_by_key = {(o["aspect"], o["sentiment"], o["start"], o["end"]): o["confidence"] for o in opinions}
+    canon = canonical({"status": "labeled", "intents": sorted(intents), "opinions": opinions}, raw_text)
+    enriched_ops = [
+        {**op, "confidence": conf_by_key.get((op["aspect"], op["sentiment"], op["start"], op["end"]), 0.85)}
+        for op in canon["opinions"]
+    ]
+    return {"status": canon["status"], "intents": canon["intents"], "opinions": enriched_ops}
+
+
+def _load_runtime_bundle(
+    model_dir: Path | None = None,
+    router_path: Path | None = None,
+    device: str | None = None,
+) -> dict[str, Any] | None:
+    """Lazy-load cached ViSoBERT checkpoint and optional RouteLLM classifier if available."""
+    if os.getenv("SYNAPSE_ABSA_ENABLED", "1").strip() == "0":
+        return None
+    resolved_model_dir = Path(model_dir or os.getenv("SYNAPSE_ABSA_MODEL_DIR") or DEFAULT_MODEL_DIR)
+    ckpt_file = resolved_model_dir / "best_model.pt"
+    tok_dir = resolved_model_dir / "tokenizer"
+    if not (ckpt_file.is_file() and tok_dir.is_dir()):
+        return None
+
+    resolved_router_path = Path(router_path or os.getenv("SYNAPSE_ABSA_ROUTER_PATH") or DEFAULT_ROUTER_PATH)
+    cache_key = f"{resolved_model_dir.resolve()}|{resolved_router_path.resolve()}|{device or os.getenv('SYNAPSE_ABSA_DEVICE', 'auto')}"
+    with _RUNTIME_LOCK:
+        if cache_key in _CACHED_BUNDLE:
+            return _CACHED_BUNDLE[cache_key]
+        try:
+            torch, _, _, _, AutoTokenizer, _, _, Cls = _build_model_and_dataset_classes()
+        except RuntimeError:
+            return None
+
+        req_dev = (device or os.getenv("SYNAPSE_ABSA_DEVICE") or "auto").strip().lower()
+        if req_dev == "auto":
+            dev = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            dev = req_dev
+
+        ckpt = torch.load(ckpt_file, map_location=dev, weights_only=True)
+        tok = AutoTokenizer.from_pretrained(tok_dir)
+        model = Cls(backbone=ckpt["backbone"], from_config_only=False).to(dev)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.eval()
+
+        router = None
+        router_meta: dict[str, Any] = {}
+        if resolved_router_path.is_file():
+            router_meta = json.loads(resolved_router_path.read_text(encoding="utf-8"))
+            if "classifier" in router_meta:
+                router = RouteLLMClassifier.from_dict(router_meta["classifier"])
+
+        bundle = {
+            "model": model,
+            "tokenizer": tok,
+            "device": dev,
+            "logit_bias": ckpt.get("logit_bias"),
+            "temperature": float(ckpt.get("temperature") or 1.0),
+            "model_version": f"visobert-absa-v2-ep{ckpt.get('epoch', '?')}",
+            "router": router,
+            "router_meta": router_meta,
+        }
+        _CACHED_BUNDLE[cache_key] = bundle
+        return bundle
+
+
+def _select_clause_evidence_with_model(
+    text: str,
+    active_opinions: list[tuple[str, str, float]],
+    bundle: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Attribute each predicted aspect sentiment to its most supportive verbatim clause."""
+    if not active_opinions:
+        return []
+    clauses = _split_clauses_with_spans(text)
+    if len(clauses) == 1:
+        s, e, snip = clauses[0]
+        return [
+            {"aspect": asp, "sentiment": sent, "confidence": round(conf, 4), "start": s, "end": e, "evidence": snip}
+            for asp, sent, conf in active_opinions
+        ]
+
+    clause_rows = [
+        {"id": f"cl:{i}", "source": "runtime", "text": snip, "parent_text": ""}
+        for i, (_, _, snip) in enumerate(clauses)
+    ]
+    raw_a, raw_i, raw_u, _ = collect_raw_logits(
+        bundle["model"], bundle["tokenizer"], clause_rows, batch_size=max(8, len(clause_rows)), device=bundle["device"]
+    )
+    cl_preds = _predictions_from_raw_logits(
+        clause_rows, raw_a, raw_i, raw_u, logit_bias=bundle.get("logit_bias"), temperature=bundle.get("temperature", 1.0)
+    )
+
+    out: list[dict[str, Any]] = []
+    for asp, sent, full_conf in active_opinions:
+        best_idx = 0
+        best_score = -1.0
+        lex_kws = _ASPECT_LEXICON.get(asp, ())
+        for idx, ((_, _, snip), cl_pred) in enumerate(zip(clauses, cl_preds)):
+            p_sent = float(cl_pred["aspects"][asp]["probs"].get(sent, 0.0))
+            lex_bonus = 0.08 if any(kw in strip_accents(snip).casefold() for kw in lex_kws) else 0.0
+            score = p_sent + lex_bonus
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        s, e, snip = clauses[best_idx]
+        out.append({
+            "aspect": asp,
+            "sentiment": sent,
+            "confidence": round(full_conf, 4),
+            "start": s,
+            "end": e,
+            "evidence": snip,
+        })
+    return out
+
+
+def summarize_absa_metrics(
+    status: str,
+    intents: list[str],
+    opinions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute exact product counters & backward-compatible comment sentiment from ABSA outputs."""
+    has_film_praise = status == "labeled" and any(
+        op.get("aspect") in FILM_ASPECTS and op.get("sentiment") == "positive" for op in opinions
+    )
+    has_overall_praise = status == "labeled" and any(
+        op.get("aspect") == "overall" and op.get("sentiment") == "positive" for op in opinions
+    )
+    has_playback_issue = status == "labeled" and any(
+        op.get("aspect") == "playback" and op.get("sentiment") == "negative" for op in opinions
+    )
+    film_pos = sum(1 for op in opinions if op.get("aspect") in FILM_ASPECTS and op.get("sentiment") == "positive")
+    film_neg = sum(1 for op in opinions if op.get("aspect") in FILM_ASPECTS and op.get("sentiment") == "negative")
+    pb_pos = sum(1 for op in opinions if op.get("aspect") == "playback" and op.get("sentiment") == "positive")
+    pb_neg = sum(1 for op in opinions if op.get("aspect") == "playback" and op.get("sentiment") == "negative")
+
+    if status != "labeled" or not opinions:
+        compat_sentiment = "neutral"
+    elif film_pos > 0 and film_neg == 0:
+        compat_sentiment = "positive"
+    elif film_neg > 0 and film_pos == 0:
+        compat_sentiment = "negative"
+    elif film_pos > 0 and film_neg > 0:
+        compat_sentiment = "mixed"
+    elif pb_neg > 0 and pb_pos == 0:
+        compat_sentiment = "negative"
+    elif pb_pos > 0 and pb_neg == 0:
+        compat_sentiment = "positive"
+    else:
+        compat_sentiment = "neutral"
+
+    return {
+        "has_film_praise": bool(has_film_praise),
+        "has_overall_praise": bool(has_overall_praise),
+        "has_playback_issue": bool(has_playback_issue),
+        "film_positive_aspects": film_pos,
+        "film_negative_aspects": film_neg,
+        "compat_sentiment": compat_sentiment,
+    }
+
+
+def analyze_comment_absa(
+    text: str,
+    *,
+    parent_text: str = "",
+    comment_id: str = "runtime:0",
+    source: str = "runtime",
+    model_dir: Path | None = None,
+    router_path: Path | None = None,
+    device: str | None = None,
+    allow_llm: bool | None = None,
+    routing_mode: str | None = None,
+    selective_tau: float | None = None,
+    routellm_threshold: float | None = None,
+    ollama_url: str | None = None,
+    teacher_model: str | None = None,
+) -> dict[str, Any]:
+    """Run unified local ViSoBERT v2 -> Selective/RouteLLM -> Qwen Teacher analysis with verbatim evidence."""
+    t0 = time.perf_counter()
+    raw_text = str(text or "")
+    row = {"id": comment_id, "source": source, "text": raw_text, "parent_text": str(parent_text or "")}
+
+    use_llm = (
+        allow_llm
+        if allow_llm is not None
+        else (os.getenv("SYNAPSE_ABSA_TEACHER_ENABLED", "0").strip() == "1")
+    )
+    mode = (routing_mode or os.getenv("SYNAPSE_ABSA_ROUTING_MODE", "routellm")).strip().lower()
+    bundle = _load_runtime_bundle(model_dir=model_dir, router_path=router_path, device=device)
+
+    if bundle is None:
+        fb = deterministic_absa(raw_text, parent_text=parent_text)
+        summary = summarize_absa_metrics(fb["status"], fb["intents"], fb["opinions"])
+        return {
+            "schema_version": "absa_v2",
+            "model_version": "deterministic_absa_v2",
+            "routing": "fallback_deterministic",
+            "router_score": None,
+            "status": fb["status"],
+            "intents": fb["intents"],
+            "opinions": fb["opinions"],
+            "confidence": round(
+                min((o["confidence"] for o in fb["opinions"]), default=0.85),
+                4,
+            ),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            **summary,
+        }
+
+    raw_a, raw_i, raw_u, _ = collect_raw_logits(
+        bundle["model"], bundle["tokenizer"], [row], batch_size=1, device=bundle["device"]
+    )
+    local_pred = _predictions_from_raw_logits(
+        [row], raw_a, raw_i, raw_u, logit_bias=bundle.get("logit_bias"), temperature=bundle.get("temperature", 1.0)
+    )[0]
+
+    router: RouteLLMClassifier | None = bundle.get("router")
+    router_meta = bundle.get("router_meta") or {}
+    default_tau = float(router_meta.get("selective_default_tau") or 0.72)
+    default_prob = float(router_meta.get("routellm_default_prob") or 0.55)
+    tau = selective_tau if selective_tau is not None else default_tau
+    r_thresh = routellm_threshold if routellm_threshold is not None else default_prob
+
+    router_score = router.score_batch([row], [local_pred])[0] if router is not None else None
+    should_escalate = False
+    routing_label = "local_visobert"
+
+    if use_llm and mode != "off":
+        if mode == "routellm" and router_score is not None:
+            if router_score >= r_thresh:
+                should_escalate = True
+                routing_label = "escalated_routellm"
+        elif float(local_pred.get("min_film_aspect_confidence", 0.0)) < tau or bool(local_pred.get("uncertain")):
+            should_escalate = True
+            routing_label = "escalated_selective"
+
+    if should_escalate:
+        t_res = query_ollama_teacher(
+            row,
+            base_url=ollama_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL),
+            model=teacher_model or os.getenv("SYNAPSE_ABSA_TEACHER_MODEL", DEFAULT_TEACHER_MODEL),
+            timeout=25,
+        )
+        if t_res.get("valid"):
+            status = "uncertain" if t_res.get("uncertain") else "labeled"
+            intents = [] if status == "uncertain" else list(t_res.get("intents") or ["other"])
+            opinions = list(t_res.get("opinions") or [])
+            summary = summarize_absa_metrics(status, intents, opinions)
+            return {
+                "schema_version": "absa_v2",
+                "model_version": f"{bundle['model_version']}+{t_res.get('model', DEFAULT_TEACHER_MODEL)}",
+                "routing": routing_label,
+                "router_score": round(float(router_score), 4) if router_score is not None else None,
+                "status": status,
+                "intents": intents,
+                "opinions": opinions,
+                "confidence": 0.9,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                **summary,
+            }
+        routing_label = "local_after_llm_fallback"
+
+    if local_pred.get("uncertain"):
+        status = "uncertain"
+        intents_out: list[str] = []
+        opinions_out: list[dict[str, Any]] = []
+    else:
+        status = "labeled"
+        active = [
+            (asp, local_pred["aspects"][asp]["label"], float(local_pred["aspects"][asp]["confidence"]))
+            for asp in ASPECTS
+            if local_pred["aspects"][asp]["label"] in POLARITIES
+        ]
+        opinions_raw = _select_clause_evidence_with_model(raw_text, active, bundle)
+        conf_by_span = {(o["aspect"], o["sentiment"], o["start"], o["end"]): o["confidence"] for o in opinions_raw}
+        intents_in = list(local_pred.get("intents") or [])
+        if "schedule_question" in intents_in and "question" in intents_in:
+            intents_in = [i for i in intents_in if i != "question"]
+        if "other" in intents_in and len(set(intents_in)) > 1:
+            intents_in = [i for i in intents_in if i != "other"]
+        if opinions_raw and "opinion" not in intents_in:
+            intents_in.append("opinion")
+        if not opinions_raw and "opinion" in intents_in:
+            intents_in = [i for i in intents_in if i != "opinion"]
+        if not intents_in:
+            intents_in = ["other"]
+        canon = canonical({"status": "labeled", "intents": intents_in, "opinions": opinions_raw}, raw_text)
+        intents_out = canon["intents"]
+        opinions_out = [
+            {**op, "confidence": conf_by_span.get((op["aspect"], op["sentiment"], op["start"], op["end"]), 0.85)}
+            for op in canon["opinions"]
+        ]
+
+    summary = summarize_absa_metrics(status, intents_out, opinions_out)
+    return {
+        "schema_version": "absa_v2",
+        "model_version": bundle["model_version"],
+        "routing": routing_label,
+        "router_score": round(float(router_score), 4) if router_score is not None else None,
+        "status": status,
+        "intents": intents_out,
+        "opinions": opinions_out,
+        "confidence": float(local_pred.get("min_film_aspect_confidence", 0.0)),
+        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        **summary,
+    }
+
+
+def aggregate_absa_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate public analyzed comments into film praise, playback issues & 7-aspect counters."""
+    total_public = 0
+    film_praise_comments = 0
+    overall_praise_comments = 0
+    playback_issue_comments = 0
+    uncertain_comments = 0
+    aspect_counts: dict[str, dict[str, int]] = {
+        asp: {"positive": 0, "negative": 0, "neutral": 0} for asp in ASPECTS
+    }
+    intent_counts: Counter[str] = Counter()
+    evidence_samples: list[dict[str, Any]] = []
+
+    for row in rows:
+        status = row.get("status") or "labeled"
+        if status == "skipped":
+            continue
+        total_public += 1
+        if status == "uncertain":
+            uncertain_comments += 1
+            continue
+        opinions = row.get("opinions")
+        if isinstance(opinions, str):
+            opinions = json.loads(opinions or "[]")
+        intents = row.get("intents")
+        if isinstance(intents, str):
+            intents = json.loads(intents or "[]")
+
+        for it in intents or []:
+            intent_counts[str(it)] += 1
+        seen_film_praise = False
+        seen_overall_praise = False
+        seen_playback_neg = False
+        for op in opinions or []:
+            asp = op.get("aspect")
+            sent = op.get("sentiment")
+            if asp in aspect_counts and sent in POLARITIES:
+                aspect_counts[asp][sent] += 1
+            if asp in FILM_ASPECTS and sent == "positive":
+                seen_film_praise = True
+            if asp == "overall" and sent == "positive":
+                seen_overall_praise = True
+            if asp == "playback" and sent == "negative":
+                seen_playback_neg = True
+            if len(evidence_samples) < 12 and op.get("evidence"):
+                evidence_samples.append({
+                    "message_id": row.get("message_id"),
+                    "film_id": row.get("film_id") or "",
+                    "aspect": asp,
+                    "sentiment": sent,
+                    "evidence": op.get("evidence"),
+                })
+        film_praise_comments += int(bool(row.get("has_film_praise", seen_film_praise)))
+        overall_praise_comments += int(bool(row.get("has_overall_praise", seen_overall_praise)))
+        playback_issue_comments += int(bool(row.get("has_playback_issue", seen_playback_neg)))
+
+    return {
+        "denominator_public_comments": total_public,
+        "film_praise_comments": film_praise_comments,
+        "overall_praise_comments": overall_praise_comments,
+        "playback_issue_comments": playback_issue_comments,
+        "uncertain_comments": uncertain_comments,
+        "aspect_counts": aspect_counts,
+        "intent_counts": dict(intent_counts),
+        "evidence_highlights": evidence_samples,
+    }

@@ -94,8 +94,35 @@ interface TrendsEvaluation {
   };
 }
 
+interface AbsaAspectStat {
+  positive: number;
+  negative: number;
+  neutral: number;
+}
+
+interface AbsaEvidenceItem {
+  message_id?: string;
+  film_id?: string;
+  aspect: string;
+  sentiment: string;
+  evidence: string;
+}
+
+interface AbsaSummary {
+  analysis_version?: string;
+  denominator_public_comments: number;
+  film_praise_comments: number;
+  overall_praise_comments: number;
+  playback_issue_comments: number;
+  uncertain_comments: number;
+  aspect_counts: Record<string, AbsaAspectStat>;
+  intent_counts: Record<string, number>;
+  evidence_highlights?: AbsaEvidenceItem[];
+}
+
 interface TrendsResponse {
   tmdb_films?: {film_id: string; total: number; positive: number; negative: number; neutral: number; mixed: number; unknown: number}[];
+  absa_summary?: AbsaSummary;
   summary: TrendsSummary;
   evaluation?: TrendsEvaluation;
   timeline: TimelinePoint[];
@@ -124,6 +151,15 @@ interface TrendsAnalyticsProps {
 
 const TARGET_POSITIVE_RATE = 70;
 const SENTIMENT_LABEL = { positive: 'Tích cực', neutral: 'Trung tính', negative: 'Tiêu cực' };
+const ABSA_ASPECT_LABELS: { key: string; label: string }[] = [
+  { key: 'overall', label: 'Tổng thể phim' },
+  { key: 'plot', label: 'Cốt truyện' },
+  { key: 'acting', label: 'Diễn xuất' },
+  { key: 'director', label: 'Đạo diễn' },
+  { key: 'music', label: 'Âm nhạc' },
+  { key: 'visual', label: 'Hình ảnh' },
+  { key: 'playback', label: 'Trải nghiệm phát' },
+];
 const REFRESH_INTERVAL_MS = 2000;
 
 export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsProps) {
@@ -703,6 +739,72 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           </CardContent>
         </Card>
       </div>
+
+      {/* ABSA Aspect & Playback Breakdown (when public comments analyzed) */}
+      {data?.absa_summary && data.absa_summary.denominator_public_comments > 0 && (
+        <Card className="shadow-none">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">Phân tích khía cạnh &amp; Trải nghiệm phát (ABSA v2)</CardTitle>
+            <CardDescription className="text-xs">
+              Mẫu số: {data.absa_summary.denominator_public_comments.toLocaleString('vi-VN')} bình luận công khai (loại trừ chat hỗ trợ riêng và phản hồi nhân viên)
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-lg border border-border bg-muted/30 p-3">
+                <p className="text-muted-foreground">Bình luận khen nội dung phim</p>
+                <p className="text-lg font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {data.absa_summary.film_praise_comments}
+                  <span className="text-xs font-normal text-muted-foreground"> / {data.absa_summary.denominator_public_comments}</span>
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-muted/30 p-3">
+                <p className="text-muted-foreground">Khen phim nói chung (overall)</p>
+                <p className="text-lg font-bold tabular-nums text-foreground">
+                  {data.absa_summary.overall_praise_comments}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-muted/30 p-3">
+                <p className="text-muted-foreground">Phản ánh lỗi phát (playback)</p>
+                <p className="text-lg font-bold tabular-nums text-rose-600 dark:text-rose-400">
+                  {data.absa_summary.playback_issue_comments}
+                </p>
+              </div>
+              <div className="rounded-lg border border-border bg-muted/30 p-3">
+                <p className="text-muted-foreground">Chưa đủ căn cứ (uncertain)</p>
+                <p className="text-lg font-bold tabular-nums text-muted-foreground">
+                  {data.absa_summary.uncertain_comments}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {ABSA_ASPECT_LABELS.map(({ key, label }) => {
+                const counts = data.absa_summary?.aspect_counts?.[key] ?? { positive: 0, negative: 0, neutral: 0 };
+                return (
+                  <div key={key} className="flex items-center justify-between rounded-md border border-border px-3 py-1.5 text-xs">
+                    <span className="font-medium text-foreground">{label}</span>
+                    <span className="tabular-nums space-x-2">
+                      <span className="text-emerald-600 dark:text-emerald-400">+{counts.positive}</span>
+                      <span className="text-zinc-500">·{counts.neutral}</span>
+                      <span className="text-rose-600 dark:text-rose-400">-{counts.negative}</span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            {!!data.absa_summary.evidence_highlights?.length && (
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                {data.absa_summary.evidence_highlights.slice(0, 4).map((ev, idx) => (
+                  <span key={`${ev.message_id ?? idx}-${ev.aspect}`} className="rounded-md border border-border bg-card px-2 py-1 text-muted-foreground">
+                    <strong className="text-foreground">{ABSA_ASPECT_LABELS.find((a) => a.key === ev.aspect)?.label ?? ev.aspect}</strong>
+                    {' '}({ev.sentiment === 'positive' ? 'khen' : ev.sentiment === 'negative' ? 'chê' : 'trung tính'}): “{ev.evidence}”
+                  </span>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Highlighted Positive Viewer Comments */}
       <Card className="shadow-none">
