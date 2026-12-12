@@ -4,7 +4,9 @@ export type Film = {
   genre: string;
   synopsis: string;
   runtime_minutes: number;
-  video_url?: string;
+  video_url?: string | null;
+  saved?: boolean;
+  position_seconds?: number;
 };
 
 export type FilmPreferences = { description: string; genre: string; maxMinutes: number };

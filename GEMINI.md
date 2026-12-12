@@ -57,13 +57,13 @@ python -m unittest discover -s tests -v
 cd apps/dashboard; npm run build; cd ../..
 ```
 
-### Run Full Live Stack (with Local Ollama `qwen3:8b`)
-1. **Ollama (`11434`):** `ollama serve`
-2. **Collector & AI Engine (`8768`):**
+### Run Full Live Stack (Gemini Primary + Local Ollama Fallback)
+1. **Collector & AI Engine (`8768`, auto-reads `LLM_PROVIDER=gemini` & `GEMINI_API_KEYS` from `.env`):**
    ```powershell
-   python -m apps.dashboard --port 8768 --db tmp/track2-events.sqlite3 --llm-provider ollama --llm-model qwen3:8b
+   python -m apps.dashboard --port 8768 --db tmp/track2-events.sqlite3
    ```
-3. **FastAPI Backend (`8000`):**
+   *(Optional local fallback / offline mode: `ollama serve`, then add `--llm-provider ollama --llm-model qwen3:8b`.)*
+2. **FastAPI Backend (`8000`):**
    ```powershell
    $env:SYNAPSE_TRACK_URL="http://127.0.0.1:8768"; $env:SYNAPSE_LLM_URL="http://127.0.0.1:8768"; $env:SYNAPSE_TRACK_DB="tmp/track2-events.sqlite3"
    python -m uvicorn services.sync_and_eval.dashboard_api:app --host 127.0.0.1 --port 8000

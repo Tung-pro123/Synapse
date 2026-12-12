@@ -5,24 +5,12 @@ import os
 from contextlib import closing
 from pathlib import Path
 
+from services.ai_engine.llm_client import load_local_env
 from services.sync_and_eval.dataset import evaluate, simulate
 
 from .data_io import load_messages, read_rows, write_rows
 from .pipeline import RateLimiter, http_handler, load_handler, process_batch, process_message
 from .store import ResultStore
-
-
-def load_local_env():
-    path = Path(".env")
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8-sig").splitlines():
-            key, separator, value = line.partition("=")
-            key = key.strip()
-            if separator and key.isidentifier():
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                    value = value[1:-1]
-                os.environ.setdefault(key, value)
 
 
 def positive_int(value):

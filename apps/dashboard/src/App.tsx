@@ -8,6 +8,8 @@ import { useWebSocket } from './hooks/useWebSocket';
 import { API_BASE_URL, DEFAULT_PREFERENCES, WS_URL, type AppPreferences, type DashboardStats, type UserProfile } from './types';
 import AuthPage from './components/AuthPage';
 import FilmPage from './components/FilmPage';
+import LandingPage from './components/LandingPage';
+import LiveRoomPage from './components/LiveRoomPage';
 import { apiFetch } from './lib/api';
 import ConversationsView from './components/ConversationsView';
 import DateRangePicker, { type DateRange } from './components/DateRangePicker';
@@ -32,9 +34,16 @@ const TAB_TITLES: Record<NavTab, string> = {
   err500: 'Error 500',
 };
 
+function getInitialPublicView(): 'landing' | 'login' | 'register' {
+  const path = window.location.pathname.replace(/\/$/, '') || '/';
+  if (path === '/login') return 'login';
+  if (path === '/register') return 'register';
+  return 'landing';
+}
+
 function getInitialTab(): NavTab {
   const path = window.location.pathname;
-  if (path === '/' || path === '/dashboard') return 'live';
+  if (path === '/' || path === '/dashboard' || path === '/login' || path === '/register') return 'live';
   if (path === '/trends') return 'trends';
   if (path === '/conversations') return 'conversations';
   if (path === '/escalations') return 'escalate';
@@ -57,15 +66,36 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('synapse_token'));
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [checkingAuth, setCheckingAuth] = useState<boolean>(() => !!localStorage.getItem('synapse_token'));
+  const [verifiedForToken, setVerifiedForToken] = useState<string | null>(null);
+  const checkingAuth = Boolean(token && verifiedForToken !== token);
+  const [viewerRoute, setViewerRoute] = useState<'phim' | 'live'>(() =>
+    window.location.pathname.replace(/\/$/, '') === '/live' ? 'live' : 'phim',
+  );
+  const [publicView, setPublicView] = useState<'landing' | 'login' | 'register'>(getInitialPublicView);
   const [pendingEscalations, setPendingEscalations] = useState(0);
   const [dateRange, setDateRange] = useState<DateRange | null>(null);
   const isOperator = user?.role === 'admin' || user?.role === 'operator';
   const { isConnected, inbox } = useWebSocket(WS_URL, isOperator && token ? token : null);
 
   useEffect(() => {
-    if (user?.role === 'viewer' && window.location.pathname !== '/phim') {
-      window.history.replaceState({}, '', '/phim');
+    const syncPublicPath = () => {
+      setPublicView(getInitialPublicView());
+      const clean = window.location.pathname.replace(/\/$/, '');
+      if (clean === '/live') setViewerRoute('live');
+      else if (clean === '/phim') setViewerRoute('phim');
+    };
+    window.addEventListener('popstate', syncPublicPath);
+    return () => window.removeEventListener('popstate', syncPublicPath);
+  }, []);
+
+  useEffect(() => {
+    if (user?.role === 'viewer') {
+      const clean = window.location.pathname.replace(/\/$/, '');
+      if (clean !== '/phim' && clean !== '/live') {
+        window.history.replaceState({}, '', '/phim');
+      }
+    } else if ((user?.role === 'admin' || user?.role === 'operator') && (window.location.pathname === '/login' || window.location.pathname === '/register')) {
+      window.history.replaceState({}, '', '/');
     }
   }, [user]);
 
@@ -109,20 +139,19 @@ export function App() {
       preferences.font === 'mono'
         ? '"JetBrains Mono", monospace'
         : preferences.font === 'inter'
-          ? 'system-ui, sans-serif'
-          : 'Inter, system-ui, sans-serif';
+          ? '"Plus Jakarta Sans", "Be Vietnam Pro", system-ui, sans-serif'
+          : '"Be Vietnam Pro", "Plus Jakarta Sans", system-ui, sans-serif';
   }, [preferences]);
 
   useEffect(() => {
-    if (!token) {
-      setCheckingAuth(false);
-      return;
-    }
+    if (!token) return;
+    let disposed = false;
     const verifySession = async () => {
       try {
         const res = await fetch(`${API_BASE_URL}/api/auth/me`, {
           headers: { Authorization: `Bearer ${token}` },
         });
+        if (disposed) return;
         if (res.ok) {
           setUser(await res.json());
         } else {
@@ -131,14 +160,19 @@ export function App() {
           setUser(null);
         }
       } catch {
-        localStorage.removeItem('synapse_token');
-        setToken(null);
-        setUser(null);
+        if (!disposed) {
+          localStorage.removeItem('synapse_token');
+          setToken(null);
+          setUser(null);
+        }
       } finally {
-        setCheckingAuth(false);
+        if (!disposed) setVerifiedForToken(token);
       }
     };
-    verifySession();
+    void verifySession();
+    return () => {
+      disposed = true;
+    };
   }, [token]);
 
   const handleLogout = async () => {
@@ -150,8 +184,19 @@ export function App() {
     }
     localStorage.removeItem('synapse_token');
     setToken(null);
+    setVerifiedForToken(null);
     setUser(null);
+    setPublicView('landing');
+    setActiveTab('live');
+    window.history.pushState({}, '', '/');
     toast.success('Đã đăng xuất');
+  };
+
+  const navigatePublic = (target: 'landing' | 'login' | 'register') => {
+    const path = target === 'landing' ? '/' : `/${target}`;
+    window.history.pushState({}, '', path);
+    setPublicView(target);
+    window.scrollTo(0, 0);
   };
 
   const goToDashboard = () => {
@@ -171,18 +216,65 @@ export function App() {
     return (
       <TooltipProvider>
         <Toaster richColors position="top-center" />
-        <AuthPage
-          onAuthenticated={(newToken, loggedInUser) => {
-            setToken(newToken);
-            setUser(loggedInUser);
-          }}
-        />
+        {publicView === 'landing' ? (
+          <LandingPage onNavigateAuth={(mode) => navigatePublic(mode)} />
+        ) : (
+          <AuthPage
+            key={publicView}
+            initialMode={publicView}
+            onCancel={() => navigatePublic('landing')}
+            onAuthenticated={(newToken, loggedInUser) => {
+              setVerifiedForToken(newToken);
+              setToken(newToken);
+              setUser(loggedInUser);
+            }}
+          />
+        )}
       </TooltipProvider>
     );
   }
 
-  if (!isOperator || window.location.pathname.replace(/\/$/, '') === '/phim') {
-    return <FilmPage onLogout={handleLogout} canManage={isOperator} viewerId={user.id} />;
+  const openLiveRoom = (filmId?: string) => {
+    const qs = filmId ? `?film=${encodeURIComponent(filmId)}` : '';
+    window.history.pushState({}, '', `/live${qs}`);
+    setViewerRoute('live');
+  };
+
+  const openFilmCatalog = () => {
+    window.history.pushState({}, '', '/phim');
+    setViewerRoute('phim');
+  };
+
+  const cleanPath = window.location.pathname.replace(/\/$/, '');
+  if (!isOperator || cleanPath === '/phim' || cleanPath === '/live') {
+    if (viewerRoute === 'live' || cleanPath === '/live') {
+      return (
+        <TooltipProvider>
+          <Toaster richColors position="top-center" />
+          <LiveRoomPage
+            token={token}
+            user={user}
+            canManage={isOperator}
+            onBackToCatalog={openFilmCatalog}
+            onGoDashboard={isOperator ? goToDashboard : undefined}
+            onLogout={handleLogout}
+          />
+        </TooltipProvider>
+      );
+    }
+    return (
+      <TooltipProvider>
+        <Toaster richColors position="top-center" />
+        <FilmPage
+          onLogout={handleLogout}
+          canManage={isOperator}
+          viewerId={user.id}
+          user={user}
+          onUserUpdated={setUser}
+          onOpenLiveRoom={openLiveRoom}
+        />
+      </TooltipProvider>
+    );
   }
 
   if (activeTab === 'err404' || activeTab === 'err500') {
@@ -239,6 +331,7 @@ export function App() {
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
                 <span>LumaPlay Track 2</span>
                 <a className="underline underline-offset-4" href="/phim">Trang phim</a>
+                <a className="underline underline-offset-4 text-amber-600 dark:text-amber-400" href="/live">Phòng Live</a>
               </div>
             </div>
 

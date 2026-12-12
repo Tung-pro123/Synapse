@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -7,17 +8,30 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from dashboard_test_auth import register_viewer, sign_in_operator
+from services.ai_engine.llm_client import RotatingLLMClient
 from services.streaming.classification import classify_review_with_absa
+from services.streaming.real_comments import (
+    _records_from_human_reviews,
+    build_gold_batch,
+    evaluate_gold_set,
+    export_active_learning_from_db,
+    fetch_appstore_reviews,
+    fetch_youtube_comments,
+    import_store_reviews_csv,
+)
 from services.streaming.review_store import save_reviews
 from services.streaming.sentiment_router import (
+    RouteLLMClassifier,
     evaluate_hybrid_contrasts,
     evaluate_routing_strategies,
     normalize_teacher_prediction,
+    query_teacher_llm,
     train_routellm_router,
 )
 from services.streaming.sentiment_runtime import (
@@ -382,6 +396,372 @@ class SentimentEndToEndTests(unittest.TestCase):
             q_res = analyze_comment_absa("Phim này có hay không?", allow_llm=False)
             self.assertFalse(q_res["has_film_praise"])
             self.assertIn("question", q_res["intents"])
+
+    def test_gemini_teacher_llm_rotation_and_list_unwrap(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=0):  # noqa: ARG001
+            seen_urls.append(req.full_url)
+            if len(seen_urls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+            payload = json.dumps({
+                "usageMetadata": {"promptTokenCount": 420, "candidatesTokenCount": 55},
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps([{
+                                "status": "labeled",
+                                "intents": ["opinion"],
+                                "opinions": [{
+                                    "aspect": "acting",
+                                    "sentiment": "negative",
+                                    "evidence": "Không thể khen được diễn xuất này",
+                                }],
+                            }], ensure_ascii=False)
+                        }]
+                    }
+                }],
+            }).encode("utf-8")
+            return io.BytesIO(payload)
+
+        client = RotatingLLMClient(
+            provider="gemini",
+            model="gemini-3.5-flash-lite",
+            api_keys=["AQ.key1", "AIzaKey2"],
+            timeout=5.0,
+        )
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = query_teacher_llm(
+                {
+                    "id": "c_neg",
+                    "source": "contrast",
+                    "text": "Không thể khen được diễn xuất này",
+                    "parent_text": "",
+                },
+                llm_client=client,
+            )
+
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(res["prompt_tokens"], 420)
+        self.assertEqual(res["completion_tokens"], 55)
+        self.assertEqual(res["aspects"]["acting"]["label"], "negative")
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("key=AQ.key1", seen_urls[0])
+        self.assertIn("key=AIzaKey2", seen_urls[1])
+
+    def test_runtime_escalates_to_gemini_via_routellm(self) -> None:
+        class StubGeminiClient(RotatingLLMClient):
+            def __init__(self) -> None:
+                super().__init__(provider="gemini", model="gemini-3.5-flash-lite", api_keys=["AIzaStub"])
+
+            def generate_json(self, system_prompt, user_prompt, timeout=None, *, temperature=None, max_output_tokens=None):  # noqa: ARG002
+                self.last_provider = "gemini"
+                self.last_usage = {"prompt_tokens": 300, "completion_tokens": 45}
+                return {
+                    "status": "labeled",
+                    "intents": ["opinion"],
+                    "opinions": [{
+                        "aspect": "playback",
+                        "sentiment": "negative",
+                        "evidence": "app văng ba lần",
+                    }],
+                }
+
+        fake_router = RouteLLMClassifier(
+            weights=[0.0] * 28,
+            bias=3.0,
+            means=[0.0] * 28,
+            stds=[1.0] * 28,
+        )
+        fake_bundle = {
+            "model": object(),
+            "tokenizer": object(),
+            "device": "cpu",
+            "logit_bias": None,
+            "temperature": 1.0,
+            "model_version": "visobert-absa-v2-ep3",
+            "router": fake_router,
+            "router_meta": {
+                "teacher_provider": "gemini",
+                "teacher_model": "gemini-3.5-flash-lite",
+                "routellm_default_prob": 0.5,
+            },
+        }
+        fake_local = {
+            "id": "rt:1",
+            "source": "runtime",
+            "aspects": {
+                asp: {
+                    "label": ("positive" if asp == "overall" else "none"),
+                    "confidence": 0.55,
+                    "probs": {"none": 0.35, "positive": 0.55, "negative": 0.05, "neutral": 0.05}
+                    if asp == "overall"
+                    else {"none": 0.9, "positive": 0.04, "negative": 0.03, "neutral": 0.03},
+                }
+                for asp in ("overall", "plot", "acting", "director", "music", "visual", "playback")
+            },
+            "intents": ["opinion"],
+            "uncertain": False,
+            "min_film_aspect_confidence": 0.55,
+        }
+        with patch("services.streaming.sentiment_runtime._load_runtime_bundle", return_value=fake_bundle), \
+             patch("services.streaming.sentiment_runtime.collect_raw_logits", return_value=([], [], [], [])), \
+             patch("services.streaming.sentiment_runtime._predictions_from_raw_logits", return_value=[fake_local]):
+            res = analyze_comment_absa(
+                "Hay ghê, app văng ba lần 🙃",
+                allow_llm=True,
+                routing_mode="routellm",
+                llm_client=StubGeminiClient(),
+            )
+
+        self.assertEqual(res["routing"], "escalated_routellm")
+        self.assertIn("gemini-3.5-flash-lite", res["model_version"])
+        self.assertFalse(res["has_film_praise"])
+        self.assertTrue(res["has_playback_issue"])
+        self.assertEqual(res["opinions"][0]["evidence"], "app văng ba lần")
+
+        # Auto mode honors router recommendation=use_selective_threshold when confidence < tau
+        fake_bundle["router_meta"]["recommendation"] = "use_selective_threshold"
+        fake_bundle["router_meta"]["selective_default_tau"] = 0.7
+        with patch("services.streaming.sentiment_runtime._load_runtime_bundle", return_value=fake_bundle), \
+             patch("services.streaming.sentiment_runtime.collect_raw_logits", return_value=([], [], [], [])), \
+             patch("services.streaming.sentiment_runtime._predictions_from_raw_logits", return_value=[fake_local]):
+            res_auto = analyze_comment_absa(
+                "Hay ghê, app văng ba lần 🙃",
+                allow_llm=True,
+                routing_mode="auto",
+                llm_client=StubGeminiClient(),
+            )
+        self.assertEqual(res_auto["routing"], "escalated_selective")
+        self.assertIn("gemini-3.5-flash-lite", res_auto["model_version"])
+
+    def test_real_comment_collectors_and_gold_batch(self) -> None:
+        def fake_appstore_get(url: str, *, timeout: int = 15):  # noqa: ARG001
+            if "page=1/" in url:
+                return {
+                    "feed": {
+                        "entry": [
+                            {"content": {"label": "Should skip feed header if no id"}},
+                            {
+                                "id": {"label": "r1"},
+                                "title": {"label": "Xem hay"},
+                                "content": {"label": "App hay văng khi tua nhanh"},
+                                "im:rating": {"label": "2"},
+                                "updated": {"label": "2026-12-10T10:00:00-07:00"},
+                            },
+                            {
+                                "id": {"label": "r2"},
+                                "title": {"label": "Tốt"},
+                                "content": {"label": "Ok"},
+                                "im:rating": {"label": "5"},
+                            },
+                        ]
+                    }
+                }
+            return {"feed": {"entry": []}}
+
+        # Remove entry without id properly for realistic feed check
+        def fake_appstore_get_clean(url: str, *, timeout: int = 15):  # noqa: ARG001
+            if "page=1/" in url:
+                return {
+                    "feed": {
+                        "entry": [
+                            {"content": {"label": "TooShort"}},
+                            {
+                                "id": {"label": "r1"},
+                                "title": {"label": "Xem hay"},
+                                "content": {"label": "App hay văng khi tua nhanh"},
+                                "im:rating": {"label": "2"},
+                                "updated": {"label": "2026-12-10T10:00:00-07:00"},
+                            },
+                        ]
+                    }
+                }
+            return {"feed": {"entry": []}}
+
+        store_rows = fetch_appstore_reviews("646297996", app_name="FPT Play", max_pages=2, http_get_json=fake_appstore_get_clean)
+        self.assertEqual(len(store_rows), 1)
+        self.assertEqual(store_rows[0]["source"], "appstore_vn")
+        self.assertEqual(store_rows[0]["rating"], 2)
+        self.assertIn("App hay văng", store_rows[0]["text"])
+
+        csv_path = self.tmp_dir / "play.csv"
+        csv_path.write_text("id,app,rating,content\np1,VieON,1,Mở tập 3 toàn báo lỗi phát video\n", encoding="utf-8")
+        csv_rows = import_store_reviews_csv(csv_path)
+        self.assertEqual(len(csv_rows), 1)
+        self.assertEqual(csv_rows[0]["source"], "playstore_vn")
+
+        def fake_yt_get(url: str, *, timeout: int = 15):  # noqa: ARG001
+            if "pageToken" not in url:
+                return {
+                    "nextPageToken": "p2",
+                    "items": [{
+                        "snippet": {
+                            "topLevelComment": {
+                                "id": "yt1",
+                                "snippet": {"textDisplay": "Nhạc phim quá đỉnh luôn", "publishedAt": "2026-12-01T00:00:00Z"},
+                            }
+                        },
+                        "replies": {
+                            "comments": [{
+                                "id": "yt1r",
+                                "snippet": {"textDisplay": "Đúng vậy nghe mãi không chán", "publishedAt": "2026-12-01T01:00:00Z"},
+                            }]
+                        },
+                    }],
+                }
+            return {"items": []}
+
+        yt_rows = fetch_youtube_comments("https://www.youtube.com/watch?v=abc123", api_key="AIzaTest", max_comments=10, http_get_json=fake_yt_get)
+        self.assertEqual(len(yt_rows), 2)
+        self.assertEqual(yt_rows[1]["parent_id"], "youtube:abc123:yt1")
+        self.assertEqual(yt_rows[1]["parent_text"], "Nhạc phim quá đỉnh luôn")
+
+        with self.assertRaises(ValueError):
+            fetch_youtube_comments("abc123", api_key="")
+
+        seen_train = self.tmp_dir / "train.jsonl"
+        seen_train.write_text(json.dumps({"text": "Mở tập 3 toàn báo lỗi phát video"}, ensure_ascii=False) + "\n", encoding="utf-8")
+        batch = build_gold_batch(
+            extra_real_rows=[*store_rows, *csv_rows, *yt_rows],
+            exclude_paths=(seen_train,),
+            limit=10,
+            seed=7,
+        )
+        batch_texts = {r["text"] for r in batch}
+        self.assertNotIn("Mở tập 3 toàn báo lỗi phát video", batch_texts)
+        self.assertEqual(len(batch), 3)
+
+        gold_file = self.tmp_dir / "gold.json"
+        gold_file.write_text(json.dumps([
+            {
+                "state": "agreed",
+                "item": {"id": "g1", "source": "appstore_vn", "text": "App hay văng khi tua nhanh"},
+                "reviews": {
+                    "tung": {
+                        "status": "labeled",
+                        "intents": ["opinion"],
+                        "opinions": [{"aspect": "playback", "sentiment": "negative", "start": 0, "end": 12, "evidence": "App hay văng"}],
+                    }
+                },
+            },
+            {
+                "state": "pending",
+                "item": {"id": "g2", "source": "youtube_comment", "text": "Nhạc phim quá đỉnh luôn"},
+                "reviews": {},
+            },
+        ], ensure_ascii=False), encoding="utf-8")
+        human_rows = _records_from_human_reviews(json.loads(gold_file.read_text(encoding="utf-8")), agreed_only=True)
+        self.assertEqual(len(human_rows), 1)
+        with patch.dict(os.environ, {"SYNAPSE_ABSA_ENABLED": "0"}):
+            gold_metrics = evaluate_gold_set(gold_file, model_dir=None, agreed_only=True, allow_llm=False)
+        self.assertEqual(gold_metrics["n_records"], 1)
+
+    def test_durable_absa_worker_restart_recovery_and_active_learning(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "SYNAPSE_TRACK_DB": "",
+                "SYNAPSE_TRACK_URL": "",
+                "SYNAPSE_LLM_URL": "",
+                "SYNAPSE_ABSA_ENABLED": "0",
+                "SYNAPSE_ABSA_TEACHER_ENABLED": "0",
+            },
+        ):
+            with TestClient(dashboard_api.app) as client:
+                viewer_info = register_viewer(client)
+                viewer_h = {"Authorization": f"Bearer {viewer_info['token']}"}
+                op_h = sign_in_operator(client)
+
+                created = client.post(
+                    "/api/films/FILM002/comments",
+                    headers=viewer_h,
+                    json={"text": "Nhạc phim quá đỉnh luôn!", "request_id": str(uuid4())},
+                ).raise_for_status().json()
+                msg_id = created["id"]
+
+            # Server #1 shut down cleanly; now simulate a crash-interrupted job directly on disk with zero workers running
+            async def _simulate_crash_state() -> None:
+                async with db_mod.get_db(self.dash_db) as db:
+                    await db.execute(
+                        "UPDATE absa_jobs SET status = 'processing' WHERE message_id = ?",
+                        (msg_id,),
+                    )
+                    await db.execute(
+                        "UPDATE comment_sentiment_analyses SET status = 'pending', routing = 'queued' WHERE message_id = ?",
+                        (msg_id,),
+                    )
+                    await db.commit()
+
+            asyncio.run(_simulate_crash_state())
+            # Also verify standalone recover_absa_jobs directly OR Server #2 startup lifespan recovery
+            with TestClient(dashboard_api.app) as client2:
+                op_h = sign_in_operator(client2)
+                client2.post("/api/analytics/absa/flush", headers=op_h).raise_for_status()
+                absa = client2.get("/api/films/FILM002/absa", headers=op_h).raise_for_status().json()
+                self.assertEqual(absa["film_praise_comments"], 1)
+
+                # Create an uncertain comment so it enters operator Active Learning review queue
+                unc = client2.post(
+                    "/api/films/FILM002/comments",
+                    headers=viewer_h,
+                    json={"text": "Cái đó thì sao nhỉ?", "request_id": str(uuid4())},
+                ).raise_for_status().json()
+                unc_id = unc["id"]
+                client2.post("/api/analytics/absa/flush", headers=op_h).raise_for_status()
+
+                rq = client2.get("/api/analytics/absa/review-queue", headers=op_h).raise_for_status().json()
+                ids_in_q = {r["message_id"] for r in rq["items"]}
+                self.assertIn(unc_id, ids_in_q)
+
+                # Viewer cannot access review queue or active learning export
+                self.assertEqual(client2.get("/api/analytics/absa/review-queue", headers=viewer_h).status_code, 403)
+
+                # Operator submits human correction on msg_id
+                corr = client2.put(
+                    f"/api/analytics/absa/{msg_id}",
+                    headers=op_h,
+                    json={
+                        "status": "labeled",
+                        "intents": ["opinion"],
+                        "opinions": [{"aspect": "music", "sentiment": "positive", "evidence": "Nhạc phim quá đỉnh"}],
+                    },
+                ).raise_for_status().json()
+                self.assertTrue(corr["human_verified"])
+                self.assertEqual(corr["routing"], "human_corrected")
+
+                # Reprocess on same content_version MUST NOT clobber operator human correction
+                client2.post(
+                    "/api/analytics/absa/reprocess",
+                    headers=op_h,
+                    json={"film_id": "FILM002", "only_pending": False, "allow_llm": False},
+                ).raise_for_status()
+
+                al_api = client2.get("/api/analytics/absa/active-learning", headers=op_h).raise_for_status().json()
+                self.assertGreaterEqual(al_api["count"], 1)
+                al_rows = export_active_learning_from_db(self.dash_db)
+                self.assertEqual(al_rows[0]["label_origin"], "human_verified")
+                self.assertEqual(al_rows[0]["annotation"]["opinions"][0]["aspect"], "music")
+
+                # Feed exported Active Learning JSONL directly into corpus preparation (ViSoBERT v3 loop)
+                from services.streaming.sentiment_corpus import prepare as prepare_corpus
+                mini_vm = self.tmp_dir / "vm.csv"
+                mini_vm.write_text(
+                    "comment_id,source,text,overall,plot,acting,director,music,visual\n"
+                    "1,yt,Phim hay,positive,none,none,none,none,none\n",
+                    encoding="utf-8",
+                )
+                mini_pilot = self.tmp_dir / "pilot.json"
+                mini_pilot.write_text("[]", encoding="utf-8")
+                mini_auth = self.tmp_dir / "auth.jsonl"
+                mini_auth.write_text("", encoding="utf-8")
+                al_path = self.tmp_dir / "al.jsonl"
+                al_path.write_text(json.dumps(al_rows[0], ensure_ascii=False) + "\n", encoding="utf-8")
+                merged = prepare_corpus(mini_vm, mini_pilot, mini_auth, extra_active=(al_path,))
+                self.assertEqual(len(merged), 2)
+                self.assertEqual(merged[1]["source"], "active_learning")
+                self.assertEqual(merged[1]["label_origin"], "human_verified")
 
 
 if __name__ == "__main__":

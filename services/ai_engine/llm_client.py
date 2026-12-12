@@ -19,6 +19,22 @@ _GEMINI_KEY_PREFIXES = ("AIza", "AQ.")
 _ROTATABLE_HTTP_CODES = {400, 401, 403, 404, 429, 500, 502, 503}
 
 
+def load_local_env(path: Path | str = ".env") -> bool:
+    """Populate os.environ from a local dotenv file without overriding already-set variables."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        return False
+    for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+        key, separator, value = line.partition("=")
+        key = key.strip()
+        if separator and not key.startswith("#") and key.isidentifier():
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+    return True
+
+
 class RotatingLLMClient:
     """Calls Gemini, OpenAI-compatible, or Local Ollama endpoints with automatic key rotation."""
 
@@ -48,6 +64,7 @@ class RotatingLLMClient:
         self._cooldown_until: dict[str, float] = {}
         self.last_error: str | None = None
         self.last_provider: str | None = None
+        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         self.api_keys = list(api_keys) if api_keys is not None else self._discover_keys(dashboard_db)
 
         if self.provider == "auto":
@@ -183,7 +200,14 @@ class RotatingLLMClient:
             self._cooldown_until[api_key] = time.monotonic() + seconds
 
     def _call_ollama_native(
-        self, base_url: str, model: str, system_prompt: str, user_prompt: str, timeout: float
+        self,
+        base_url: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        timeout: float,
+        temperature: float = 0.2,
+        num_predict: int = 240,
     ) -> str | None:
         native_url = f"{base_url}/api/chat"
         native_body = {
@@ -191,7 +215,7 @@ class RotatingLLMClient:
             "stream": False,
             "think": False,
             "format": "json",
-            "options": {"temperature": 0.2, "repeat_penalty": 1.15, "num_predict": 240},
+            "options": {"temperature": float(temperature), "repeat_penalty": 1.15, "num_predict": int(num_predict)},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -205,22 +229,42 @@ class RotatingLLMClient:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.load(resp)
+        self.last_usage = {
+            "prompt_tokens": int(data.get("prompt_eval_count") or 0),
+            "completion_tokens": int(data.get("eval_count") or 0),
+        }
         msg = data.get("message")
         return msg.get("content") if isinstance(msg, dict) else None
 
-    def generate_json(self, system_prompt: str, user_prompt: str, timeout: float | None = None) -> dict[str, Any] | None:
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        timeout: float | None = None,
+        *,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> dict[str, Any] | None:
         """Invoke configured LLM provider expecting a JSON object response, with key rotation and local fallback."""
         if not self.is_enabled:
             return None
 
         effective_timeout = float(timeout if timeout is not None else self.timeout)
-        max_attempts = min(len(self.api_keys), 3) if self.api_keys else 1
+        max_attempts = min(len(self.api_keys), 4) if self.api_keys else 1
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         for _ in range(max_attempts):
             api_key, ready = self._acquire_ready_key()
             if not ready:
                 break
             try:
-                raw_text = self._call_provider(system_prompt, user_prompt, api_key, effective_timeout)
+                raw_text = self._call_provider(
+                    system_prompt,
+                    user_prompt,
+                    api_key,
+                    effective_timeout,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                )
                 if not raw_text:
                     self.last_error = "LLM returned empty response"
                     break
@@ -233,7 +277,12 @@ class RotatingLLMClient:
                 return parsed
             except urllib.error.HTTPError as err:
                 self.last_error = f"HTTP {err.code}"
-                cooldown = 300.0 if err.code in (400, 401, 403, 404) else 20.0
+                if err.code in (400, 401, 403, 404):
+                    cooldown = 300.0
+                elif err.code in (500, 502, 503):
+                    cooldown = 3.0
+                else:
+                    cooldown = 10.0
                 self._mark_cooldown(api_key, cooldown)
                 if err.code in _ROTATABLE_HTTP_CODES and len(self.api_keys) > 1:
                     continue
@@ -249,7 +298,13 @@ class RotatingLLMClient:
             fb_timeout = float(os.getenv("LLM_LOCAL_FALLBACK_TIMEOUT", "45.0"))
             try:
                 fb_raw = self._call_ollama_native(
-                    self.fallback_base_url, self.fallback_model, system_prompt, user_prompt, fb_timeout
+                    self.fallback_base_url,
+                    self.fallback_model,
+                    system_prompt,
+                    user_prompt,
+                    fb_timeout,
+                    temperature=temperature if temperature is not None else 0.2,
+                    num_predict=max_output_tokens or 240,
                 )
                 if fb_raw:
                     parsed = _extract_json_object(fb_raw)
@@ -261,19 +316,31 @@ class RotatingLLMClient:
                 self.last_error = f"fallback {type(err).__name__}: {err}"[:160]
         return None
 
-    def _call_provider(self, system_prompt: str, user_prompt: str, api_key: str | None, timeout: float) -> str | None:
+    def _call_provider(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        api_key: str | None,
+        timeout: float,
+        *,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> str | None:
         if self.provider == "gemini":
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}"
                 f":generateContent?key={api_key}"
             )
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.1 if temperature is None else float(temperature),
+                "responseMimeType": "application/json",
+            }
+            if max_output_tokens is not None:
+                gen_cfg["maxOutputTokens"] = int(max_output_tokens)
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                },
+                "generationConfig": gen_cfg,
             }
             req = urllib.request.Request(
                 url,
@@ -283,6 +350,11 @@ class RotatingLLMClient:
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.load(resp)
+            usage = data.get("usageMetadata") or {}
+            self.last_usage = {
+                "prompt_tokens": int(usage.get("promptTokenCount") or 0),
+                "completion_tokens": int(usage.get("candidatesTokenCount") or 0),
+            }
             candidates = data.get("candidates") or []
             if not candidates:
                 return None
@@ -291,7 +363,15 @@ class RotatingLLMClient:
 
         if self.provider in {"local", "ollama"}:
             try:
-                return self._call_ollama_native(self.base_url, self.model, system_prompt, user_prompt, timeout)
+                return self._call_ollama_native(
+                    self.base_url,
+                    self.model,
+                    system_prompt,
+                    user_prompt,
+                    timeout,
+                    temperature=0.2 if temperature is None else float(temperature),
+                    num_predict=max_output_tokens or 240,
+                )
             except urllib.error.HTTPError as err:
                 if err.code not in (404, 405):
                     raise
@@ -305,13 +385,15 @@ class RotatingLLMClient:
             headers["Authorization"] = f"Bearer {api_key}"
         body = {
             "model": self.model,
-            "temperature": 0.1,
+            "temperature": 0.1 if temperature is None else float(temperature),
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if max_output_tokens is not None:
+            body["max_tokens"] = int(max_output_tokens)
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
@@ -320,6 +402,11 @@ class RotatingLLMClient:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.load(resp)
+        usage = data.get("usage") or {}
+        self.last_usage = {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+        }
         choices = data.get("choices") or []
         return choices[0]["message"]["content"] if choices else None
 
@@ -330,16 +417,23 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         text = text.strip("`")
         if text.startswith("json"):
             text = text[4:].strip()
+    def _unwrap(parsed: Any) -> dict[str, Any] | None:
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+            return parsed[0]
+        return None
     try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
+        unwrapped = _unwrap(json.loads(text))
+        if unwrapped is not None:
+            return unwrapped
     except ValueError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                parsed = json.loads(text[start : end + 1])
-                return parsed if isinstance(parsed, dict) else None
-            except ValueError:
-                return None
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return _unwrap(json.loads(text[start : end + 1]))
+        except ValueError:
+            return None
     return None

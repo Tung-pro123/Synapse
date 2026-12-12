@@ -69,7 +69,7 @@ def _ingest_pilot_rows(path: Path, btc_ids: set[str], records: list[dict], *, fi
             ))
 
 
-def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), group_btc_by_core: bool = False):
+def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), extra_active=(), group_btc_by_core: bool = False):
     film_titles = None
     if group_btc_by_core:
         from .sentiment_expand import load_film_titles
@@ -102,6 +102,30 @@ def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), g
                                 annotation=canonical(row["annotation"], row["text"]),
                                 label_origin=row.get("label_origin", "codex_authored"),
                                 family=row.get("family"), derived_from=parent))
+
+    for act_path in extra_active:
+        for row in read_rows(Path(act_path)):
+            item = row.get("item") if isinstance(row.get("item"), dict) else row
+            text = str(item.get("text") or "").strip()
+            ann_raw = row.get("annotation")
+            if not text or not isinstance(ann_raw, dict):
+                continue
+            if row.get("origin") == "machine_draft" or row.get("label_origin") == "machine_draft":
+                continue
+            src = str(row.get("source") or item.get("source") or "active_learning")
+            records.append(dict(
+                id=str(row.get("id") or item.get("id")),
+                source=src,
+                film_id=row.get("film_id") or item.get("film_id"),
+                parent_id=row.get("parent_id") or item.get("parent_id"),
+                text=text,
+                parent_text=str(row.get("parent_text") or item.get("parent_text") or ""),
+                aspect_labels=None,
+                annotation=canonical(ann_raw, text),
+                label_origin=str(row.get("label_origin") or "human_verified"),
+                family=row.get("family"),
+                derived_from=row.get("derived_from"),
+            ))
     ids = set()
     for row in records:
         if row["id"] in ids or not row["text"].strip():
@@ -118,10 +142,11 @@ def main():
     parser.add_argument("--extra-pilot", type=Path, action="append", default=[])
     parser.add_argument("--authored", type=Path, default=Path("data/sentiment/synapse_authored_v1.jsonl"))
     parser.add_argument("--extra-authored", type=Path, action="append", default=[])
+    parser.add_argument("--extra-active", type=Path, action="append", default=[])
     parser.add_argument("--group-btc-by-core", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    inputs = [args.vimovie, args.pilot, args.authored, *args.extra_pilot, *args.extra_authored]
+    inputs = [args.vimovie, args.pilot, args.authored, *args.extra_pilot, *args.extra_authored, *args.extra_active]
     if args.out.suffix.lower() != ".jsonl" or args.out.resolve() in {path.resolve() for path in inputs}:
         parser.error("Choose a separate JSONL output file")
     rows = prepare(
@@ -130,6 +155,7 @@ def main():
         args.authored,
         extra_pilots=args.extra_pilot,
         extra_authored=args.extra_authored,
+        extra_active=args.extra_active,
         group_btc_by_core=bool(args.group_btc_by_core or args.extra_pilot),
     )
     write_rows(args.out, rows)

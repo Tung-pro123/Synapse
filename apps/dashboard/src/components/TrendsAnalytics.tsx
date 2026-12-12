@@ -13,7 +13,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { MessageCircleHeart, RefreshCw } from 'lucide-react';
+import { Check, Download, MessageCircleHeart, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatPlatformName, formatTopic, formatVnDateTime } from '@/lib/formatters';
@@ -120,6 +120,18 @@ interface AbsaSummary {
   evidence_highlights?: AbsaEvidenceItem[];
 }
 
+interface AbsaReviewQueueItem {
+  message_id: string;
+  film_id?: string | null;
+  text: string;
+  status: string;
+  routing: string;
+  intents: string[];
+  opinions: { aspect: string; sentiment: string; evidence: string; start?: number; end?: number }[];
+  confidence: number;
+  human_verified: boolean;
+}
+
 interface TrendsResponse {
   tmdb_films?: {film_id: string; total: number; positive: number; negative: number; neutral: number; mixed: number; unknown: number}[];
   absa_summary?: AbsaSummary;
@@ -167,6 +179,9 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [reviewQueue, setReviewQueue] = useState<AbsaReviewQueueItem[]>([]);
+  const [queueStats, setQueueStats] = useState<Record<string, number>>({});
+  const [savingAbsaId, setSavingAbsaId] = useState<string | null>(null);
   const requestRef = useRef<AbortController | null>(null);
 
   const fetchTrends = useCallback(async (manual = false) => {
@@ -183,12 +198,24 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         params.set('end_date', end.toISOString());
       }
       const qs = params.toString();
-      const res = await apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' });
-      if (!res.ok) throw new Error(`Trends HTTP ${res.status}`);
-      const update: TrendsResponse = await res.json();
+      const [trendsRes, rqRes] = await Promise.allSettled([
+        apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
+        apiFetch(`${API_BASE_URL}/api/analytics/absa/review-queue?limit=6`, { signal: controller.signal, cache: 'no-store' }),
+      ]);
+      if (trendsRes.status !== 'fulfilled' || !trendsRes.value.ok) {
+        throw new Error('Trends fetch failed');
+      }
+      const update: TrendsResponse = await trendsRes.value.json();
       if (controller.signal.aborted) return;
       setData(update);
       setLoadFailed(false);
+      if (rqRes.status === 'fulfilled' && rqRes.value.ok) {
+        const rqData = await rqRes.value.json();
+        if (!controller.signal.aborted) {
+          setReviewQueue(Array.isArray(rqData.items) ? rqData.items : []);
+          setQueueStats(rqData.queue_stats ?? {});
+        }
+      }
     } catch {
       if (!controller.signal.aborted) setLoadFailed(true);
     } finally {
@@ -199,6 +226,44 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       }
     }
   }, [dateRange]);
+
+  const submitAbsaVerify = useCallback(async (
+    item: AbsaReviewQueueItem,
+    override?: { status: 'labeled' | 'uncertain'; intents: string[]; opinions: { aspect: string; sentiment: string; evidence: string }[] }
+  ) => {
+    setSavingAbsaId(item.message_id);
+    try {
+      const payload = override ?? {
+        status: (item.status === 'uncertain' ? 'uncertain' : 'labeled') as 'labeled' | 'uncertain',
+        intents: item.status === 'uncertain' ? [] : (item.intents.length ? item.intents : ['other']),
+        opinions: item.status === 'uncertain' ? [] : item.opinions,
+      };
+      const res = await apiFetch(`${API_BASE_URL}/api/analytics/absa/${encodeURIComponent(item.message_id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        await fetchTrends(false);
+      }
+    } finally {
+      setSavingAbsaId(null);
+    }
+  }, [fetchTrends]);
+
+  const downloadActiveLearning = useCallback(async () => {
+    const res = await apiFetch(`${API_BASE_URL}/api/analytics/absa/active-learning`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const payload = await res.json();
+    const lines = (payload.records ?? []).map((r: unknown) => JSON.stringify(r)).join('\n');
+    const blob = new Blob([lines ? `${lines}\n` : ''], { type: 'application/x-ndjson;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'active-learning-absa.jsonl';
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
 
   useEffect(() => {
     void fetchTrends();
@@ -802,6 +867,76 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                 ))}
               </div>
             )}
+            <div className="border-t border-border pt-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="text-muted-foreground">
+                  <strong className="text-foreground">Active Learning &amp; Hàng đợi ABSA</strong>
+                  {' · '}Đang chờ duyệt: {reviewQueue.length}
+                  {' · '}Hàng đợi job: {queueStats.queued ?? 0} chờ / {queueStats.done ?? 0} xong
+                </div>
+                <Button variant="outline" size="sm" className="h-7 text-xs gap-1.5" onClick={() => void downloadActiveLearning()}>
+                  <Download size={12} /> Xuất Active Learning (.jsonl)
+                </Button>
+              </div>
+              {reviewQueue.length > 0 && (
+                <div className="space-y-2">
+                  {reviewQueue.slice(0, 4).map((item) => (
+                    <div key={item.message_id} className="rounded-md border border-border bg-muted/20 p-2.5 flex flex-col gap-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground line-clamp-2">“{item.text}”</span>
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                          {item.routing} · {(item.confidence * 100).toFixed(0)}%
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          {item.opinions.length
+                            ? item.opinions.map((o) => `${o.aspect}:${o.sentiment}`).join(', ')
+                            : `intent: ${item.intents.join(', ') || item.status}`}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px] gap-1"
+                            disabled={savingAbsaId === item.message_id}
+                            onClick={() => void submitAbsaVerify(item)}
+                          >
+                            <Check size={11} /> Xác nhận nhãn
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={savingAbsaId === item.message_id}
+                            onClick={() => void submitAbsaVerify(item, {
+                              status: 'labeled',
+                              intents: ['opinion'],
+                              opinions: [{ aspect: 'playback', sentiment: 'negative', evidence: item.text }],
+                            })}
+                          >
+                            Lỗi phát (-)
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            disabled={savingAbsaId === item.message_id}
+                            onClick={() => void submitAbsaVerify(item, {
+                              status: 'labeled',
+                              intents: ['opinion'],
+                              opinions: [{ aspect: 'overall', sentiment: 'positive', evidence: item.text }],
+                            })}
+                          >
+                            Khen phim (+)
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
       )}

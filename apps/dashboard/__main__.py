@@ -7,22 +7,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from services.ai_engine import LumaResponseEngine
 from services.ai_engine.kb import KnowledgeBase
-from services.ai_engine.llm_client import RotatingLLMClient
+from services.ai_engine.llm_client import RotatingLLMClient, load_local_env
 
 from .track2 import OFFICIAL_URL, TrackReceiver
 
-
-def _load_local_env():
-    path = Path(".env")
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8-sig").splitlines():
-            key, separator, value = line.partition("=")
-            key = key.strip()
-            if separator and key.isidentifier():
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                    value = value[1:-1]
-                os.environ.setdefault(key, value)
+_load_local_env = load_local_env
 
 
 class DashboardHandler(BaseHTTPRequestHandler):

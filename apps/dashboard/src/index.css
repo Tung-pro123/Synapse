@@ -52,3 +52,120 @@
     @apply bg-background text-foreground font-sans;
   }
 }
+
+@keyframes synFadeInUp {
+  0% {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes synPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.96) translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes synScanLine {
+  0%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.75;
+  }
+  50% {
+    transform: translateY(14px);
+    opacity: 1;
+  }
+}
+
+@keyframes synSweepPass {
+  0% {
+    transform: translateY(-6px);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(68px);
+    opacity: 0;
+  }
+}
+
+@keyframes synSubtleBreath {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.03);
+  }
+}
+
+@keyframes synFloatGentle {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.syn-fade-up {
+  animation: synFadeInUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.syn-pop-in {
+  animation: synPopIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.syn-scan-sweep {
+  animation: synSweepPass 0.75s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.syn-breath {
+  animation: synSubtleBreath 14s ease-in-out infinite;
+}
+
+.syn-float {
+  animation: synFloatGentle 5s ease-in-out infinite;
+}
+
+.syn-delay-1 {
+  animation-delay: 80ms;
+}
+
+.syn-delay-2 {
+  animation-delay: 160ms;
+}
+
+.syn-delay-3 {
+  animation-delay: 240ms;
+}
+
+.syn-delay-4 {
+  animation-delay: 320ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syn-fade-up,
+  .syn-pop-in,
+  .syn-scan-sweep,
+  .syn-breath,
+  .syn-float {
+    animation: none !important;
+  }
+}

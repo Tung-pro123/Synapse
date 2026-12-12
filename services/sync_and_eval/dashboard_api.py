@@ -14,12 +14,13 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import unicodedata
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
@@ -28,13 +29,19 @@ from openpyxl.styles import Font
 from pydantic import BaseModel, Field
 
 from services.ai_engine import LumaResponseEngine
-from services.ai_engine.llm_client import RotatingLLMClient
+from services.ai_engine.llm_client import RotatingLLMClient, load_local_env
 from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime
 from services.ai_engine.feedback import film_feedback_question, film_review_sentiment
 from services.ai_engine.trends import (
     DASHBOARD_COMMENT_SQL, dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
 )
-from services.streaming.sentiment_runtime import aggregate_absa_rows, analyze_comment_absa
+from services.streaming.real_comments import export_active_learning_from_db
+from services.streaming.sentiment_pilot import canonical as canonical_absa
+from services.streaming.sentiment_runtime import (
+    aggregate_absa_rows,
+    analyze_comment_absa,
+    summarize_absa_metrics,
+)
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
 from services.sync_and_eval.evaluation import (
     list_testsets as eval_list_testsets,
@@ -47,7 +54,24 @@ from services.sync_and_eval.wss_ingestor import WssStreamManager
 
 LOG = logging.getLogger(__name__)
 _fallback_engine: LumaResponseEngine | None = None
-_PENDING_ABSA_TASKS: set[asyncio.Task[Any]] = set()
+_ABSA_WAKE_EVENTS: dict[int, asyncio.Event] = {}
+
+
+def _get_absa_wake_event() -> asyncio.Event:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    ev = _ABSA_WAKE_EVENTS.get(key)
+    if ev is None:
+        ev = asyncio.Event()
+        _ABSA_WAKE_EVENTS[key] = ev
+    return ev
+
+
+def _wake_absa_worker() -> None:
+    try:
+        _get_absa_wake_event().set()
+    except RuntimeError:
+        pass
 
 
 def _absa_shadow_allows(film_id: str | None) -> bool:
@@ -80,8 +104,11 @@ async def upsert_comment_sentiment_analysis(
     latency_ms: int,
     created_at: str,
     updated_at: str,
+    human_verified: bool = False,
+    reviewed_by: str | None = None,
+    reviewed_at: str | None = None,
 ) -> bool:
-    """Monotonically upsert ABSA row; older content_version or timestamp never overwrites newer edits."""
+    """Monotonically upsert ABSA row; older edits or automated re-runs never clobber human verification."""
     if source in {"film_support", "human_support_reply"}:
         return False
     cur = await db.execute(
@@ -90,9 +117,10 @@ async def upsert_comment_sentiment_analysis(
             message_id, source, film_id, content_version, analysis_version,
             parent_id, parent_text, status, routing, intents_json, opinions_json,
             has_film_praise, has_overall_praise, has_playback_issue,
-            confidence, latency_ms, created_at, updated_at
+            confidence, latency_ms, human_verified, reviewed_by, reviewed_at,
+            created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
             source = excluded.source,
             film_id = excluded.film_id,
@@ -109,10 +137,28 @@ async def upsert_comment_sentiment_analysis(
             has_playback_issue = excluded.has_playback_issue,
             confidence = excluded.confidence,
             latency_ms = excluded.latency_ms,
+            human_verified = CASE
+                WHEN excluded.human_verified = 1 THEN 1
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN 0
+                ELSE comment_sentiment_analyses.human_verified
+            END,
+            reviewed_by = CASE
+                WHEN excluded.human_verified = 1 THEN excluded.reviewed_by
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN NULL
+                ELSE comment_sentiment_analyses.reviewed_by
+            END,
+            reviewed_at = CASE
+                WHEN excluded.human_verified = 1 THEN excluded.reviewed_at
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN NULL
+                ELSE comment_sentiment_analyses.reviewed_at
+            END,
             updated_at = excluded.updated_at
-        WHERE excluded.content_version > comment_sentiment_analyses.content_version
+        WHERE (excluded.human_verified = 1 AND excluded.content_version >= comment_sentiment_analyses.content_version)
+           OR (excluded.human_verified = 0 AND excluded.content_version > comment_sentiment_analyses.content_version)
            OR (
-               excluded.content_version = comment_sentiment_analyses.content_version
+               excluded.human_verified = 0
+               AND excluded.content_version = comment_sentiment_analyses.content_version
+               AND comment_sentiment_analyses.human_verified = 0
                AND (
                    comment_sentiment_analyses.status = 'pending'
                    OR julianday(excluded.updated_at) >= julianday(comment_sentiment_analyses.updated_at)
@@ -136,6 +182,9 @@ async def upsert_comment_sentiment_analysis(
             int(bool(has_playback_issue)),
             float(confidence),
             int(latency_ms),
+            int(bool(human_verified)),
+            reviewed_by,
+            reviewed_at,
             created_at,
             updated_at,
         ),
@@ -143,7 +192,8 @@ async def upsert_comment_sentiment_analysis(
     return cur.rowcount > 0
 
 
-async def _run_public_absa_job(
+async def enqueue_absa_job(
+    db,
     *,
     message_id: str,
     source: str,
@@ -155,26 +205,151 @@ async def _run_public_absa_job(
     created_at: str,
     allow_llm: bool | None = None,
 ) -> None:
-    """Analyze a public comment off the request critical path and persist version-safely."""
+    """Persist an ABSA job in SQLite absa_jobs atomically with the caller transaction."""
+    if source in {"film_support", "human_support_reply"}:
+        return
+    now_iso = utc_now_iso()
+    allow_flag = None if allow_llm is None else int(bool(allow_llm))
+    await db.execute(
+        """
+        INSERT INTO absa_jobs (
+            message_id, source, film_id, text, parent_id, parent_text,
+            content_version, created_at, allow_llm, status, attempts,
+            max_attempts, available_at, last_error, created_job_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, NULL, ?, ?)
+        ON CONFLICT(message_id, content_version) DO UPDATE SET
+            source = excluded.source,
+            film_id = excluded.film_id,
+            text = excluded.text,
+            parent_id = excluded.parent_id,
+            parent_text = excluded.parent_text,
+            allow_llm = excluded.allow_llm,
+            status = 'queued',
+            attempts = 0,
+            available_at = excluded.available_at,
+            last_error = NULL,
+            updated_at = excluded.updated_at
+        """,
+        (
+            message_id,
+            source,
+            film_id,
+            text,
+            parent_id,
+            parent_text,
+            int(content_version),
+            created_at,
+            allow_flag,
+            now_iso,
+            now_iso,
+            now_iso,
+        ),
+    )
+
+
+async def recover_absa_jobs(db_path: Path | None = None) -> int:
+    """Reset interrupted 'processing' jobs and re-queue orphaned pending comments after restart."""
+    target = db_path or DB_PATH
+    now_iso = utc_now_iso()
+    async with get_db(target) as db:
+        cur = await db.execute(
+            "UPDATE absa_jobs SET status = 'queued', available_at = ?, updated_at = ? WHERE status = 'processing'",
+            (now_iso, now_iso),
+        )
+        recovered = cur.rowcount or 0
+        orphans = await (
+            await db.execute(
+                """
+                SELECT s.message_id, s.source, s.film_id, m.raw_text, s.parent_id, s.parent_text,
+                       m.content_version, m.created_at
+                FROM comment_sentiment_analyses s
+                JOIN messages m ON m.message_id = s.message_id
+                WHERE s.status = 'pending'
+                  AND m.raw_text != ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM absa_jobs j
+                      WHERE j.message_id = s.message_id
+                        AND j.content_version = m.content_version
+                        AND j.status IN ('queued', 'processing')
+                  )
+                """
+            )
+        ).fetchall()
+        for row in orphans:
+            await enqueue_absa_job(
+                db,
+                message_id=str(row["message_id"]),
+                source=str(row["source"]),
+                film_id=row["film_id"],
+                text=str(row["raw_text"]),
+                parent_id=row["parent_id"],
+                parent_text=str(row["parent_text"] or ""),
+                content_version=int(row["content_version"] or 1),
+                created_at=str(row["created_at"] or now_iso),
+            )
+            recovered += 1
+        await db.commit()
+    if recovered:
+        _wake_absa_worker()
+    return recovered
+
+
+async def process_next_absa_job(db_path: Path | None = None, *, ignore_available_at: bool = False) -> bool:
+    """Atomically claim and execute one queued ABSA job from SQLite absa_jobs."""
+    target = db_path or DB_PATH
+    now_iso = utc_now_iso()
+    job_row = None
+    async with get_db(target) as db:
+        cand = await (
+            await db.execute(
+                """
+                SELECT * FROM absa_jobs
+                WHERE status = 'queued'
+                  AND (? = 1 OR julianday(available_at) <= julianday(?))
+                ORDER BY job_id ASC
+                LIMIT 1
+                """,
+                (int(ignore_available_at), now_iso),
+            )
+        ).fetchone()
+        if cand is None:
+            return False
+        cur = await db.execute(
+            """
+            UPDATE absa_jobs
+            SET status = 'processing', attempts = attempts + 1, updated_at = ?
+            WHERE job_id = ? AND status = 'queued'
+            """,
+            (now_iso, cand["job_id"]),
+        )
+        await db.commit()
+        if (cur.rowcount or 0) == 0:
+            return False
+        job_row = dict(cand)
+        job_row["attempts"] = int(job_row.get("attempts") or 0) + 1
+
     try:
+        allow_llm_arg = None if job_row["allow_llm"] is None else bool(job_row["allow_llm"])
         res = await asyncio.to_thread(
             analyze_comment_absa,
-            text,
-            parent_text=parent_text,
-            comment_id=message_id,
-            source=source,
-            allow_llm=allow_llm,
+            str(job_row["text"]),
+            parent_text=str(job_row.get("parent_text") or ""),
+            comment_id=str(job_row["message_id"]),
+            source=str(job_row["source"]),
+            allow_llm=allow_llm_arg,
         )
-        async with get_db() as db:
+        done_iso = utc_now_iso()
+        async with get_db(target) as db:
             await upsert_comment_sentiment_analysis(
                 db,
-                message_id=message_id,
-                source=source,
-                film_id=film_id,
-                content_version=content_version,
+                message_id=str(job_row["message_id"]),
+                source=str(job_row["source"]),
+                film_id=job_row.get("film_id"),
+                content_version=int(job_row["content_version"]),
                 analysis_version=str(res["model_version"]),
-                parent_id=parent_id,
-                parent_text=parent_text,
+                parent_id=job_row.get("parent_id"),
+                parent_text=str(job_row.get("parent_text") or ""),
                 status=str(res["status"]),
                 routing=str(res["routing"]),
                 intents=list(res["intents"]),
@@ -184,40 +359,93 @@ async def _run_public_absa_job(
                 has_playback_issue=bool(res["has_playback_issue"]),
                 confidence=float(res["confidence"]),
                 latency_ms=int(round(float(res["latency_ms"]))),
-                created_at=created_at,
-                updated_at=utc_now_iso(),
+                created_at=str(job_row["created_at"]),
+                updated_at=done_iso,
+            )
+            await db.execute(
+                "UPDATE absa_jobs SET status = 'done', last_error = NULL, updated_at = ? WHERE job_id = ?",
+                (done_iso, job_row["job_id"]),
             )
             await db.commit()
-    except Exception:
-        LOG.exception("Background ABSA job failed for %s (v%s)", message_id, content_version)
+    except asyncio.CancelledError:
+        # Cleanly release claimed job so startup recovery or shutdown flush never stalls
+        cancel_iso = utc_now_iso()
+        async with get_db(target) as db:
+            await db.execute(
+                "UPDATE absa_jobs SET status = 'queued', attempts = MAX(0, attempts - 1), available_at = ?, updated_at = ? "
+                "WHERE job_id = ? AND status = 'processing'",
+                (cancel_iso, cancel_iso, job_row["job_id"]),
+            )
+            await db.commit()
+        raise
+    except Exception as exc:
+        LOG.exception("Durable ABSA job failed for %s (v%s)", job_row["message_id"], job_row["content_version"])
+        err_iso = utc_now_iso()
+        attempts = int(job_row["attempts"])
+        max_attempts = int(job_row.get("max_attempts") or 3)
+        next_status = "queued" if attempts < max_attempts else "failed"
+        next_avail = (datetime.now(timezone.utc) + timedelta(seconds=2**attempts)).isoformat()
+        async with get_db(target) as db:
+            await db.execute(
+                "UPDATE absa_jobs SET status = ?, available_at = ?, last_error = ?, updated_at = ? WHERE job_id = ?",
+                (next_status, next_avail, f"{type(exc).__name__}: {exc}"[:240], err_iso, job_row["job_id"]),
+            )
+            await db.commit()
+    return True
 
 
-def _schedule_public_absa_job(**kwargs: Any) -> asyncio.Task[Any]:
-    """Launch background ABSA task and retain strong reference for deterministic flushing."""
-    task = asyncio.create_task(_run_public_absa_job(**kwargs))
-    _PENDING_ABSA_TASKS.add(task)
-    task.add_done_callback(_PENDING_ABSA_TASKS.discard)
-    return task
-
-
-async def flush_sentiment_jobs() -> int:
-    """Await currently pending background ABSA tasks on the active event loop."""
-    loop = asyncio.get_running_loop()
-    flushed = 0
+async def _absa_worker_loop() -> None:
+    """Durable background worker loop processing queued SQLite ABSA jobs."""
+    wake_event = _get_absa_wake_event()
     while True:
-        pending = [t for t in list(_PENDING_ABSA_TASKS) if not t.done() and t.get_loop() is loop]
-        if not pending:
+        try:
+            while await process_next_absa_job(DB_PATH):
+                pass
+            wake_event.clear()
+            # Re-check once after clearing event so concurrent enqueue signals are never missed
+            if await process_next_absa_job(DB_PATH):
+                continue
+            await asyncio.wait_for(wake_event.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("Unexpected error in ABSA durable worker loop")
+            await asyncio.sleep(1.0)
+
+
+async def flush_sentiment_jobs(timeout: float = 30.0) -> int:
+    """Drain all queued and active SQLite ABSA jobs until none remain pending."""
+    flushed = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await process_next_absa_job(DB_PATH, ignore_available_at=True):
+            flushed += 1
+            continue
+        async with get_db() as db:
+            row = await (
+                await db.execute("SELECT COUNT(*) AS cnt FROM absa_jobs WHERE status IN ('queued', 'processing')")
+            ).fetchone()
+            remaining = int(row["cnt"] or 0) if row else 0
+        if remaining == 0:
             break
-        flushed += len(pending)
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.sleep(0.02)
     return flushed
 
 
 def _get_fallback_engine() -> LumaResponseEngine:
     global _fallback_engine
     if _fallback_engine is None or _fallback_engine.engagement_db != DB_PATH:
+        use_env = (
+            "unittest" not in sys.modules
+            and "pytest" not in sys.modules
+            and os.getenv("SYNAPSE_USE_ENV_FALLBACK_LLM", "1").strip() != "0"
+            and bool(os.getenv("LLM_PROVIDER") or os.getenv("GEMINI_API_KEYS"))
+        )
+        llm = RotatingLLMClient() if use_env else RotatingLLMClient(provider="none", api_keys=[])
         _fallback_engine = LumaResponseEngine(
-            llm_client=RotatingLLMClient(provider="none", api_keys=[]),
+            llm_client=llm,
             trend_archive=_track_archive_path(),
             engagement_db=DB_PATH,
         )
@@ -499,6 +727,41 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+class RoomManager:
+    """Manages active viewer/moderator WebSocket subscribers per screening room."""
+
+    def __init__(self) -> None:
+        self.rooms: dict[str, list[tuple[WebSocket, int]]] = {}
+
+    def connect(self, room_id: str, websocket: WebSocket, user_id: int) -> None:
+        self.rooms.setdefault(room_id, []).append((websocket, user_id))
+
+    def disconnect(self, room_id: str, websocket: WebSocket) -> None:
+        conns = self.rooms.get(room_id)
+        if not conns:
+            return
+        self.rooms[room_id] = [(ws, uid) for ws, uid in conns if ws is not websocket]
+        if not self.rooms[room_id]:
+            self.rooms.pop(room_id, None)
+
+    def viewer_count(self, room_id: str) -> int:
+        return len({uid for _, uid in self.rooms.get(room_id, [])})
+
+    async def broadcast(self, room_id: str, message: dict[str, Any]) -> None:
+        conns = list(self.rooms.get(room_id, []))
+        stale: list[WebSocket] = []
+        for ws, _uid in conns:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect(room_id, ws)
+
+
+room_manager = RoomManager()
+
+
 async def _handle_live_wss_event(mapped: dict[str, Any], _fields: dict[str, Any]) -> None:
     """Ingest a mapped standalone WSS event, enrich via live Excel KB if needed, and broadcast."""
     await _sync_excel_and_reload_engines()
@@ -544,7 +807,9 @@ wss_manager = WssStreamManager(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize SQLite schema, official KB tables, and live Track 2 importer on startup."""
+    """Initialize SQLite schema, official KB tables, durable ABSA worker, and Track 2 importer."""
+    if "unittest" not in sys.modules and "pytest" not in sys.modules:
+        load_local_env()
     await init_db()
     try:
         await _ensure_official_kb_loaded()
@@ -552,11 +817,17 @@ async def lifespan(_: FastAPI):
         await repair_demo_film_responses()
     except Exception:
         LOG.exception("Failed to preload official KB tables into dashboard DB")
+    await recover_absa_jobs(DB_PATH)
+    absa_worker = asyncio.create_task(_absa_worker_loop())
     archive = os.getenv("SYNAPSE_TRACK_DB")
     task = asyncio.create_task(import_track_results(Path(archive).resolve())) if archive else None
     try:
         yield
     finally:
+        absa_worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await absa_worker
+        await recover_absa_jobs(DB_PATH)
         await flush_sentiment_jobs()
         if task:
             task.cancel()
@@ -580,7 +851,11 @@ app.add_middleware(
 async def add_owasp_security_headers(request: Request, call_next):
     """Attach OWASP-recommended security headers and disable caching on auth/profile routes."""
     path = request.url.path
-    viewer_path = path == "/api/films" or path.startswith("/api/films/")
+    viewer_path = (
+        path in {"/api/films", "/api/profile", "/api/rooms"}
+        or path.startswith("/api/films/")
+        or path.startswith("/api/rooms/")
+    )
     protected = path.startswith("/api/") and not path.startswith("/api/auth/")
     ingestion = path in {"/api/events", "/mock/event"}
     if request.method != "OPTIONS" and (protected or ingestion):
@@ -1185,25 +1460,311 @@ async def get_kb_source_detail(source_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=404, detail=f"Không tìm thấy nguồn {clean_id}")
 
 
+_PUBLIC_MEDIA_DIR = Path(__file__).resolve().parents[2] / "apps" / "dashboard" / "public" / "media"
+_INTERNAL_CITATION_TAG_RE = re.compile(r"\s*\[(?:KB|SCH|EP|POL|AUTO|QA|FILM)[A-Za-z0-9_-]*\]", re.IGNORECASE)
+_INTERNAL_SOURCE_PAREN_RE = re.compile(r"\s*\((?:Nguồn|Source|Tài liệu)[^)]*\)", re.IGNORECASE)
+_QUESTION_WORD_RE = re.compile(
+    r"\b(?:khi nào|mấy giờ|bao nhiêu|giá gói|gói nào|mã lỗi|lỗi\s+[ev]\d+|"
+    r"làm sao|hướng dẫn|hoàn tiền|trừ tiền|hủy gia hạn|chính sách|khuyến mãi|"
+    r"phụ đề|thuyết minh|bao lâu|thời lượng|tập mấy|tập tiếp theo|tập sau|"
+    r"phim gì|chiếu ở đâu|kênh nào|mấy tập)\b"
+)
+_VIEWER_REPLY_INTENTS = {
+    "schedule_lookup",
+    "schedule_question",
+    "film_information",
+    "film_runtime",
+    "film_info",
+    "film_facts",
+    "pricing",
+    "pricing_inquiry",
+    "promo_inquiry",
+    "qa_inquiry",
+    "technical_support",
+    "playback_issue",
+    "promotion",
+    "policy_inquiry",
+    "clarification",
+    "film_feedback_stats",
+    "film_trends",
+    "content_request",
+    "general_inquiry",
+}
+
+
+def _resolve_film_video_url(film_id: str, configured: dict[str, Any] | None = None) -> str | None:
+    videos = configured if configured is not None else json.loads(os.getenv("SYNAPSE_FILM_VIDEOS") or "{}")
+    if film_id in videos and videos[film_id]:
+        return str(videos[film_id])
+    fid_lower = film_id.strip().lower()
+    if fid_lower and (_PUBLIC_MEDIA_DIR / f"{fid_lower}.mp4").is_file():
+        return f"/media/{fid_lower}.mp4"
+    return None
+
+
+def _sanitize_viewer_reply(raw: str) -> str:
+    cleaned = _INTERNAL_CITATION_TAG_RE.sub("", raw or "")
+    cleaned = _INTERNAL_SOURCE_PAREN_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def _decide_public_film_reply(
+    *,
+    text: str,
+    result: dict[str, Any],
+    is_spoiler: bool,
+) -> dict[str, Any]:
+    """Selectively publish a clean Synapse AI reply below public film comments per rules."""
+    if is_spoiler:
+        return {"status": "skipped", "reply_text": "", "rag_sources": [], "needs_private_support": False}
+
+    action = str(result.get("action") or "")
+    intent = str(result.get("intent") or "")
+    confidence = float(result.get("confidence") or 0.0)
+    guardrail_passed = bool(result.get("guardrail_passed", False))
+    escalation_reason = str(result.get("escalation_reason") or "")
+    raw_reply = str(result.get("reply_text") or result.get("answer") or "")
+    rag_sources = list(result.get("rag_sources") or result.get("citations") or [])
+    lower_q = text.lower().strip()
+    has_question_signal = ("?" in text) or bool(_QUESTION_WORD_RE.search(lower_q))
+
+    if intent in {
+        "feedback_positive",
+        "feedback_negative",
+        "feedback_neutral",
+        "feedback_review",
+        "film_review",
+        "praise",
+        "spam",
+        "off_topic",
+        "irrelevant",
+        "other",
+    }:
+        return {"status": "skipped", "reply_text": "", "rag_sources": rag_sources, "needs_private_support": False}
+
+    if intent == "general_inquiry" and not has_question_signal:
+        return {"status": "skipped", "reply_text": "", "rag_sources": rag_sources, "needs_private_support": False}
+
+    if action == "ignore":
+        return {"status": "skipped", "reply_text": "", "rag_sources": rag_sources, "needs_private_support": False}
+
+    if action == "escalate":
+        if (
+            intent
+            in {
+                "payment_complaint",
+                "refund_request",
+                "refund_review",
+                "complaint_review",
+                "billing",
+                "security",
+                "security_escalation",
+                "privacy",
+                "account_issue",
+            }
+            or any(tok in escalation_reason.lower() for tok in ("refund", "payment", "security", "privacy", "policy"))
+        ):
+            return {
+                "status": "handoff",
+                "reply_text": "Trường hợp liên quan tài khoản hoặc giao dịch cần kiểm tra riêng — bạn vui lòng nhắn qua mục Chat riêng với hỗ trợ nhé.",
+                "rag_sources": rag_sources,
+                "needs_private_support": True,
+            }
+        if escalation_reason in {"no_valid_source", "abstain_no_valid_source"} and (
+            "schedule" in intent or any(w in lower_q for w in ("lịch", "tập", "khi nào", "mấy giờ", "phần 2"))
+        ):
+            return {
+                "status": "published",
+                "reply_text": "Hiện hệ thống chưa có lịch phát sóng chính thức được xác nhận cho nội dung này.",
+                "rag_sources": rag_sources,
+                "needs_private_support": False,
+            }
+        if has_question_signal and intent in {"legal", "legal_escalation", "out_of_scope_ranking", "out_of_scope_inquiry"}:
+            return {
+                "status": "handoff",
+                "reply_text": "Câu hỏi này cần nhân viên kiểm tra trực tiếp — bạn hãy mở mục Chat riêng với hỗ trợ để được phản hồi chi tiết.",
+                "rag_sources": rag_sources,
+                "needs_private_support": True,
+            }
+        return {"status": "skipped", "reply_text": "", "rag_sources": rag_sources, "needs_private_support": False}
+
+    if (
+        action == "reply"
+        and guardrail_passed
+        and (confidence >= 0.85 or intent == "clarification")
+        and (intent in _VIEWER_REPLY_INTENTS or has_question_signal)
+    ):
+        clean_text = _sanitize_viewer_reply(raw_reply)
+        if clean_text and not clean_text.lower().startswith("rất vui bạn thích"):
+            return {
+                "status": "published",
+                "reply_text": clean_text,
+                "rag_sources": rag_sources,
+                "needs_private_support": False,
+            }
+
+    return {"status": "skipped", "reply_text": "", "rag_sources": rag_sources, "needs_private_support": False}
+
+
 @app.get("/api/films")
-async def public_films() -> list[dict[str, Any]]:
+async def public_films(request: Request) -> list[dict[str, Any]]:
+    videos = json.loads(os.getenv("SYNAPSE_FILM_VIDEOS") or "{}")
+    user = getattr(request.state, "user", None)
     async with get_db() as db:
         rows = await (await db.execute("""
             SELECT film_id, title, genre, synopsis, runtime_minutes
             FROM kb_films WHERE title != '' ORDER BY title, film_id
         """)).fetchall()
+        watch_map: dict[str, dict[str, Any]] = {}
+        if user:
+            wrows = await (
+                await db.execute(
+                    "SELECT film_id, saved, position_seconds, duration_seconds FROM viewer_watch_state WHERE user_id = ?",
+                    (user["id"],),
+                )
+            ).fetchall()
+            watch_map = {str(r["film_id"]): dict(r) for r in wrows}
+    out = []
+    for row in rows:
+        item = dict(row)
+        fid = str(item["film_id"])
+        item["video_url"] = _resolve_film_video_url(fid, videos)
+        ws = watch_map.get(fid)
+        item["saved"] = bool(ws["saved"]) if ws else False
+        item["position_seconds"] = float(ws["position_seconds"]) if ws else 0.0
+        out.append(item)
+    return out
+
+
+@app.get("/api/films/{film_id}")
+async def public_film_detail(film_id: str, request: Request) -> dict[str, Any]:
+    fid = film_id.strip().upper()
     videos = json.loads(os.getenv("SYNAPSE_FILM_VIDEOS") or "{}")
-    return [{**dict(row), "video_url": videos.get(row["film_id"])} for row in rows]
+    user = getattr(request.state, "user", None)
+    async with get_db() as db:
+        film_row = await (
+            await db.execute(
+                """
+                SELECT film_id, title, content_type, genre, subgenre, language,
+                       origin_country, age_rating, release_at, runtime_minutes,
+                       synopsis, access_tier, status
+                FROM kb_films WHERE upper(film_id) = ?
+                """,
+                (fid,),
+            )
+        ).fetchone()
+        if film_row is None:
+            raise HTTPException(404, detail="Film not found")
+        ep_rows = await (
+            await db.execute(
+                """
+                SELECT episode_id, season, episode_number, episode_title,
+                       runtime_minutes, available_from, is_finale
+                FROM kb_episodes
+                WHERE upper(film_id) = ?
+                ORDER BY CAST(COALESCE(NULLIF(trim(season), ''), '1') AS INTEGER),
+                         CAST(COALESCE(NULLIF(trim(episode_number), ''), '0') AS INTEGER),
+                         episode_id
+                """,
+                (fid,),
+            )
+        ).fetchall()
+        sch_rows = await (
+            await db.execute(
+                """
+                SELECT s.schedule_id, s.episode_id, e.episode_number, s.scheduled_release_at,
+                       s.channel, s.announced_at, s.valid_from, s.valid_to, s.note
+                FROM kb_schedule_history s
+                LEFT JOIN kb_episodes e ON s.episode_id = e.episode_id
+                WHERE upper(s.film_id) = ?
+                ORDER BY s.scheduled_release_at ASC, s.valid_from DESC
+                LIMIT 25
+                """,
+                (fid,),
+            )
+        ).fetchall()
+        watch_row = None
+        if user:
+            watch_row = await (
+                await db.execute(
+                    "SELECT saved, position_seconds, duration_seconds, updated_at FROM viewer_watch_state WHERE user_id = ? AND film_id = ?",
+                    (user["id"], fid),
+                )
+            ).fetchone()
+    payload = dict(film_row)
+    payload["video_url"] = _resolve_film_video_url(fid, videos)
+    payload["episodes"] = [dict(r) for r in ep_rows]
+    payload["schedules"] = [dict(r) for r in sch_rows]
+    payload["watch_state"] = (
+        {
+            "saved": bool(watch_row["saved"]),
+            "position_seconds": float(watch_row["position_seconds"] or 0.0),
+            "duration_seconds": float(watch_row["duration_seconds"] or 0.0),
+            "updated_at": watch_row["updated_at"],
+        }
+        if watch_row
+        else {"saved": False, "position_seconds": 0.0, "duration_seconds": 0.0, "updated_at": None}
+    )
+    return payload
+
+
+class WatchStateUpdate(BaseModel):
+    saved: bool | None = None
+    position_seconds: float | None = Field(default=None, ge=0.0)
+    duration_seconds: float | None = Field(default=None, ge=0.0)
+
+
+@app.put("/api/films/{film_id}/watch-state")
+async def update_film_watch_state(film_id: str, body: WatchStateUpdate, request: Request) -> dict[str, Any]:
+    fid = film_id.strip().upper()
+    user = request.state.user
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        film = await (await db.execute("SELECT 1 FROM kb_films WHERE upper(film_id) = ?", (fid,))).fetchone()
+        if film is None:
+            raise HTTPException(404, detail="Film not found")
+        cur = await (
+            await db.execute(
+                "SELECT saved, position_seconds, duration_seconds FROM viewer_watch_state WHERE user_id = ? AND film_id = ?",
+                (user["id"], fid),
+            )
+        ).fetchone()
+        new_saved = int(body.saved) if body.saved is not None else (int(cur["saved"]) if cur else 0)
+        new_pos = float(body.position_seconds) if body.position_seconds is not None else (float(cur["position_seconds"]) if cur else 0.0)
+        new_dur = float(body.duration_seconds) if body.duration_seconds is not None else (float(cur["duration_seconds"]) if cur else 0.0)
+        await db.execute(
+            """
+            INSERT INTO viewer_watch_state (user_id, film_id, saved, position_seconds, duration_seconds, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, film_id) DO UPDATE SET
+                saved = excluded.saved,
+                position_seconds = excluded.position_seconds,
+                duration_seconds = excluded.duration_seconds,
+                updated_at = excluded.updated_at
+            """,
+            (user["id"], fid, new_saved, new_pos, new_dur, now_iso),
+        )
+        await db.commit()
+    return {
+        "film_id": fid,
+        "saved": bool(new_saved),
+        "position_seconds": new_pos,
+        "duration_seconds": new_dur,
+        "updated_at": now_iso,
+    }
 
 
 class FilmComment(BaseModel):
     text: str = Field(min_length=1, max_length=500)
     request_id: UUID
     parent_id: str | None = None
+    is_spoiler: bool = False
 
 
 class FilmCommentEdit(BaseModel):
     text: str = Field(min_length=1, max_length=500)
+    is_spoiler: bool | None = None
 
 
 class AbsaReprocessRequest(BaseModel):
@@ -1212,11 +1773,31 @@ class AbsaReprocessRequest(BaseModel):
     allow_llm: bool | None = None
 
 
+class AbsaOpinionInput(BaseModel):
+    aspect: str
+    sentiment: str
+    evidence: str
+    start: int | None = None
+    end: int | None = None
+
+
+class AbsaCorrectionRequest(BaseModel):
+    status: Literal["labeled", "uncertain"] = "labeled"
+    intents: list[str] = Field(default_factory=list)
+    opinions: list[AbsaOpinionInput] = Field(default_factory=list)
+
+
+class ResolveReportRequest(BaseModel):
+    action: Literal["mark_spoiler", "remove", "dismiss"]
+    reason: str = Field(default="", max_length=240)
+
+
 async def require_public_comment(db, film_id: str, comment_id: str):
     row = await (await db.execute("""
         SELECT m.message_id FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
         WHERE m.message_id = ? AND m.channel = 'film_community'
           AND m.conversation_id = 'community:' || ? || ':' || u.id
+          AND COALESCE(m.moderation_status, 'visible') != 'removed'
     """, (comment_id, film_id))).fetchone()
     if row is None:
         raise HTTPException(404, detail="Comment not found")
@@ -1231,26 +1812,254 @@ async def report_film_comment(film_id: str, comment_id: str, body: FilmReport, r
     async with get_db() as db:
         await require_public_comment(db, film_id, comment_id)
         await db.execute("""
-            INSERT INTO film_comment_reports VALUES (?, ?, ?, ?)
+            INSERT INTO film_comment_reports (message_id, reporter_id, reason, created_at)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(message_id, reporter_id) DO NOTHING
         """, (comment_id, request.state.user["id"], body.reason, utc_now_iso()))
         await db.commit()
     return {"status": "received"}
 
 
-@app.get("/api/films/{film_id}/comments")
-async def film_comments(film_id: str) -> list[dict[str, Any]]:
+@app.get("/api/moderation/reports")
+async def list_moderation_reports(
+    request: Request,
+    status: Literal["pending", "resolved", "dismissed", "all"] = Query(default="pending"),
+) -> dict[str, Any]:
+    user = request.state.user
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator access required")
+    where_clause = "" if status == "all" else "WHERE r.status = ?"
+    params: tuple[Any, ...] = () if status == "all" else (status,)
     async with get_db() as db:
-        rows = await (await db.execute("""
-            SELECT m.message_id AS id, m.raw_text AS text, u.username AS author,
+        rows = await (
+            await db.execute(
+                f"""
+                SELECT
+                    m.message_id,
+                    m.raw_text,
+                    m.created_at AS comment_created_at,
+                    COALESCE(m.is_spoiler, 0) AS is_spoiler,
+                    COALESCE(m.moderation_status, 'visible') AS moderation_status,
+                    m.moderation_reason,
+                    m.moderated_by,
+                    m.moderated_at,
+                    COALESCE(json_extract(m.metadata_json, '$.film_id'), '') AS film_id,
+                    COALESCE(f.title, '') AS film_title,
+                    u.username AS author,
+                    COUNT(*) AS report_count,
+                    GROUP_CONCAT(r.reason, ',') AS reasons_csv,
+                    MAX(r.created_at) AS latest_reported_at,
+                    MAX(r.status) AS report_status,
+                    MAX(r.resolution) AS resolution,
+                    MAX(r.reviewed_by) AS reviewed_by,
+                    MAX(r.reviewed_at) AS reviewed_at
+                FROM film_comment_reports r
+                JOIN messages m ON m.message_id = r.message_id
+                LEFT JOIN users u ON m.user_id = 'WEB_' || u.id
+                LEFT JOIN kb_films f ON upper(f.film_id) = upper(COALESCE(json_extract(m.metadata_json, '$.film_id'), ''))
+                {where_clause}
+                GROUP BY m.message_id
+                ORDER BY latest_reported_at DESC
+                LIMIT 100
+                """,
+                params,
+            )
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        reasons_raw = str(item.pop("reasons_csv", "") or "")
+        item["reasons"] = sorted({tok.strip() for tok in reasons_raw.split(",") if tok.strip()})
+        item["is_spoiler"] = bool(item.get("is_spoiler"))
+        items.append(item)
+    return {"items": items, "total": len(items)}
+
+
+@app.post("/api/moderation/reports/{comment_id}/resolve")
+async def resolve_moderation_report(comment_id: str, body: ResolveReportRequest, request: Request) -> dict[str, Any]:
+    user = request.state.user
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator access required")
+    now_iso = utc_now_iso()
+    actor = str(user.get("username") or "operator")
+    async with get_db() as db:
+        msg = await (
+            await db.execute(
+                "SELECT message_id, content_version FROM messages WHERE message_id = ?",
+                (comment_id,),
+            )
+        ).fetchone()
+        if msg is None:
+            raise HTTPException(404, detail="Comment not found")
+        if body.action == "mark_spoiler":
+            await db.execute(
+                """
+                UPDATE messages
+                SET is_spoiler = 1, moderation_status = 'hidden_spoiler',
+                    moderation_reason = ?, moderated_by = ?, moderated_at = ?, updated_at = ?
+                WHERE message_id = ?
+                """,
+                (body.reason or "spoiler_marked", actor, now_iso, now_iso, comment_id),
+            )
+            await db.execute(
+                "UPDATE comment_public_replies SET status = 'hidden', updated_at = ? WHERE message_id = ?",
+                (now_iso, comment_id),
+            )
+            report_status = "resolved"
+        elif body.action == "remove":
+            new_ver = int(msg["content_version"] or 1) + 1
+            await db.execute(
+                """
+                UPDATE messages
+                SET moderation_status = 'removed', moderation_reason = ?,
+                    moderated_by = ?, moderated_at = ?, content_version = ?, updated_at = ?
+                WHERE message_id = ?
+                """,
+                (body.reason or "policy_violation", actor, now_iso, new_ver, now_iso, comment_id),
+            )
+            await db.execute(
+                "UPDATE comment_public_replies SET status = 'hidden', updated_at = ? WHERE message_id = ?",
+                (now_iso, comment_id),
+            )
+            await db.execute(
+                """
+                UPDATE comment_sentiment_analyses
+                SET status = 'skipped', routing = 'moderated_removed', content_version = ?, updated_at = ?
+                WHERE message_id = ?
+                """,
+                (new_ver, now_iso, comment_id),
+            )
+            report_status = "resolved"
+        else:
+            report_status = "dismissed"
+
+        await db.execute(
+            """
+            UPDATE film_comment_reports
+            SET status = ?, resolution = ?, reviewed_by = ?, reviewed_at = ?
+            WHERE message_id = ?
+            """,
+            (report_status, body.action, actor, now_iso, comment_id),
+        )
+        await db.commit()
+
+    payload = {
+        "message_id": comment_id,
+        "action": body.action,
+        "status": report_status,
+        "reviewed_by": actor,
+        "reviewed_at": now_iso,
+    }
+    await manager.broadcast({"type": "moderation_updated", "data": payload})
+    return payload
+
+
+@app.get("/api/films/{film_id}/comments")
+async def film_comments(
+    film_id: str,
+    response: Response,
+    before_rowid: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> list[dict[str, Any]]:
+    params: list[Any] = [film_id]
+    before_sql = ""
+    if before_rowid is not None:
+        before_sql = "AND m.rowid < ?"
+        params.append(before_rowid)
+    params.append(limit + 1)
+    async with get_db() as db:
+        rows = await (await db.execute(f"""
+            SELECT m.rowid AS row_seq,
+                   m.message_id AS id,
+                   m.raw_text AS text,
+                   u.username AS author,
                    u.id AS author_id,
                    json_extract(m.metadata_json, '$.community_parent_id') AS parent_id,
-                   m.content_version AS content_version
-            FROM messages m JOIN users u ON m.user_id = 'WEB_' || u.id
-            WHERE m.channel = 'film_community' AND m.conversation_id = 'community:' || ? || ':' || u.id
-            ORDER BY m.rowid DESC LIMIT 100
-        """, (film_id,))).fetchall()
-    return [dict(row) for row in reversed(rows)]
+                   m.content_version AS content_version,
+                   m.created_at AS created_at,
+                   COALESCE(m.is_spoiler, 0) AS is_spoiler,
+                   COALESCE(m.moderation_status, 'visible') AS moderation_status,
+                   CASE
+                       WHEN COALESCE(m.moderation_status, 'visible') = 'visible'
+                            AND COALESCE(m.is_spoiler, 0) = 0
+                            AND r.status IN ('published', 'handoff')
+                       THEN r.reply_text
+                       ELSE NULL
+                   END AS reply,
+                   COALESCE(r.status, 'skipped') AS public_ai_status,
+                   COALESCE(r.needs_private_support, 0) AS needs_private_support
+            FROM messages m
+            JOIN users u ON m.user_id = 'WEB_' || u.id
+            LEFT JOIN comment_public_replies r ON r.message_id = m.message_id
+            WHERE m.channel = 'film_community'
+              AND m.conversation_id = 'community:' || ? || ':' || u.id
+              AND COALESCE(m.moderation_status, 'visible') != 'removed'
+              {before_sql}
+            ORDER BY m.rowid DESC LIMIT ?
+        """, tuple(params))).fetchall()
+    has_more = len(rows) > limit
+    trimmed = list(reversed(rows[:limit]))
+    if trimmed:
+        response.headers["X-Oldest-Rowid"] = str(trimmed[0]["row_seq"])
+    response.headers["X-Has-More"] = "true" if has_more else "false"
+    out = []
+    for r in trimmed:
+        item = dict(r)
+        item["is_spoiler"] = bool(item.get("is_spoiler"))
+        item["needs_private_support"] = bool(item.get("needs_private_support"))
+        out.append(item)
+    return out
+
+
+async def _evaluate_and_save_public_reply(
+    *,
+    message_id: str,
+    film_id: str,
+    content_version: int,
+    text: str,
+    is_spoiler: bool,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    decision = _decide_public_film_reply(text=text, result=result, is_spoiler=is_spoiler)
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT content_version, COALESCE(moderation_status, 'visible') AS moderation_status FROM messages WHERE message_id = ?",
+                (message_id,),
+            )
+        ).fetchone()
+        if row is not None and row["moderation_status"] == "visible" and int(row["content_version"] or 1) == int(content_version):
+            await db.execute(
+                """
+                INSERT INTO comment_public_replies (
+                    message_id, film_id, content_version, status, reply_text,
+                    rag_sources_json, needs_private_support, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    film_id = excluded.film_id,
+                    content_version = excluded.content_version,
+                    status = excluded.status,
+                    reply_text = excluded.reply_text,
+                    rag_sources_json = excluded.rag_sources_json,
+                    needs_private_support = excluded.needs_private_support,
+                    updated_at = excluded.updated_at
+                WHERE excluded.content_version >= comment_public_replies.content_version
+                """,
+                (
+                    message_id,
+                    film_id,
+                    int(content_version),
+                    decision["status"],
+                    decision["reply_text"],
+                    json.dumps(decision["rag_sources"], ensure_ascii=False),
+                    int(bool(decision["needs_private_support"])),
+                    now_iso,
+                ),
+            )
+            await db.commit()
+    return decision
 
 
 @app.patch("/api/films/{film_id}/comments/{comment_id}")
@@ -1262,15 +2071,19 @@ async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit
     now_iso = utc_now_iso()
     async with get_db() as db:
         row = await (await db.execute("""
-            SELECT m.message_id, m.user_id, m.content_version, m.created_at,
+            SELECT m.message_id, m.user_id, m.content_version, m.created_at, m.conversation_id,
+                   COALESCE(m.is_spoiler, 0) AS is_spoiler,
+                   COALESCE(m.moderation_status, 'visible') AS moderation_status,
                    json_extract(m.metadata_json, '$.community_parent_id') AS parent_id
             FROM messages m
             WHERE m.message_id = ? AND m.channel = 'film_community'
               AND m.conversation_id = 'community:' || ? || ':' || ?
+              AND COALESCE(m.moderation_status, 'visible') != 'removed'
         """, (comment_id, film_id, user["id"]))).fetchone()
         if row is None:
             raise HTTPException(404, detail="Comment not found or not owned by user")
         new_version = int(row["content_version"] or 1) + 1
+        new_spoiler = bool(body.is_spoiler) if body.is_spoiler is not None else bool(row["is_spoiler"])
         parent_id = row["parent_id"]
         parent_text = ""
         if parent_id:
@@ -1278,23 +2091,146 @@ async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit
             if p_row:
                 parent_text = str(p_row["raw_text"] or "")
         await db.execute(
-            "UPDATE messages SET raw_text = ?, content_version = ?, updated_at = ? WHERE message_id = ?",
-            (cleaned, new_version, now_iso, comment_id),
+            "UPDATE messages SET raw_text = ?, is_spoiler = ?, content_version = ?, updated_at = ? WHERE message_id = ?",
+            (cleaned, int(new_spoiler), new_version, now_iso, comment_id),
         )
+        if _absa_shadow_allows(film_id):
+            await upsert_comment_sentiment_analysis(
+                db,
+                message_id=comment_id,
+                source="film_community",
+                film_id=film_id,
+                content_version=new_version,
+                analysis_version="pending",
+                parent_id=parent_id,
+                parent_text=parent_text,
+                status="pending",
+                routing="queued",
+                intents=[],
+                opinions=[],
+                has_film_praise=False,
+                has_overall_praise=False,
+                has_playback_issue=False,
+                confidence=0.0,
+                latency_ms=0,
+                created_at=str(row["created_at"] or now_iso),
+                updated_at=now_iso,
+            )
+            await enqueue_absa_job(
+                db,
+                message_id=comment_id,
+                source="film_community",
+                film_id=film_id,
+                text=cleaned,
+                parent_id=parent_id,
+                parent_text=parent_text,
+                content_version=new_version,
+                created_at=str(row["created_at"] or now_iso),
+            )
         await db.commit()
 
-    if _absa_shadow_allows(film_id):
-        _schedule_public_absa_job(
+    # Re-evaluate public AI reply for edited text cleanly without failing the edit on AI outage
+    reply_decision = {"status": "skipped", "reply_text": "", "needs_private_support": False}
+    try:
+        envelope = {
+            "type": "event",
+            "run_id": f"edit_{comment_id}_{new_version}",
+            "event_id": f"EVT_{comment_id}_{new_version}",
+            "business_event_id": comment_id,
+            "event_time": now_iso,
+            "payload": {
+                "message_id": comment_id,
+                "conversation_id": str(row["conversation_id"]),
+                "social_user_id": str(row["user_id"]),
+                "platform": "film_community",
+                "film_id": film_id.upper(),
+                "parent_message_id": parent_id,
+                "pipeline_stage": "ANALYZED_ONLY",
+                "content": cleaned,
+                "created_at": now_iso,
+            },
+        }
+        ai_res = await asyncio.to_thread(_get_fallback_engine().process_envelope, envelope)
+        reply_decision = await _evaluate_and_save_public_reply(
             message_id=comment_id,
-            source="film_community",
             film_id=film_id,
-            text=cleaned,
-            parent_id=parent_id,
-            parent_text=parent_text,
             content_version=new_version,
-            created_at=str(row["created_at"] or now_iso),
+            text=cleaned,
+            is_spoiler=new_spoiler,
+            result=ai_res,
         )
-    return {"id": comment_id, "text": cleaned, "content_version": new_version}
+    except Exception:
+        LOG.warning("Public reply re-evaluation failed on edit for %s", comment_id, exc_info=True)
+
+    if _absa_shadow_allows(film_id):
+        _wake_absa_worker()
+    return {
+        "id": comment_id,
+        "text": cleaned,
+        "is_spoiler": new_spoiler,
+        "content_version": new_version,
+        "reply_text": reply_decision["reply_text"] if reply_decision["status"] in {"published", "handoff"} else None,
+        "public_ai_status": reply_decision["status"],
+        "needs_private_support": reply_decision["needs_private_support"],
+    }
+
+
+@app.delete("/api/films/{film_id}/comments/{comment_id}")
+async def delete_film_comment(film_id: str, comment_id: str, request: Request) -> dict[str, Any]:
+    user = request.state.user
+    is_op = user.get("role") in {"operator", "admin"}
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                """
+                SELECT m.message_id, m.user_id, m.content_version
+                FROM messages m
+                JOIN users u ON m.user_id = 'WEB_' || u.id
+                WHERE m.message_id = ? AND m.channel = 'film_community'
+                  AND m.conversation_id = 'community:' || ? || ':' || u.id
+                  AND COALESCE(m.moderation_status, 'visible') != 'removed'
+                """,
+                (comment_id, film_id),
+            )
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Comment not found")
+        if str(row["user_id"]) != f"WEB_{user['id']}" and not is_op:
+            raise HTTPException(403, detail="Not permitted to delete this comment")
+        new_ver = int(row["content_version"] or 1) + 1
+        reason = "operator_removed" if is_op and str(row["user_id"]) != f"WEB_{user['id']}" else "author_deleted"
+        await db.execute(
+            """
+            UPDATE messages
+            SET moderation_status = 'removed', moderation_reason = ?,
+                moderated_by = ?, moderated_at = ?, content_version = ?, updated_at = ?
+            WHERE message_id = ?
+            """,
+            (reason, str(user.get("username") or ""), now_iso, new_ver, now_iso, comment_id),
+        )
+        await db.execute(
+            "UPDATE comment_public_replies SET status = 'hidden', updated_at = ? WHERE message_id = ?",
+            (now_iso, comment_id),
+        )
+        await db.execute(
+            """
+            UPDATE comment_sentiment_analyses
+            SET status = 'skipped', routing = 'deleted', content_version = ?, updated_at = ?
+            WHERE message_id = ?
+            """,
+            (new_ver, now_iso, comment_id),
+        )
+        await db.execute(
+            """
+            UPDATE film_comment_reports
+            SET status = 'resolved', resolution = 'removed', reviewed_by = ?, reviewed_at = ?
+            WHERE message_id = ? AND status = 'pending'
+            """,
+            (str(user.get("username") or ""), now_iso, comment_id),
+        )
+        await db.commit()
+    return {"id": comment_id, "status": "removed"}
 
 
 @app.get("/api/films/{film_id}/support")
@@ -1302,12 +2238,34 @@ async def film_support(film_id: str, request: Request) -> list[dict[str, Any]]:
     conversation = f"web:{request.state.user['id']}:{film_id}"
     async with get_db() as db:
         rows = await (await db.execute("""
-            SELECT m.message_id AS id, m.raw_text AS text, a.reply_text AS reply
-            FROM messages m JOIN ai_results a ON a.message_id = m.message_id
+            SELECT m.message_id AS id,
+                   m.raw_text AS text,
+                   a.reply_text AS reply,
+                   e.status AS escalation_status,
+                   e.human_reply,
+                   e.reviewed_by,
+                   e.reviewed_at
+            FROM messages m
+            JOIN ai_results a ON a.message_id = m.message_id
+            LEFT JOIN escalations e ON e.message_id = m.message_id
             WHERE m.conversation_id = ? AND m.raw_text != ''
             ORDER BY a.id DESC LIMIT 100
         """, (conversation,))).fetchall()
-    return [{**dict(row), "reply": row["reply"] or "Đã ghi nhận bình luận."} for row in reversed(rows)]
+    out = []
+    for row in reversed(rows):
+        d = dict(row)
+        esc_status = d.get("escalation_status")
+        has_human = esc_status in {"approved", "edited_sent"} and bool((d.get("human_reply") or "").strip())
+        out.append({
+            "id": d["id"],
+            "text": d["text"],
+            "reply": _sanitize_viewer_reply(d.get("reply") or "") or "Đã ghi nhận bình luận.",
+            "escalation_status": esc_status,
+            "human_reply": _sanitize_viewer_reply(d["human_reply"]) if has_human else None,
+            "reviewed_by": d.get("reviewed_by") if has_human else None,
+            "reviewed_at": d.get("reviewed_at") if has_human else None,
+        })
+    return out
 
 
 @app.post("/api/films/{film_id}/comments")
@@ -1333,13 +2291,64 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
         raise HTTPException(422, detail="Comment must contain text")
     user = request.state.user
     conversation = f"community:{film_id}:{user['id']}" if public else f"web:{user['id']}:{film_id}"
-    result = await run_demo_query(DemoQueryRequest(
-        question=body.text, film_id=film_id, question_time=utc_now_iso(),
-        conversation_id=conversation, platform="film_community" if public else "film_support",
-    ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id)
+    try:
+        result = await run_demo_query(DemoQueryRequest(
+            question=body.text, film_id=film_id, question_time=utc_now_iso(),
+            conversation_id=conversation, platform="film_community" if public else "film_support",
+        ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id)
+    except Exception:
+        LOG.warning("Engine failure during save_film_turn, falling back to direct comment persistence", exc_info=True)
+        conv_key = f"{conversation}:{body.request_id}"
+        msg_id = f"WEB_{hashlib.sha256(conv_key.encode()).hexdigest()[:32]}"
+        now_iso = utc_now_iso()
+        saved = await ingest_event(
+            MockEventPayload(
+                message_id=msg_id,
+                conversation_id=conversation,
+                user_id=f"WEB_{user['id']}",
+                channel="film_community" if public else "film_support",
+                text=body.text.strip(),
+                timestamp=now_iso,
+                action="ignore" if public else "escalate",
+                intent="general_inquiry",
+                sentiment="neutral",
+                confidence=0.0,
+                reply_text="",
+                rag_sources=[],
+                guardrail_passed=True,
+                latency_ms=0,
+                escalation_reason=None if public else "engine_unavailable",
+                metadata={"film_id": film_id.upper(), "community_parent_id": body.parent_id, "created_at": now_iso},
+            ),
+            infer_delivery=False,
+        )
+        assert saved is not None
+        result = saved
+
     if public:
+        msg_id = result["message_id"]
+        if body.is_spoiler:
+            async with get_db() as db:
+                await db.execute("UPDATE messages SET is_spoiler = 1 WHERE message_id = ?", (msg_id,))
+                await db.commit()
+
+        async with get_db() as db:
+            msg_row = await (
+                await db.execute("SELECT content_version, created_at FROM messages WHERE message_id = ?", (msg_id,))
+            ).fetchone()
+            c_ver = int(msg_row["content_version"] or 1) if msg_row else 1
+            m_created = str(msg_row["created_at"] or utc_now_iso()) if msg_row else utc_now_iso()
+
+        reply_decision = await _evaluate_and_save_public_reply(
+            message_id=msg_id,
+            film_id=film_id,
+            content_version=c_ver,
+            text=body.text.strip(),
+            is_spoiler=body.is_spoiler,
+            result=result,
+        )
+
         if _absa_shadow_allows(film_id):
-            msg_id = result["message_id"]
             async with get_db() as db:
                 existing = await (
                     await db.execute(
@@ -1347,11 +2356,6 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
                         (msg_id,),
                     )
                 ).fetchone()
-                msg_row = await (
-                    await db.execute("SELECT content_version, created_at FROM messages WHERE message_id = ?", (msg_id,))
-                ).fetchone()
-                c_ver = int(msg_row["content_version"] or 1) if msg_row else 1
-                m_created = str(msg_row["created_at"] or utc_now_iso()) if msg_row else utc_now_iso()
                 parent_text = ""
                 if body.parent_id:
                     p_row = await (
@@ -1382,20 +2386,31 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
                         created_at=m_created,
                         updated_at=m_created,
                     )
+                if should_schedule:
+                    await enqueue_absa_job(
+                        db,
+                        message_id=msg_id,
+                        source="film_community",
+                        film_id=film_id,
+                        text=body.text.strip(),
+                        parent_id=body.parent_id,
+                        parent_text=parent_text,
+                        content_version=c_ver,
+                        created_at=m_created,
+                    )
+                if existing is None or should_schedule:
                     await db.commit()
             if should_schedule:
-                _schedule_public_absa_job(
-                    message_id=msg_id,
-                    source="film_community",
-                    film_id=film_id,
-                    text=body.text.strip(),
-                    parent_id=body.parent_id,
-                    parent_text=parent_text,
-                    content_version=c_ver,
-                    created_at=m_created,
-                )
-        return {"id": result["message_id"], "author": user["username"]}
-    return {"id": result["message_id"], "reply_text": result["reply_text"] or "Đã ghi nhận bình luận."}
+                _wake_absa_worker()
+        return {
+            "id": msg_id,
+            "author": user["username"],
+            "is_spoiler": bool(body.is_spoiler),
+            "reply_text": reply_decision["reply_text"] if reply_decision["status"] in {"published", "handoff"} else None,
+            "public_ai_status": reply_decision["status"],
+            "needs_private_support": reply_decision["needs_private_support"],
+        }
+    return {"id": result["message_id"], "reply_text": _sanitize_viewer_reply(result["reply_text"] or "") or "Đã ghi nhận bình luận."}
 
 
 @app.get("/api/films/{film_id}/absa")
@@ -1468,21 +2483,203 @@ async def reprocess_absa_comments(
             ).fetchall()
             parent_map = {str(pr["message_id"]): str(pr["raw_text"] or "") for pr in p_rows}
 
-    processed = 0
-    for r in rows:
-        await _run_public_absa_job(
-            message_id=str(r["message_id"]),
-            source="film_community",
-            film_id=str(r["film_id"] or "") or None,
-            text=str(r["raw_text"]),
-            parent_id=r["parent_id"],
-            parent_text=parent_map.get(str(r["parent_id"]), "") if r["parent_id"] else "",
-            content_version=int(r["content_version"] or 1),
-            created_at=str(r["created_at"]),
-            allow_llm=body.allow_llm,
-        )
-        processed += 1
+        for r in rows:
+            await enqueue_absa_job(
+                db,
+                message_id=str(r["message_id"]),
+                source="film_community",
+                film_id=str(r["film_id"] or "") or None,
+                text=str(r["raw_text"]),
+                parent_id=r["parent_id"],
+                parent_text=parent_map.get(str(r["parent_id"]), "") if r["parent_id"] else "",
+                content_version=int(r["content_version"] or 1),
+                created_at=str(r["created_at"]),
+                allow_llm=body.allow_llm,
+            )
+        await db.commit()
+
+    processed = len(rows)
+    if processed:
+        await flush_sentiment_jobs()
     return {"processed": processed, "film_id": target_film}
+
+
+@app.get("/api/analytics/absa/review-queue")
+async def get_absa_review_queue(
+    include_reviewed: bool = False,
+    film_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List escalated, uncertain, or low-confidence ABSA items for human review & active learning."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    target_film = film_id.strip().upper() if film_id else None
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT s.message_id, s.source, s.film_id, s.content_version, s.analysis_version,
+                       s.status, s.routing, s.intents_json, s.opinions_json, s.confidence,
+                       s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
+                       s.created_at, s.updated_at, m.raw_text AS text
+                FROM comment_sentiment_analyses s
+                JOIN messages m ON m.message_id = s.message_id
+                WHERE s.source NOT IN ('film_support', 'human_support_reply')
+                  AND s.status != 'skipped'
+                  AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
+                  AND (? = 1 OR s.human_verified = 0)
+                  AND (
+                      s.human_verified = 1
+                      OR s.status IN ('uncertain', 'pending')
+                      OR s.routing IN ('escalated_selective', 'escalated_routellm', 'local_after_llm_fallback')
+                      OR s.confidence < 0.72
+                  )
+                ORDER BY s.human_verified ASC,
+                         CASE WHEN s.status = 'uncertain' THEN 0 ELSE 1 END,
+                         s.confidence ASC,
+                         s.updated_at DESC
+                LIMIT ?
+                """,
+                (target_film, target_film, int(include_reviewed), limit),
+            )
+        ).fetchall()
+        job_counts_rows = await (
+            await db.execute("SELECT status, COUNT(*) AS cnt FROM absa_jobs GROUP BY status")
+        ).fetchall()
+    queue_stats = {str(r["status"]): int(r["cnt"]) for r in job_counts_rows}
+    items = [
+        {
+            "message_id": r["message_id"],
+            "source": r["source"],
+            "film_id": r["film_id"],
+            "text": r["text"],
+            "parent_text": r["parent_text"] or "",
+            "content_version": int(r["content_version"] or 1),
+            "analysis_version": r["analysis_version"],
+            "status": r["status"],
+            "routing": r["routing"],
+            "intents": json.loads(r["intents_json"] or "[]"),
+            "opinions": json.loads(r["opinions_json"] or "[]"),
+            "confidence": float(r["confidence"] or 0.0),
+            "human_verified": bool(r["human_verified"]),
+            "reviewed_by": r["reviewed_by"],
+            "reviewed_at": r["reviewed_at"],
+            "updated_at": r["updated_at"],
+        }
+        for r in rows
+    ]
+    return {"items": items, "count": len(items), "queue_stats": queue_stats}
+
+
+@app.put("/api/analytics/absa/{message_id}")
+async def correct_absa_prediction(
+    message_id: str,
+    body: AbsaCorrectionRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Save an operator-verified ABSA label for dashboard consistency & active learning."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                """
+                SELECT m.message_id, m.raw_text, m.content_version, m.created_at,
+                       COALESCE(s.source, m.channel) AS source,
+                       COALESCE(s.film_id, upper(json_extract(m.metadata_json, '$.film_id'))) AS film_id,
+                       COALESCE(s.parent_id, json_extract(m.metadata_json, '$.community_parent_id')) AS parent_id,
+                       COALESCE(s.parent_text, '') AS parent_text
+                FROM messages m
+                LEFT JOIN comment_sentiment_analyses s ON s.message_id = m.message_id
+                WHERE m.message_id = ?
+                LIMIT 1
+                """,
+                (message_id,),
+            )
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Comment not found")
+
+        raw_text = str(row["raw_text"] or "")
+        spans_in: list[dict[str, Any]] = []
+        for op in body.opinions:
+            ev = op.evidence
+            start = op.start
+            end = op.end
+            if start is None or end is None:
+                pos = raw_text.find(ev)
+                if pos < 0:
+                    pos = raw_text.casefold().find(ev.casefold())
+                if pos < 0:
+                    raise HTTPException(422, detail=f"Evidence '{ev}' not found in comment text")
+                start = pos
+                end = pos + len(ev)
+                ev = raw_text[start:end]
+            spans_in.append({
+                "aspect": op.aspect,
+                "sentiment": op.sentiment,
+                "start": start,
+                "end": end,
+                "evidence": ev,
+            })
+
+        try:
+            canon = canonical_absa(
+                {"status": body.status, "intents": list(body.intents), "opinions": spans_in},
+                raw_text,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+
+        enriched_opinions = [{**op, "confidence": 1.0} for op in canon["opinions"]]
+        summary = summarize_absa_metrics(canon["status"], canon["intents"], enriched_opinions)
+        await upsert_comment_sentiment_analysis(
+            db,
+            message_id=message_id,
+            source=str(row["source"] or "film_community"),
+            film_id=row["film_id"],
+            content_version=int(row["content_version"] or 1),
+            analysis_version="human_verified_v1",
+            parent_id=row["parent_id"],
+            parent_text=str(row["parent_text"] or ""),
+            status=canon["status"],
+            routing="human_corrected",
+            intents=canon["intents"],
+            opinions=enriched_opinions,
+            has_film_praise=summary["has_film_praise"],
+            has_overall_praise=summary["has_overall_praise"],
+            has_playback_issue=summary["has_playback_issue"],
+            confidence=1.0,
+            latency_ms=0,
+            created_at=str(row["created_at"] or now_iso),
+            updated_at=now_iso,
+            human_verified=True,
+            reviewed_by=str(user.get("username") or user.get("id")),
+            reviewed_at=now_iso,
+        )
+        await db.commit()
+
+    return {
+        "message_id": message_id,
+        "film_id": row["film_id"],
+        "status": canon["status"],
+        "routing": "human_corrected",
+        "human_verified": True,
+        "intents": canon["intents"],
+        "opinions": enriched_opinions,
+        **summary,
+    }
+
+
+@app.get("/api/analytics/absa/active-learning")
+async def export_absa_active_learning(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Export human-verified & Gemini-escalated DB comments in corpus-ready format for ViSoBERT v3."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    records = await asyncio.to_thread(export_active_learning_from_db, DB_PATH)
+    return {"count": len(records), "records": records}
 
 
 @app.get("/api/kb/catalog")
@@ -3082,6 +4279,452 @@ async def run_demo_query(
     saved["context_applied"] = context_applied
     saved["trace"] = result.get("trace")
     return saved
+
+
+_ROOM_SPOILER_RE = re.compile(
+    r"\b(?:spoil|tiet lo|doan ket|ket phim|hung thu|thu pham la|chet o cuoi|cuoi phim)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_room_spoiler(text: str) -> bool:
+    plain = unicodedata.normalize("NFD", text or "").encode("ascii", "ignore").decode("ascii").lower()
+    return bool(_ROOM_SPOILER_RE.search(plain))
+
+
+async def _ensure_default_live_rooms(db) -> None:
+    count_row = await (await db.execute("SELECT COUNT(*) AS cnt FROM live_rooms")).fetchone()
+    if count_row and int(count_row["cnt"] or 0) > 0:
+        return
+    now_iso = utc_now_iso()
+    defaults = [
+        ("ROOM_CHUYENXECUOI", "FILM002", "Công chiếu cộng đồng: Chuyến Xe Cuối"),
+        ("ROOM_FROSTGLOW", "FILM001", "Chiếu cuối tuần: Frost & Glow"),
+    ]
+    for room_id, film_id, title in defaults:
+        film_exists = await (await db.execute("SELECT 1 FROM kb_films WHERE film_id = ?", (film_id,))).fetchone()
+        if film_exists:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO live_rooms (
+                    room_id, film_id, title, host_user_id, status,
+                    slow_mode_seconds, spoiler_filter_enabled, pinned_seq, created_at, updated_at
+                )
+                VALUES (?, ?, ?, NULL, 'live', 0, 1, NULL, ?, ?)
+                """,
+                (room_id, film_id, title, now_iso, now_iso),
+            )
+    await db.commit()
+
+
+def _format_room_msg(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["is_spoiler"] = bool(d.get("is_spoiler"))
+    return d
+
+
+async def _build_room_payload(db, room_row: Any) -> dict[str, Any]:
+    room = dict(room_row)
+    fid = str(room["film_id"]).upper()
+    room["spoiler_filter_enabled"] = bool(room.get("spoiler_filter_enabled"))
+    room["video_url"] = _resolve_film_video_url(fid)
+    room["viewer_count"] = max(1, room_manager.viewer_count(str(room["room_id"])))
+    film_row = await (await db.execute("SELECT title, genre, runtime_minutes, synopsis FROM kb_films WHERE upper(film_id) = ?", (fid,))).fetchone()
+    if film_row:
+        room["film_title"] = film_row["title"]
+        room["genre"] = film_row["genre"]
+        room["runtime_minutes"] = film_row["runtime_minutes"]
+        room["synopsis"] = film_row["synopsis"]
+    pinned_msg = None
+    if room.get("pinned_seq"):
+        p_row = await (
+            await db.execute(
+                "SELECT seq, room_id, request_id, user_id, username, role, text, is_spoiler, moderation_status, created_at FROM room_messages WHERE room_id = ? AND seq = ? AND moderation_status != 'removed'",
+                (room["room_id"], room["pinned_seq"]),
+            )
+        ).fetchone()
+        if p_row:
+            pinned_msg = _format_room_msg(p_row)
+    room["pinned_message"] = pinned_msg
+    return room
+
+
+class LiveRoomCreateRequest(BaseModel):
+    film_id: str = Field(min_length=1, max_length=32)
+    title: str = Field(min_length=2, max_length=120)
+    slow_mode_seconds: int = Field(default=0, ge=0, le=120)
+    spoiler_filter_enabled: bool = True
+
+
+class LiveRoomSettingsRequest(BaseModel):
+    status: Literal["live", "ended"] | None = None
+    slow_mode_seconds: int | None = Field(default=None, ge=0, le=120)
+    spoiler_filter_enabled: bool | None = None
+    pinned_seq: int | None = None
+    clear_pin: bool = False
+
+
+class LiveRoomChatRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    request_id: UUID
+    is_spoiler: bool = False
+
+
+class LiveRoomModerateRequest(BaseModel):
+    action: Literal["mark_spoiler", "restore", "remove", "pin"]
+    reason: str = Field(default="", max_length=120)
+
+
+@app.get("/api/rooms")
+async def list_live_rooms() -> list[dict[str, Any]]:
+    async with get_db() as db:
+        await _ensure_default_live_rooms(db)
+        rows = await (await db.execute("SELECT * FROM live_rooms ORDER BY CASE WHEN status = 'live' THEN 0 ELSE 1 END, created_at DESC")).fetchall()
+        return [await _build_room_payload(db, r) for r in rows]
+
+
+@app.post("/api/rooms")
+async def create_live_room(body: LiveRoomCreateRequest, request: Request) -> dict[str, Any]:
+    user = request.state.user
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator access required")
+    fid = body.film_id.strip().upper()
+    now_iso = utc_now_iso()
+    room_id = f"ROOM_{fid}_{uuid4().hex[:6].upper()}"
+    async with get_db() as db:
+        film = await (await db.execute("SELECT 1 FROM kb_films WHERE upper(film_id) = ?", (fid,))).fetchone()
+        if film is None:
+            raise HTTPException(404, detail="Film not found")
+        await db.execute(
+            """
+            INSERT INTO live_rooms (
+                room_id, film_id, title, host_user_id, status,
+                slow_mode_seconds, spoiler_filter_enabled, pinned_seq, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, 'live', ?, ?, NULL, ?, ?)
+            """,
+            (room_id, fid, body.title.strip(), user["id"], int(body.slow_mode_seconds), int(body.spoiler_filter_enabled), now_iso, now_iso),
+        )
+        await db.commit()
+        row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        return await _build_room_payload(db, row)
+
+
+@app.get("/api/rooms/{room_id}")
+async def get_live_room(room_id: str) -> dict[str, Any]:
+    async with get_db() as db:
+        await _ensure_default_live_rooms(db)
+        row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Live room not found")
+        room_payload = await _build_room_payload(db, row)
+        msg_rows = await (
+            await db.execute(
+                """
+                SELECT seq, room_id, request_id, user_id, username, role, text,
+                       is_spoiler, moderation_status, moderation_reason, created_at
+                FROM room_messages
+                WHERE room_id = ? AND moderation_status != 'removed'
+                ORDER BY seq DESC LIMIT 80
+                """,
+                (room_id,),
+            )
+        ).fetchall()
+    messages = [_format_room_msg(r) for r in reversed(msg_rows)]
+    latest_seq = messages[-1]["seq"] if messages else 0
+    return {"room": room_payload, "messages": messages, "latest_seq": latest_seq}
+
+
+@app.get("/api/rooms/{room_id}/messages")
+async def get_live_room_messages(
+    room_id: str,
+    after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> dict[str, Any]:
+    async with get_db() as db:
+        row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Live room not found")
+        msg_rows = await (
+            await db.execute(
+                """
+                SELECT seq, room_id, request_id, user_id, username, role, text,
+                       is_spoiler, moderation_status, moderation_reason, created_at
+                FROM room_messages
+                WHERE room_id = ? AND seq > ? AND moderation_status != 'removed'
+                ORDER BY seq ASC LIMIT ?
+                """,
+                (room_id, after_seq, limit),
+            )
+        ).fetchall()
+    messages = [_format_room_msg(r) for r in msg_rows]
+    latest_seq = messages[-1]["seq"] if messages else after_seq
+    return {"room_id": room_id, "messages": messages, "latest_seq": latest_seq}
+
+
+async def _create_and_broadcast_room_message(
+    *,
+    room_id: str,
+    user: dict[str, Any],
+    text: str,
+    request_id: str,
+    is_spoiler: bool,
+) -> tuple[dict[str, Any], bool]:
+    cleaned = text.strip()
+    if not cleaned:
+        raise HTTPException(422, detail="Message cannot be empty")
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    async with get_db() as db:
+        room = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        if room is None:
+            raise HTTPException(404, detail="Live room not found")
+        existing = await (
+            await db.execute(
+                """
+                SELECT seq, room_id, request_id, user_id, username, role, text,
+                       is_spoiler, moderation_status, moderation_reason, created_at
+                FROM room_messages
+                WHERE room_id = ? AND request_id = ?
+                """,
+                (room_id, request_id),
+            )
+        ).fetchone()
+        if existing is not None:
+            return _format_room_msg(existing), True
+
+        if room["status"] != "live":
+            raise HTTPException(400, detail="Phòng chiếu đã kết thúc")
+
+        slow_sec = int(room["slow_mode_seconds"] or 0)
+        if slow_sec > 0 and user.get("role") not in {"operator", "admin"}:
+            last_row = await (
+                await db.execute(
+                    "SELECT created_at FROM room_messages WHERE room_id = ? AND user_id = ? ORDER BY seq DESC LIMIT 1",
+                    (room_id, user["id"]),
+                )
+            ).fetchone()
+            if last_row and last_row["created_at"]:
+                last_dt = parse_iso_datetime(str(last_row["created_at"]))
+                if last_dt is not None:
+                    elapsed = (now_dt - last_dt.astimezone(timezone.utc)).total_seconds()
+                    if elapsed < slow_sec:
+                        wait_s = max(1, int(slow_sec - elapsed + 0.99))
+                        raise HTTPException(429, detail=f"Chế độ gửi chậm đang bật: vui lòng chờ {wait_s}s")
+
+        auto_spoiler = bool(room["spoiler_filter_enabled"]) and _detect_room_spoiler(cleaned)
+        final_spoiler = bool(is_spoiler or auto_spoiler)
+        mod_status = "hidden_spoiler" if final_spoiler else "visible"
+        mod_reason = "auto_spoiler" if auto_spoiler else ("author_spoiler" if is_spoiler else "")
+
+        cur = await db.execute(
+            """
+            INSERT INTO room_messages (
+                room_id, request_id, user_id, username, role, text,
+                is_spoiler, moderation_status, moderation_reason, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                room_id,
+                request_id,
+                user["id"],
+                user["username"],
+                user["role"],
+                cleaned,
+                int(final_spoiler),
+                mod_status,
+                mod_reason,
+                now_iso,
+            ),
+        )
+        seq = int(cur.lastrowid)
+        await db.commit()
+        saved = await (
+            await db.execute(
+                """
+                SELECT seq, room_id, request_id, user_id, username, role, text,
+                       is_spoiler, moderation_status, moderation_reason, created_at
+                FROM room_messages WHERE seq = ?
+                """,
+                (seq,),
+            )
+        ).fetchone()
+    msg_payload = _format_room_msg(saved)
+    await room_manager.broadcast(room_id, {"type": "room_message", "data": msg_payload})
+    return msg_payload, False
+
+
+@app.post("/api/rooms/{room_id}/messages")
+async def post_live_room_message(room_id: str, body: LiveRoomChatRequest, request: Request) -> dict[str, Any]:
+    msg, duplicate = await _create_and_broadcast_room_message(
+        room_id=room_id,
+        user=request.state.user,
+        text=body.text,
+        request_id=str(body.request_id),
+        is_spoiler=body.is_spoiler,
+    )
+    return {"message": msg, "duplicate": duplicate}
+
+
+@app.patch("/api/rooms/{room_id}/settings")
+async def update_live_room_settings(room_id: str, body: LiveRoomSettingsRequest, request: Request) -> dict[str, Any]:
+    user = request.state.user
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator access required")
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="Live room not found")
+        next_status = body.status if body.status is not None else row["status"]
+        next_slow = body.slow_mode_seconds if body.slow_mode_seconds is not None else int(row["slow_mode_seconds"] or 0)
+        next_spoiler = int(body.spoiler_filter_enabled) if body.spoiler_filter_enabled is not None else int(row["spoiler_filter_enabled"])
+        next_pin = None if body.clear_pin else (body.pinned_seq if body.pinned_seq is not None else row["pinned_seq"])
+        await db.execute(
+            """
+            UPDATE live_rooms
+            SET status = ?, slow_mode_seconds = ?, spoiler_filter_enabled = ?, pinned_seq = ?, updated_at = ?
+            WHERE room_id = ?
+            """,
+            (next_status, next_slow, next_spoiler, next_pin, now_iso, room_id),
+        )
+        await db.commit()
+        updated = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        payload = await _build_room_payload(db, updated)
+    await room_manager.broadcast(room_id, {"type": "room_state", "data": payload})
+    return payload
+
+
+@app.post("/api/rooms/{room_id}/messages/{seq}/moderate")
+async def moderate_live_room_message(
+    room_id: str,
+    seq: int,
+    body: LiveRoomModerateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    user = request.state.user
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator access required")
+    now_iso = utc_now_iso()
+    async with get_db() as db:
+        msg = await (await db.execute("SELECT * FROM room_messages WHERE room_id = ? AND seq = ?", (room_id, seq))).fetchone()
+        if msg is None:
+            raise HTTPException(404, detail="Room message not found")
+        if body.action == "pin":
+            await db.execute(
+                "UPDATE live_rooms SET pinned_seq = ?, updated_at = ? WHERE room_id = ?",
+                (seq, now_iso, room_id),
+            )
+            await db.commit()
+            room_row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+            room_payload = await _build_room_payload(db, room_row)
+            await room_manager.broadcast(room_id, {"type": "room_state", "data": room_payload})
+            return {"seq": seq, "action": "pin", "room": room_payload}
+
+        if body.action == "mark_spoiler":
+            await db.execute(
+                "UPDATE room_messages SET is_spoiler = 1, moderation_status = 'hidden_spoiler', moderation_reason = ? WHERE room_id = ? AND seq = ?",
+                (body.reason or "moderator_spoiler", room_id, seq),
+            )
+        elif body.action == "restore":
+            await db.execute(
+                "UPDATE room_messages SET is_spoiler = 0, moderation_status = 'visible', moderation_reason = '' WHERE room_id = ? AND seq = ?",
+                (room_id, seq),
+            )
+        else:
+            await db.execute(
+                "UPDATE room_messages SET moderation_status = 'removed', moderation_reason = ? WHERE room_id = ? AND seq = ?",
+                (body.reason or "moderator_removed", room_id, seq),
+            )
+            await db.execute(
+                "UPDATE live_rooms SET pinned_seq = NULL, updated_at = ? WHERE room_id = ? AND pinned_seq = ?",
+                (now_iso, room_id, seq),
+            )
+        await db.commit()
+        updated_msg = await (await db.execute("SELECT * FROM room_messages WHERE room_id = ? AND seq = ?", (room_id, seq))).fetchone()
+        room_row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        room_payload = await _build_room_payload(db, room_row)
+    msg_out = _format_room_msg(updated_msg)
+    await room_manager.broadcast(room_id, {"type": "room_moderated", "data": msg_out})
+    await room_manager.broadcast(room_id, {"type": "room_state", "data": room_payload})
+    return {"seq": seq, "action": body.action, "message": msg_out}
+
+
+@app.websocket("/ws/rooms/{room_id}")
+async def room_websocket_endpoint(websocket: WebSocket, room_id: str) -> None:
+    """Real-time Watch Party WebSocket with catch-up replay from after_seq."""
+    await websocket.accept()
+    after_seq = int(websocket.query_params.get("after_seq") or 0)
+    try:
+        first_frame = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+        token = first_frame
+        if first_frame.lstrip().startswith("{"):
+            parsed = json.loads(first_frame)
+            token = str(parsed.get("token") or "")
+            if "after_seq" in parsed:
+                after_seq = int(parsed.get("after_seq") or 0)
+        user = await get_current_user(f"Bearer {token}")
+    except (HTTPException, TimeoutError, WebSocketDisconnect, ValueError, json.JSONDecodeError):
+        with suppress(RuntimeError):
+            await websocket.close(code=1008)
+        return
+
+    async with get_db() as db:
+        await _ensure_default_live_rooms(db)
+        room_row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+        if room_row is None:
+            await websocket.close(code=1008)
+            return
+        room_manager.connect(room_id, websocket, int(user["id"]))
+        room_payload = await _build_room_payload(db, room_row)
+        catchup_rows = await (
+            await db.execute(
+                """
+                SELECT seq, room_id, request_id, user_id, username, role, text,
+                       is_spoiler, moderation_status, moderation_reason, created_at
+                FROM room_messages
+                WHERE room_id = ? AND seq > ? AND moderation_status != 'removed'
+                ORDER BY seq ASC LIMIT 100
+                """,
+                (room_id, after_seq),
+            )
+        ).fetchall()
+
+    await websocket.send_json({
+        "type": "room_catchup",
+        "data": {"room": room_payload, "messages": [_format_room_msg(r) for r in catchup_rows]},
+    })
+    await room_manager.broadcast(room_id, {"type": "room_state", "data": room_payload})
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                frame = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            ftype = frame.get("type")
+            if ftype == "ping":
+                await websocket.send_json({"type": "pong"})
+            elif ftype == "chat":
+                try:
+                    req_id = str(UUID(str(frame.get("request_id") or uuid4())))
+                    await _create_and_broadcast_room_message(
+                        room_id=room_id,
+                        user=user,
+                        text=str(frame.get("text") or ""),
+                        request_id=req_id,
+                        is_spoiler=bool(frame.get("is_spoiler")),
+                    )
+                except HTTPException as exc:
+                    await websocket.send_json({"type": "room_error", "data": {"status": exc.status_code, "detail": exc.detail}})
+    except WebSocketDisconnect:
+        room_manager.disconnect(room_id, websocket)
+        async with get_db() as db:
+            room_row = await (await db.execute("SELECT * FROM live_rooms WHERE room_id = ?", (room_id,))).fetchone()
+            if room_row is not None:
+                await room_manager.broadcast(room_id, {"type": "room_state", "data": await _build_room_payload(db, room_row)})
 
 
 @app.websocket("/ws/dashboard")

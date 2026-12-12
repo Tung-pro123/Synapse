@@ -63,8 +63,9 @@ jobs:
           cache: npm
           cache-dependency-path: apps/dashboard/package-lock.json
 
-      - name: Install dependencies & build dashboard
+      - name: Install dependencies, lint, & build dashboard
         working-directory: apps/dashboard
         run: |
           npm ci
+          npm exec -- oxlint src/App.tsx src/components/AuthPage.tsx src/components/LandingPage.tsx src/components/FilmPage.tsx src/components/LiveRoomPage.tsx src/components/EscalationQueue.tsx
           npm run build

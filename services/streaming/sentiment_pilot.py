@@ -246,7 +246,8 @@ def main():
     draft = subs.add_parser("draft")
     draft.add_argument("--batch", type=Path, required=True)
     draft.add_argument("--out", type=Path, required=True)
-    draft.add_argument("--model", default="qwen2.5:7b")
+    draft.add_argument("--provider", default="ollama", choices=("auto", "gemini", "ollama", "openai"))
+    draft.add_argument("--model", default=None)
     args = parser.parse_args()
     if args.mode in {"baseline", "contrast"}:
         report = baseline(args.csv) if args.mode == "baseline" else contrast_report(args.csv)
@@ -255,9 +256,25 @@ def main():
     if args.out.suffix.lower() != ".json" or args.out.exists():
         parser.error("Choose a new .json output file")
     if args.mode == "draft":
-        from services.ai_engine.llm_client import RotatingLLMClient
-        client = RotatingLLMClient(provider="ollama", model=args.model, api_keys=[],
-                                   base_url="http://127.0.0.1:11434", fallback_base_url="", timeout=60)
+        from services.ai_engine.llm_client import RotatingLLMClient, load_local_env
+        load_local_env()
+        prov = args.provider
+        if prov in {"ollama", "local"}:
+            client = RotatingLLMClient(
+                provider="ollama",
+                model=args.model or "qwen2.5:7b",
+                api_keys=[],
+                base_url="http://127.0.0.1:11434",
+                fallback_base_url="",
+                timeout=60,
+            )
+        else:
+            client = RotatingLLMClient(
+                provider=prov,
+                model=args.model,
+                fallback_base_url="",
+                timeout=30,
+            )
         rows = list(draft_labels(read_rows(args.batch), client))
         summary = Counter("invalid" if "error" in row else "draft" for row in rows)
     elif args.mode == "batch":

@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS film_comment_reports (
     reporter_id INTEGER NOT NULL REFERENCES users(id),
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    resolution TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT,
+    reviewed_at TEXT,
     PRIMARY KEY (message_id, reporter_id)
 );
 PRAGMA journal_mode=WAL;
@@ -247,10 +251,87 @@ CREATE TABLE IF NOT EXISTS comment_sentiment_analyses (
     has_playback_issue INTEGER NOT NULL DEFAULT 0,
     confidence REAL NOT NULL DEFAULT 0.0,
     latency_ms INTEGER NOT NULL DEFAULT 0,
+    human_verified INTEGER NOT NULL DEFAULT 0,
+    reviewed_by TEXT,
+    reviewed_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comment_absa_film_src ON comment_sentiment_analyses(film_id, source, status);
+
+CREATE TABLE IF NOT EXISTS absa_jobs (
+    job_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    film_id TEXT,
+    text TEXT NOT NULL,
+    parent_id TEXT,
+    parent_text TEXT NOT NULL DEFAULT '',
+    content_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    allow_llm INTEGER,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'processing', 'done', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    available_at TEXT NOT NULL,
+    last_error TEXT,
+    created_job_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_absa_jobs_msg_ver ON absa_jobs(message_id, content_version);
+CREATE INDEX IF NOT EXISTS idx_absa_jobs_status_avail ON absa_jobs(status, available_at, job_id);
+
+CREATE TABLE IF NOT EXISTS comment_public_replies (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    film_id TEXT NOT NULL,
+    content_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'skipped'
+        CHECK(status IN ('pending', 'published', 'skipped', 'handoff', 'hidden')),
+    reply_text TEXT NOT NULL DEFAULT '',
+    rag_sources_json TEXT NOT NULL DEFAULT '[]',
+    needs_private_support INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS viewer_watch_state (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    film_id TEXT NOT NULL,
+    saved INTEGER NOT NULL DEFAULT 0,
+    position_seconds REAL NOT NULL DEFAULT 0.0,
+    duration_seconds REAL NOT NULL DEFAULT 0.0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, film_id)
+);
+
+CREATE TABLE IF NOT EXISTS live_rooms (
+    room_id TEXT PRIMARY KEY,
+    film_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    host_user_id INTEGER REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'live' CHECK(status IN ('live', 'ended')),
+    slow_mode_seconds INTEGER NOT NULL DEFAULT 0,
+    spoiler_filter_enabled INTEGER NOT NULL DEFAULT 1,
+    pinned_seq INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL REFERENCES live_rooms(room_id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    username TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'viewer',
+    text TEXT NOT NULL,
+    is_spoiler INTEGER NOT NULL DEFAULT 0,
+    moderation_status TEXT NOT NULL DEFAULT 'visible'
+        CHECK(moderation_status IN ('visible', 'hidden_spoiler', 'pending_review', 'removed')),
+    moderation_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (room_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_room_messages_room_seq ON room_messages(room_id, seq);
 """
 
 
@@ -274,6 +355,36 @@ async def init_db(db_path: Path | None = None) -> None:
             await db.execute("ALTER TABLE messages ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1")
         if "updated_at" not in msg_cols:
             await db.execute("ALTER TABLE messages ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+        for col, sql in (
+            ("is_spoiler", "ALTER TABLE messages ADD COLUMN is_spoiler INTEGER NOT NULL DEFAULT 0"),
+            ("moderation_status", "ALTER TABLE messages ADD COLUMN moderation_status TEXT NOT NULL DEFAULT 'visible'"),
+            ("moderation_reason", "ALTER TABLE messages ADD COLUMN moderation_reason TEXT NOT NULL DEFAULT ''"),
+            ("moderated_by", "ALTER TABLE messages ADD COLUMN moderated_by TEXT"),
+            ("moderated_at", "ALTER TABLE messages ADD COLUMN moderated_at TEXT"),
+        ):
+            if col not in msg_cols:
+                await db.execute(sql)
+        report_cols = {
+            row[1] for row in await (await db.execute("PRAGMA table_info(film_comment_reports)")).fetchall()
+        }
+        for col, sql in (
+            ("status", "ALTER TABLE film_comment_reports ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"),
+            ("resolution", "ALTER TABLE film_comment_reports ADD COLUMN resolution TEXT NOT NULL DEFAULT ''"),
+            ("reviewed_by", "ALTER TABLE film_comment_reports ADD COLUMN reviewed_by TEXT"),
+            ("reviewed_at", "ALTER TABLE film_comment_reports ADD COLUMN reviewed_at TEXT"),
+        ):
+            if col not in report_cols:
+                await db.execute(sql)
+        absa_cols = {
+            row[1] for row in await (await db.execute("PRAGMA table_info(comment_sentiment_analyses)")).fetchall()
+        }
+        for col, sql in (
+            ("human_verified", "ALTER TABLE comment_sentiment_analyses ADD COLUMN human_verified INTEGER NOT NULL DEFAULT 0"),
+            ("reviewed_by", "ALTER TABLE comment_sentiment_analyses ADD COLUMN reviewed_by TEXT"),
+            ("reviewed_at", "ALTER TABLE comment_sentiment_analyses ADD COLUMN reviewed_at TEXT"),
+        ):
+            if col not in absa_cols:
+                await db.execute(sql)
         migrations = [
             ("bio", "ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''"),
             ("links_json", "ALTER TABLE users ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'"),

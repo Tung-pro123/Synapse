@@ -12,6 +12,7 @@ from typing import Any
 import json
 
 from services.ai_engine.feedback import film_review_sentiment
+from services.ai_engine.llm_client import RotatingLLMClient
 from services.ai_engine.text_utils import strip_accents
 
 from .sentiment_absa import (
@@ -26,10 +27,11 @@ from .sentiment_absa import (
 )
 from .sentiment_pilot import canonical
 from .sentiment_router import (
+    DEFAULT_GEMINI_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_TEACHER_MODEL,
     RouteLLMClassifier,
-    query_ollama_teacher,
+    query_teacher_llm,
 )
 
 DEFAULT_MODEL_DIR = Path("tmp/sentiment-models/visobert-absa-v2")
@@ -412,9 +414,11 @@ def analyze_comment_absa(
     selective_tau: float | None = None,
     routellm_threshold: float | None = None,
     ollama_url: str | None = None,
+    teacher_provider: str | None = None,
     teacher_model: str | None = None,
+    llm_client: RotatingLLMClient | None = None,
 ) -> dict[str, Any]:
-    """Run unified local ViSoBERT v2 -> Selective/RouteLLM -> Qwen Teacher analysis with verbatim evidence."""
+    """Run unified local ViSoBERT v2 -> Selective/RouteLLM -> Gemini/Ollama Teacher analysis with verbatim evidence."""
     t0 = time.perf_counter()
     raw_text = str(text or "")
     row = {"id": comment_id, "source": source, "text": raw_text, "parent_text": str(parent_text or "")}
@@ -424,7 +428,7 @@ def analyze_comment_absa(
         if allow_llm is not None
         else (os.getenv("SYNAPSE_ABSA_TEACHER_ENABLED", "0").strip() == "1")
     )
-    mode = (routing_mode or os.getenv("SYNAPSE_ABSA_ROUTING_MODE", "routellm")).strip().lower()
+    mode = (routing_mode or os.getenv("SYNAPSE_ABSA_ROUTING_MODE", "auto")).strip().lower()
     bundle = _load_runtime_bundle(model_dir=model_dir, router_path=router_path, device=device)
 
     if bundle is None:
@@ -455,7 +459,9 @@ def analyze_comment_absa(
 
     router: RouteLLMClassifier | None = bundle.get("router")
     router_meta = bundle.get("router_meta") or {}
-    default_tau = float(router_meta.get("selective_default_tau") or 0.72)
+    default_tau = float(
+        os.getenv("SYNAPSE_ABSA_SELECTIVE_TAU") or router_meta.get("selective_default_tau") or 0.72
+    )
     default_prob = float(router_meta.get("routellm_default_prob") or 0.55)
     tau = selective_tau if selective_tau is not None else default_tau
     r_thresh = routellm_threshold if routellm_threshold is not None else default_prob
@@ -464,8 +470,17 @@ def analyze_comment_absa(
     should_escalate = False
     routing_label = "local_visobert"
 
-    if use_llm and mode != "off":
-        if mode == "routellm" and router_score is not None:
+    effective_mode = mode
+    if effective_mode == "auto":
+        if router_meta.get("recommendation") == "use_selective_threshold":
+            effective_mode = "selective"
+        elif router is not None:
+            effective_mode = "routellm"
+        else:
+            effective_mode = "selective"
+
+    if use_llm and effective_mode != "off":
+        if effective_mode == "routellm" and router_score is not None:
             if router_score >= r_thresh:
                 should_escalate = True
                 routing_label = "escalated_routellm"
@@ -474,11 +489,25 @@ def analyze_comment_absa(
             routing_label = "escalated_selective"
 
     if should_escalate:
-        t_res = query_ollama_teacher(
+        resolved_teacher_provider = (
+            teacher_provider
+            or os.getenv("SYNAPSE_ABSA_TEACHER_PROVIDER")
+            or router_meta.get("teacher_provider")
+            or "auto"
+        )
+        resolved_teacher_model = (
+            teacher_model
+            or os.getenv("SYNAPSE_ABSA_TEACHER_MODEL")
+            or router_meta.get("teacher_model")
+            or None
+        )
+        t_res = query_teacher_llm(
             row,
+            provider=resolved_teacher_provider,
+            model=resolved_teacher_model,
             base_url=ollama_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL),
-            model=teacher_model or os.getenv("SYNAPSE_ABSA_TEACHER_MODEL", DEFAULT_TEACHER_MODEL),
             timeout=25,
+            llm_client=llm_client,
         )
         if t_res.get("valid"):
             status = "uncertain" if t_res.get("uncertain") else "labeled"
@@ -487,7 +516,7 @@ def analyze_comment_absa(
             summary = summarize_absa_metrics(status, intents, opinions)
             return {
                 "schema_version": "absa_v2",
-                "model_version": f"{bundle['model_version']}+{t_res.get('model', DEFAULT_TEACHER_MODEL)}",
+                "model_version": f"{bundle['model_version']}+{t_res.get('model', resolved_teacher_model or DEFAULT_GEMINI_MODEL)}",
                 "routing": routing_label,
                 "router_score": round(float(router_score), 4) if router_score is not None else None,
                 "status": status,
