@@ -467,7 +467,8 @@ def build_incremental_splits(
     test_guard_convs: set[str] = set()
     test_guard_families: set[tuple[str, str]] = set()
 
-    for row in frozen_test:
+    gold_rows = read_rows(gold_eval_path) if gold_eval_path and Path(gold_eval_path).exists() else []
+    for row in [*frozen_test, *gold_rows]:
         test_guard_ids.add(str(row["id"]))
         test_guard_tks.add(str(row.get("text_key") or normalized_text_key(row["text"])))
         test_guard_plain_tks.add(normalized_text_key(row["text"], strip_word_sep=True))
@@ -478,6 +479,10 @@ def build_incremental_splits(
         conv = str(row.get("conversation_id") or "").strip()
         if conv:
             test_guard_convs.add(conv)
+        if row.get("parent_id"):
+            test_guard_ids.add(str(row["parent_id"]))
+        if row.get("derived_from"):
+            test_guard_ids.add(str(row["derived_from"]))
         if row.get("family"):
             test_guard_families.add((str(row["source"]), str(row["family"])))
 
@@ -526,7 +531,25 @@ def build_incremental_splits(
     seen_new_contexts: set[tuple[str, str]] = set()
     accepted_records: list[dict[str, Any]] = []
 
-    for raw_row in new_records:
+    # Exclude entire connected components when one member touches protected data.
+    normalized_records = [row for row in new_records if str(row.get("text") or "").strip()]
+    protected_related: set[str] = set()
+    for group in build_grouped_components(normalized_records):
+        for row in group:
+            if (
+                str(row["id"]) in test_guard_ids
+                or normalized_text_key(row["text"], strip_word_sep=True) in test_guard_plain_tks
+                or str(row.get("upstream_message_id") or "") in test_guard_upstream
+                or str(row.get("upstream_id") or "") in test_guard_upstream
+                or str(row.get("conversation_id") or "") in test_guard_convs
+                or str(row.get("parent_id") or "") in test_guard_ids
+                or f"{row.get('source')}:{row.get('parent_id')}" in test_guard_ids
+                or (str(row.get("source")), str(row.get("family"))) in test_guard_families
+            ):
+                protected_related.update(str(item["id"]) for item in group)
+                break
+
+    for raw_row in normalized_records:
         row = dict(raw_row)
         txt = str(row.get("text") or "").strip()
         if not txt:
@@ -544,7 +567,7 @@ def build_incremental_splits(
         uid = str(row.get("upstream_id") or "").strip()
 
         touches_test = (
-            rid in test_guard_ids
+            rid in protected_related
             or tk in test_guard_tks
             or ptk in test_guard_plain_tks
             or (uid and uid in test_guard_upstream)
