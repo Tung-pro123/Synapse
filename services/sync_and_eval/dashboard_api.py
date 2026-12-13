@@ -1848,6 +1848,8 @@ class AbsaOpinionInput(BaseModel):
 
 
 class AbsaCorrectionRequest(BaseModel):
+    content_version: int = Field(ge=1)
+    label_updated_at: str = Field(min_length=1)
     status: Literal["labeled", "uncertain"] = "labeled"
     intents: list[str] = Field(default_factory=list)
     opinions: list[AbsaOpinionInput] = Field(default_factory=list)
@@ -2575,39 +2577,49 @@ async def get_absa_review_queue(
     include_reviewed: bool = False,
     film_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    start_date: str | None = None,
+    end_date: str | None = None,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List escalated, uncertain, or low-confidence ABSA items for human review & active learning."""
     if user.get("role") not in {"operator", "admin"}:
         raise HTTPException(403, detail="Operator permission required")
     target_film = film_id.strip().upper() if film_id else None
+    matching = """
+        FROM comment_sentiment_analyses s
+        JOIN messages m ON m.message_id = s.message_id
+        WHERE s.source NOT IN ('film_support', 'human_support_reply')
+          AND s.status IN ('labeled', 'uncertain')
+          AND m.moderation_status != 'removed'
+          AND s.content_version = m.content_version
+          AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
+          AND (? = 1 OR s.human_verified = 0)
+          AND (
+              s.human_verified = 1 OR s.status = 'uncertain'
+              OR s.routing IN ('escalated_selective', 'escalated_routellm', 'local_after_llm_fallback')
+              OR s.confidence < 0.72
+          )
+          AND (? IS NULL OR julianday(s.created_at) >= julianday(?))
+          AND (? IS NULL OR julianday(s.created_at) <= julianday(?))
+    """
+    params = (target_film, target_film, int(include_reviewed), start_date, start_date, end_date, end_date)
     async with get_db() as db:
+        await db.execute("BEGIN")
+        count = await (await db.execute(f"SELECT COUNT(*) {matching}", params)).fetchone()
         rows = await (
             await db.execute(
-                """
+                f"""
                 SELECT s.message_id, s.source, s.film_id, s.content_version, s.analysis_version,
                        s.status, s.routing, s.intents_json, s.opinions_json, s.confidence,
                        s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
                        s.created_at, s.updated_at, m.raw_text AS text
-                FROM comment_sentiment_analyses s
-                JOIN messages m ON m.message_id = s.message_id
-                WHERE s.source NOT IN ('film_support', 'human_support_reply')
-                  AND s.status != 'skipped'
-                  AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
-                  AND (? = 1 OR s.human_verified = 0)
-                  AND (
-                      s.human_verified = 1
-                      OR s.status IN ('uncertain', 'pending')
-                      OR s.routing IN ('escalated_selective', 'escalated_routellm', 'local_after_llm_fallback')
-                      OR s.confidence < 0.72
-                  )
-                ORDER BY s.human_verified ASC,
-                         CASE WHEN s.status = 'uncertain' THEN 0 ELSE 1 END,
-                         s.confidence ASC,
-                         s.updated_at DESC
-                LIMIT ?
+                {matching}
+                ORDER BY s.human_verified ASC, (s.status != 'uncertain') ASC,
+                         s.confidence ASC, s.updated_at DESC, s.message_id ASC
+                LIMIT ? OFFSET ?
                 """,
-                (target_film, target_film, int(include_reviewed), limit),
+                (*params, limit, offset),
             )
         ).fetchall()
         job_counts_rows = await (
@@ -2635,7 +2647,7 @@ async def get_absa_review_queue(
         }
         for r in rows
     ]
-    return {"items": items, "count": len(items), "queue_stats": queue_stats}
+    return {"items": items, "count": int(count[0]), "offset": offset, "limit": limit, "queue_stats": queue_stats}
 
 
 @app.get("/api/analytics/absa/comments")
@@ -2665,6 +2677,7 @@ async def get_absa_labeled_comments(
                 LEFT JOIN kb_films f ON upper(f.film_id) = upper(coalesce(s.film_id, ''))
                 WHERE s.source NOT IN ('film_support', 'human_support_reply')
                   AND s.status != 'skipped'
+                  AND s.content_version = m.content_version
                   AND COALESCE(m.moderation_status, 'visible') != 'removed'
                   AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
                   AND (? IS NULL OR m.raw_text LIKE ? OR coalesce(f.title, '') LIKE ?)
@@ -2713,12 +2726,15 @@ async def correct_absa_prediction(
     """Save an operator-verified ABSA label for dashboard consistency & active learning."""
     if user.get("role") not in {"operator", "admin"}:
         raise HTTPException(403, detail="Operator permission required")
-    now_iso = utc_now_iso()
     async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        now_iso = datetime.now(timezone.utc).isoformat()
         row = await (
             await db.execute(
                 """
-                SELECT m.message_id, m.raw_text, m.content_version, m.created_at,
+                SELECT m.message_id, m.raw_text, m.content_version, m.created_at, m.moderation_status,
+                       s.status AS label_status, s.content_version AS label_content_version,
+                       s.updated_at AS label_updated_at,
                        COALESCE(s.source, m.channel) AS source,
                        COALESCE(s.film_id, upper(json_extract(m.metadata_json, '$.film_id'))) AS film_id,
                        COALESCE(s.parent_id, json_extract(m.metadata_json, '$.community_parent_id')) AS parent_id,
@@ -2734,6 +2750,16 @@ async def correct_absa_prediction(
         if row is None:
             raise HTTPException(404, detail="Comment not found")
 
+        if row["source"] in {"film_support", "human_support_reply"} or row["moderation_status"] == "removed":
+            raise HTTPException(409, detail="Comment is no longer available for review")
+        if (
+            row["label_status"] not in {"labeled", "uncertain"}
+            or row["label_content_version"] != row["content_version"]
+            or body.content_version != row["content_version"]
+            or body.label_updated_at != row["label_updated_at"]
+        ):
+            raise HTTPException(409, detail="Comment or analysis changed. Reload before reviewing.")
+
         raw_text = str(row["raw_text"] or "")
         spans_in: list[dict[str, Any]] = []
         for op in body.opinions:
@@ -2742,8 +2768,6 @@ async def correct_absa_prediction(
             end = op.end
             if start is None or end is None:
                 pos = raw_text.find(ev)
-                if pos < 0:
-                    pos = raw_text.casefold().find(ev.casefold())
                 if pos < 0:
                     raise HTTPException(422, detail=f"Evidence '{ev}' not found in comment text")
                 start = pos
@@ -2799,6 +2823,8 @@ async def correct_absa_prediction(
         "status": canon["status"],
         "routing": "human_corrected",
         "human_verified": True,
+        "updated_at": now_iso,
+        "content_version": body.content_version,
         "intents": canon["intents"],
         "opinions": enriched_opinions,
         **summary,

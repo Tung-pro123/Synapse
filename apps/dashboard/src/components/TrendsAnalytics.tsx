@@ -13,8 +13,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Check, Download, MessageCircleHeart, RefreshCw } from 'lucide-react';
+import { Download, MessageCircleHeart, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatPlatformName, formatTopic, formatVnDateTime } from '@/lib/formatters';
 import { API_BASE_URL, type WSMessage } from '../types';
@@ -123,14 +124,37 @@ interface AbsaSummary {
 interface AbsaReviewQueueItem {
   message_id: string;
   film_id?: string | null;
+  film_title?: string;
+  source?: string;
   text: string;
   status: string;
   routing: string;
   intents: string[];
   opinions: { aspect: string; sentiment: string; evidence: string; start?: number; end?: number }[];
+  has_film_praise?: boolean;
+  has_overall_praise?: boolean;
+  has_playback_issue?: boolean;
   confidence: number;
+  latency_ms?: number;
   human_verified: boolean;
+  reviewed_by?: string | null;
+  updated_at: string;
+  content_version: number;
 }
+
+type ReviewDraft = {
+  item: AbsaReviewQueueItem;
+  status: 'labeled' | 'uncertain';
+  intents: string[];
+  opinions: AbsaReviewQueueItem['opinions'];
+};
+
+const INTENT_LABELS: Record<string, string> = {
+  opinion: 'Nhận xét',
+  question: 'Câu hỏi',
+  schedule_question: 'Hỏi lịch chiếu',
+  other: 'Khác',
+};
 
 interface TrendsResponse {
   tmdb_films?: {film_id: string; total: number; positive: number; negative: number; neutral: number; mixed: number; unknown: number}[];
@@ -180,8 +204,16 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [reviewQueue, setReviewQueue] = useState<AbsaReviewQueueItem[]>([]);
+  const [absaComments, setAbsaComments] = useState<AbsaReviewQueueItem[]>([]);
+  const [absaFilter, setAbsaFilter] = useState<'all' | 'praise' | 'playback' | 'gemini' | 'uncertain'>('all');
+  const [absaSearch, setAbsaSearch] = useState('');
   const [queueStats, setQueueStats] = useState<Record<string, number>>({});
   const [savingAbsaId, setSavingAbsaId] = useState<string | null>(null);
+  const [reviewDraft, setReviewDraft] = useState<ReviewDraft | null>(null);
+  const [reviewError, setReviewError] = useState('');
+  const [queueCount, setQueueCount] = useState(0);
+  const [queuePage, setQueuePage] = useState(0);
+  const evidenceText = useRef<HTMLTextAreaElement>(null);
   const requestRef = useRef<AbortController | null>(null);
 
   const fetchTrends = useCallback(async (manual = false) => {
@@ -198,9 +230,13 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         params.set('end_date', end.toISOString());
       }
       const qs = params.toString();
-      const [trendsRes, rqRes] = await Promise.allSettled([
+      const reviewParams = new URLSearchParams(params);
+      reviewParams.set('limit', '4');
+      reviewParams.set('offset', String(queuePage * 4));
+      const [trendsRes, rqRes, commentsRes] = await Promise.allSettled([
         apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
-        apiFetch(`${API_BASE_URL}/api/analytics/absa/review-queue?limit=6`, { signal: controller.signal, cache: 'no-store' }),
+        apiFetch(`${API_BASE_URL}/api/analytics/absa/review-queue?${reviewParams.toString()}`, { signal: controller.signal, cache: 'no-store' }),
+        apiFetch(`${API_BASE_URL}/api/analytics/absa/comments?limit=40`, { signal: controller.signal, cache: 'no-store' }),
       ]);
       if (trendsRes.status !== 'fulfilled' || !trendsRes.value.ok) {
         throw new Error('Trends fetch failed');
@@ -214,6 +250,15 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         if (!controller.signal.aborted) {
           setReviewQueue(Array.isArray(rqData.items) ? rqData.items : []);
           setQueueStats(rqData.queue_stats ?? {});
+          const count = Number(rqData.count) || 0;
+          setQueueCount(count);
+          if (queuePage * 4 >= count && queuePage > 0) setQueuePage(Math.max(0, Math.ceil(count / 4) - 1));
+        }
+      }
+      if (commentsRes.status === 'fulfilled' && commentsRes.value.ok) {
+        const cmData = await commentsRes.value.json();
+        if (!controller.signal.aborted) {
+          setAbsaComments(Array.isArray(cmData.items) ? cmData.items : []);
         }
       }
     } catch {
@@ -225,31 +270,50 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         setRefreshing(false);
       }
     }
-  }, [dateRange]);
+  }, [dateRange, queuePage]);
 
-  const submitAbsaVerify = useCallback(async (
-    item: AbsaReviewQueueItem,
-    override?: { status: 'labeled' | 'uncertain'; intents: string[]; opinions: { aspect: string; sentiment: string; evidence: string }[] }
-  ) => {
+  function openReview(item: AbsaReviewQueueItem) {
+    setReviewError('');
+    setReviewDraft({
+      item,
+      status: item.status === 'uncertain' ? 'uncertain' : 'labeled',
+      intents: [...item.intents],
+      opinions: item.opinions.map((opinion) => ({ ...opinion })),
+    });
+  }
+
+  async function submitAbsaVerify(draft: ReviewDraft) {
+    const { item, status, intents, opinions } = draft;
     setSavingAbsaId(item.message_id);
+    setReviewError('');
     try {
-      const payload = override ?? {
-        status: (item.status === 'uncertain' ? 'uncertain' : 'labeled') as 'labeled' | 'uncertain',
-        intents: item.status === 'uncertain' ? [] : (item.intents.length ? item.intents : ['other']),
-        opinions: item.status === 'uncertain' ? [] : item.opinions,
+      const payload = {
+        content_version: item.content_version,
+        label_updated_at: item.updated_at,
+        status,
+        intents: status === 'uncertain' ? [] : intents,
+        opinions: status === 'uncertain' ? [] : opinions,
       };
       const res = await apiFetch(`${API_BASE_URL}/api/analytics/absa/${encodeURIComponent(item.message_id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        await fetchTrends(false);
+      if (!res.ok) {
+        const error = await res.json().catch(() => null);
+        setReviewError(res.status === 409
+          ? 'Bình luận hoặc nhãn đã thay đổi. Bản nháp vẫn còn. Hãy mở bản mới nhất trước khi lưu lại.'
+          : typeof error?.detail === 'string' ? error.detail : 'Không lưu được nhãn.');
+        return;
       }
+      setReviewDraft(null);
+      await fetchTrends(false);
+    } catch {
+      setReviewError('Không kết nối được. Bản nháp vẫn còn.');
     } finally {
       setSavingAbsaId(null);
     }
-  }, [fetchTrends]);
+  }
 
   const downloadActiveLearning = useCallback(async () => {
     const res = await apiFetch(`${API_BASE_URL}/api/analytics/absa/active-learning`, { cache: 'no-store' });
@@ -352,27 +416,22 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           </CardContent>
         </Card>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          Khối lượng thảo luận, phim tăng/giảm, chủ đề và cảm xúc — tính trên toàn bộ bình luận đã lưu, không dùng chuỗi mẫu.
-        </p>
-        <div className="flex items-center gap-2">
-          <ExportMenu
-            filenamePrefix="lumaplay-trends"
-            serverUrl={(fmt) => `${API_BASE_URL}/api/reports/export?format=${fmt}&report=trends`}
-            label="Xuất báo cáo"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 text-xs"
-            onClick={() => fetchTrends(true)}
-            disabled={refreshing}
-          >
-            <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
-            Làm mới xu hướng
-          </Button>
-        </div>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <ExportMenu
+          filenamePrefix="lumaplay-trends"
+          serverUrl={(fmt) => `${API_BASE_URL}/api/reports/export?format=${fmt}&report=trends`}
+          label="Xuất báo cáo"
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 gap-1.5 text-xs"
+          onClick={() => fetchTrends(true)}
+          disabled={refreshing}
+        >
+          <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
+          Làm mới
+        </Button>
       </div>
 
       {loadFailed ? (
@@ -431,18 +490,14 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
 
       <Card className="shadow-none">
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Phạm vi đánh giá</CardTitle>
-          <CardDescription className="text-xs">
-            {evaluation?.window_start
-              ? `Cửa sổ bình luận ${evaluation.window_start.slice(0, 16).replace('T', ' ')} → ${evaluation.window_end.slice(0, 16).replace('T', ' ')}. Mốc tăng/giảm: ${evaluation.split_at.slice(0, 16).replace('T', ' ')}.`
-              : 'Chưa có bình luận trong messages để xác định cửa sổ thời gian.'}
-          </CardDescription>
+          <CardTitle className="text-base">Phạm vi dữ liệu</CardTitle>
+          {evaluation?.window_start && (
+            <CardDescription className="text-xs">
+              {evaluation.window_start.slice(0, 16).replace('T', ' ')} → {evaluation.window_end.slice(0, 16).replace('T', ' ')}
+            </CardDescription>
+          )}
         </CardHeader>
-        <CardContent className="text-xs text-muted-foreground space-y-2">
-          <p>
-            Nguồn:{' '}
-            {(evaluation?.sources ?? ['messages', 'ai_results', 'kb_films']).join(', ')}
-          </p>
+        <CardContent className="text-xs text-muted-foreground">
           <div className="flex flex-wrap gap-2">
             {[
               ['Bình luận', evaluation?.counts.messages_analyzed ?? summary.total_analyzed],
@@ -464,14 +519,11 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         <Card className="shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Phim đang tăng</CardTitle>
-            <CardDescription className="text-xs">
-              Lượt nhắc film_id ở nửa sau cửa sổ trừ nửa trước
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {rising.length === 0 ? (
               <p className="text-xs text-muted-foreground py-6 text-center">
-                Không có phim nào tăng lượt nhắc trong nửa sau cửa sổ.
+                Chưa có dữ liệu.
               </p>
             ) : (
               rising.map((film) => (
@@ -493,14 +545,11 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         <Card className="shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Phim đang giảm</CardTitle>
-            <CardDescription className="text-xs">
-              Cùng cách chia cửa sổ, chỉ lấy delta âm
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {falling.length === 0 ? (
               <p className="text-xs text-muted-foreground py-6 text-center">
-                Không có phim nào giảm lượt nhắc trong nửa sau cửa sổ.
+                Chưa có dữ liệu.
               </p>
             ) : (
               falling.map((film) => (
@@ -522,12 +571,11 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         <Card className="shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Chủ đề bình luận</CardTitle>
-            <CardDescription className="text-xs">Đếm intent trên ai_results, không suy diễn thêm</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {topics.length === 0 ? (
               <p className="text-xs text-muted-foreground py-6 text-center">
-                Chưa có intent trên bình luận đã phân tích.
+                Chưa có dữ liệu.
               </p>
             ) : (
               topics.map((topic) => (
@@ -546,12 +594,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       {/* Middle Row: Smooth Line Chart for Positive Comment Trends */}
       <Card className="shadow-none">
         <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
-          <div>
-            <CardTitle className="text-base">Xu hướng bình luận tích cực theo thời gian</CardTitle>
-            <CardDescription className="text-xs mt-0.5">
-              Mỗi mốc là một ngày trong toàn bộ cửa sổ messages × ai_results
-            </CardDescription>
-          </div>
+          <CardTitle className="text-base">Xu hướng bình luận tích cực</CardTitle>
           <div className="flex items-center gap-4 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
@@ -642,10 +685,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         {/* Column 1: Sentiment Donut */}
         <Card className="shadow-none">
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Tỷ lệ cảm xúc khán giả</CardTitle>
-            <CardDescription className="text-xs">
-              Cơ cấu phản hồi tích cực, trung tính và tiêu cực
-            </CardDescription>
+            <CardTitle className="text-base">Tỷ lệ cảm xúc</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="relative h-[190px] w-full">
@@ -705,9 +745,6 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         <Card className="shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Top phim được yêu thích</CardTitle>
-            <CardDescription className="text-xs">
-              Xếp hạng theo số bình luận tích cực
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2.5 pt-1">
             {topFilms.length === 0 ? (
@@ -753,7 +790,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           <CardHeader className="pb-2">
             <CardTitle className="text-base">So sánh với mức trung bình</CardTitle>
             <CardDescription className="text-xs">
-              Tỷ lệ tích cực từng phim so với chuẩn toàn kênh ({summary.positive_rate}%)
+              TB kênh: {summary.positive_rate}%
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 pt-1">
@@ -809,9 +846,9 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       {data?.absa_summary && data.absa_summary.denominator_public_comments > 0 && (
         <Card className="shadow-none">
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Phân tích khía cạnh &amp; Trải nghiệm phát (ABSA v2)</CardTitle>
+            <CardTitle className="text-base">Phân tích cảm xúc (ABSA)</CardTitle>
             <CardDescription className="text-xs">
-              Mẫu số: {data.absa_summary.denominator_public_comments.toLocaleString('vi-VN')} bình luận công khai (loại trừ chat hỗ trợ riêng và phản hồi nhân viên)
+              {data.absa_summary.denominator_public_comments.toLocaleString('vi-VN')} bình luận
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -867,20 +904,184 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                 ))}
               </div>
             )}
+            <div className="border-t border-border pt-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs">
+                  <strong className="text-foreground">Nhãn từng bình luận</strong>
+                  <span className="text-muted-foreground"> ({absaComments.length})</span>
+                </div>
+                <input
+                  type="text"
+                  value={absaSearch}
+                  onChange={(e) => setAbsaSearch(e.target.value)}
+                  placeholder="Lọc theo nội dung hoặc tên phim..."
+                  className="h-7 w-56 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                {(
+                  [
+                    { id: 'all', label: `Tất cả (${absaComments.length})` },
+                    { id: 'praise', label: `Khen phim (${absaComments.filter((c) => c.has_film_praise).length})` },
+                    { id: 'playback', label: `Lỗi phát (${absaComments.filter((c) => c.has_playback_issue).length})` },
+                    { id: 'gemini', label: `Chuyển Gemini (${absaComments.filter((c) => c.routing.includes('escalated')).length})` },
+                    { id: 'uncertain', label: `Chưa đủ căn cứ (${absaComments.filter((c) => c.status === 'uncertain').length})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setAbsaFilter(tab.id)}
+                    className={`rounded-md border px-2.5 py-1 font-medium transition ${
+                      absaFilter === tab.id
+                        ? 'border-foreground bg-foreground text-background'
+                        : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="max-h-96 overflow-y-auto space-y-2 pr-1">
+                {absaComments
+                  .filter((item) => {
+                    if (absaFilter === 'praise' && !item.has_film_praise) return false;
+                    if (absaFilter === 'playback' && !item.has_playback_issue) return false;
+                    if (absaFilter === 'gemini' && !item.routing.includes('escalated')) return false;
+                    if (absaFilter === 'uncertain' && item.status !== 'uncertain') return false;
+                    if (absaSearch.trim()) {
+                      const q = absaSearch.trim().toLowerCase();
+                      return (
+                        item.text.toLowerCase().includes(q) ||
+                        (item.film_title || item.film_id || '').toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                  .slice(0, 20)
+                  .map((item) => (
+                    <div
+                      key={`insp-${item.message_id}`}
+                      className="rounded-lg border border-border bg-card p-3 text-xs space-y-2"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span className="font-semibold text-foreground">
+                              {item.film_title || item.film_id || 'Phim'}
+                            </span>
+                            {item.source && <span>· {item.source}</span>}
+                            {item.human_verified && (
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                                Đã duyệt tay
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-medium text-foreground break-words">“{item.text}”</p>
+                        </div>
+                        <span className="shrink-0 rounded bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          {item.routing} · {(item.confidence * 100).toFixed(0)}%
+                          {typeof item.latency_ms === 'number' && item.latency_ms > 0 ? ` · ${item.latency_ms}ms` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-muted-foreground font-medium">Ý định:</span>
+                        {item.intents.length > 0 ? (
+                          item.intents.map((intent) => (
+                            <span
+                              key={intent}
+                              className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-medium text-foreground"
+                            >
+                              {INTENT_LABELS[intent] || intent}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                            {item.status === 'uncertain' ? 'Chưa đủ căn cứ (uncertain)' : 'Không có'}
+                          </span>
+                        )}
+
+                        <span className="ml-1 text-muted-foreground">|</span>
+                        {item.has_film_praise ? (
+                          <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                            +1 Khen phim
+                          </span>
+                        ) : (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                            0 Khen phim
+                          </span>
+                        )}
+                        {item.has_playback_issue && (
+                          <span className="rounded bg-rose-600/15 px-1.5 py-0.5 font-semibold text-rose-700 dark:text-rose-300">
+                            +1 Lỗi phát
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          {item.opinions.length > 0 ? (
+                            item.opinions.map((op, idx) => {
+                              const aspLabel =
+                                ABSA_ASPECT_LABELS.find((a) => a.key === op.aspect)?.label ?? op.aspect;
+                              const tone =
+                                op.sentiment === 'positive'
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                                  : op.sentiment === 'negative'
+                                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                                    : 'border-border bg-muted/40 text-muted-foreground';
+                              return (
+                                <span key={`${op.aspect}-${idx}`} className={`rounded border px-2 py-0.5 ${tone}`}>
+                                  <strong>{aspLabel}</strong> ·{' '}
+                                  {op.sentiment === 'positive'
+                                    ? 'tích cực'
+                                    : op.sentiment === 'negative'
+                                      ? 'tiêu cực'
+                                      : 'trung tính'}
+                                  {op.evidence ? ` · “${op.evidence}”` : ''}
+                                </span>
+                              );
+                            })
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground italic">
+                              Không có nhãn khía cạnh
+                            </span>
+                          )}
+                        </div>
+
+                        {['labeled', 'uncertain'].includes(item.status) && (
+                          <Button variant="outline" size="sm" onClick={() => openReview(item)}>Duyệt nhãn</Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+
             <div className="border-t border-border pt-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="text-muted-foreground">
                   <strong className="text-foreground">Active Learning &amp; Hàng đợi ABSA</strong>
-                  {' · '}Đang chờ duyệt: {reviewQueue.length}
+                  {' · '}Đang chờ duyệt: {queueCount}
                   {' · '}Hàng đợi job: {queueStats.queued ?? 0} chờ / {queueStats.done ?? 0} xong
                 </div>
                 <Button variant="outline" size="sm" className="h-7 text-xs gap-1.5" onClick={() => void downloadActiveLearning()}>
                   <Download size={12} /> Xuất Active Learning (.jsonl)
                 </Button>
               </div>
+              {queueCount > 4 && (
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" disabled={queuePage === 0} onClick={() => setQueuePage(queuePage - 1)}>Trang trước</Button>
+                  <span>{queuePage + 1} / {Math.ceil(queueCount / 4)}</span>
+                  <Button size="sm" variant="outline" disabled={(queuePage + 1) * 4 >= queueCount} onClick={() => setQueuePage(queuePage + 1)}>Trang sau</Button>
+                </div>
+              )}
               {reviewQueue.length > 0 && (
                 <div className="space-y-2">
-                  {reviewQueue.slice(0, 4).map((item) => (
+                  {reviewQueue.map((item) => (
                     <div key={item.message_id} className="rounded-md border border-border bg-muted/20 p-2.5 flex flex-col gap-1.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-foreground line-clamp-2">“{item.text}”</span>
@@ -895,41 +1096,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                             : `intent: ${item.intents.join(', ') || item.status}`}
                         </span>
                         <div className="flex flex-wrap gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-6 px-2 text-[11px] gap-1"
-                            disabled={savingAbsaId === item.message_id}
-                            onClick={() => void submitAbsaVerify(item)}
-                          >
-                            <Check size={11} /> Xác nhận nhãn
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            disabled={savingAbsaId === item.message_id}
-                            onClick={() => void submitAbsaVerify(item, {
-                              status: 'labeled',
-                              intents: ['opinion'],
-                              opinions: [{ aspect: 'playback', sentiment: 'negative', evidence: item.text }],
-                            })}
-                          >
-                            Lỗi phát (-)
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            disabled={savingAbsaId === item.message_id}
-                            onClick={() => void submitAbsaVerify(item, {
-                              status: 'labeled',
-                              intents: ['opinion'],
-                              opinions: [{ aspect: 'overall', sentiment: 'positive', evidence: item.text }],
-                            })}
-                          >
-                            Khen phim (+)
-                          </Button>
+                          <Button variant="outline" size="sm" onClick={() => openReview(item)}>Duyệt nhãn</Button>
                         </div>
                       </div>
                     </div>
@@ -946,11 +1113,8 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
         <CardHeader className="pb-3">
           <div className="flex items-center gap-2">
             <MessageCircleHeart size={16} className="text-emerald-500" />
-            <CardTitle className="text-base">Bình luận tích cực nổi bật từ khán giả</CardTitle>
+            <CardTitle className="text-base">Bình luận tích cực nổi bật</CardTitle>
           </div>
-          <CardDescription className="text-xs">
-            Các phản hồi khen ngợi mới nhất được ghi nhận từ YouTube, Facebook và TikTok
-          </CardDescription>
         </CardHeader>
         <CardContent>
           {highlights.length === 0 ? (
@@ -987,6 +1151,67 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           )}
         </CardContent>
       </Card>
+      <Dialog open={!!reviewDraft} onOpenChange={(open) => { if (!open && !savingAbsaId) setReviewDraft(null); }}>
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-lg">
+          <DialogTitle>Duyệt nhãn bình luận</DialogTitle>
+          {reviewDraft && (
+            <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); void submitAbsaVerify(reviewDraft); }}>
+              <textarea ref={evidenceText} aria-label="Bình luận gốc" readOnly value={reviewDraft.item.text} rows={3} className="w-full rounded border p-2" />
+              <label>
+                <input type="checkbox" checked={reviewDraft.status === 'uncertain'} onChange={(e) => setReviewDraft({ ...reviewDraft, status: e.target.checked ? 'uncertain' : 'labeled' })} /> Chưa đủ ngữ cảnh
+              </label>
+              {reviewDraft.status === 'labeled' && (
+                <>
+                  <fieldset className="flex flex-wrap gap-3">
+                    <legend>Ý định</legend>
+                    {Object.entries(INTENT_LABELS).map(([id, label]) => (
+                      <label key={id}><input type="checkbox" checked={reviewDraft.intents.includes(id)} onChange={(e) => {
+                        const intents = e.target.checked ? [...reviewDraft.intents, id] : reviewDraft.intents.filter((intent) => intent !== id);
+                        setReviewDraft({ ...reviewDraft, intents });
+                      }} /> {label}</label>
+                    ))}
+                  </fieldset>
+                  {reviewDraft.opinions.map((opinion, index) => {
+                    const update = (change: Partial<typeof opinion>) =>
+                      setReviewDraft({ ...reviewDraft, opinions: reviewDraft.opinions.map((op, i) => i === index ? { ...op, ...change } : op) });
+                    return (
+                      <fieldset key={index} className="grid gap-2 rounded border p-2">
+                        <legend>Ý kiến {index + 1}</legend>
+                        <select aria-label="Khía cạnh" value={opinion.aspect} onChange={(e) => update({ aspect: e.target.value })}>
+                          {ABSA_ASPECT_LABELS.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+                        </select>
+                        <select aria-label="Cảm xúc" value={opinion.sentiment} onChange={(e) => update({ sentiment: e.target.value })}>
+                          {Object.entries(SENTIMENT_LABEL).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                        </select>
+                        <input aria-label="Đoạn bằng chứng" value={opinion.evidence} required onChange={(e) => update({ evidence: e.target.value, start: undefined, end: undefined })} />
+                        <div className="flex gap-2">
+                          <Button type="button" size="sm" variant="outline" onClick={() => {
+                            const input = evidenceText.current;
+                            if (!input || input.selectionStart === input.selectionEnd) return;
+                            update({
+                              evidence: input.value.slice(input.selectionStart, input.selectionEnd),
+                              start: Array.from(input.value.slice(0, input.selectionStart)).length,
+                              end: Array.from(input.value.slice(0, input.selectionEnd)).length,
+                            });
+                          }}>Dùng đoạn được chọn</Button>
+                          <Button type="button" size="sm" variant="outline" onClick={() => setReviewDraft({ ...reviewDraft, opinions: reviewDraft.opinions.filter((_, i) => i !== index) })}>Xóa ý kiến</Button>
+                        </div>
+                      </fieldset>
+                    );
+                  })}
+                  <Button type="button" variant="outline" onClick={() => setReviewDraft({
+                    ...reviewDraft,
+                    intents: [...new Set([...reviewDraft.intents.filter((intent) => intent !== 'other'), 'opinion'])],
+                    opinions: [...reviewDraft.opinions, { aspect: 'overall', sentiment: 'positive', evidence: '' }],
+                  })}>Thêm ý kiến</Button>
+                </>
+              )}
+              {reviewError && <p role="alert" className="text-red-600">{reviewError}</p>}
+              <Button type="submit" disabled={!!savingAbsaId}>{savingAbsaId ? 'Đang lưu…' : 'Lưu nhãn đang xem'}</Button>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

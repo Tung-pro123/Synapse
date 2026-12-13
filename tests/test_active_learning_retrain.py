@@ -353,6 +353,8 @@ class ActiveLearningRetrainTests(unittest.TestCase):
                     f"/api/analytics/absa/{msg_id}",
                     headers=op_h,
                     json={
+                        "content_version": row1["content_version"],
+                        "label_updated_at": row1["updated_at"],
                         "status": "labeled",
                         "intents": ["opinion"],
                         "opinions": [{"aspect": "acting", "sentiment": "negative", "evidence": text_v1}],

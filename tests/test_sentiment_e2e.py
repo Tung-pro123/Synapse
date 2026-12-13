@@ -677,7 +677,7 @@ class SentimentEndToEndTests(unittest.TestCase):
                 created = client.post(
                     "/api/films/FILM002/comments",
                     headers=viewer_h,
-                    json={"text": "Nhạc phim quá đỉnh luôn!", "request_id": str(uuid4())},
+                    json={"text": "🎬 Nhạc phim quá đỉnh luôn, mà app cứ đứng hình. Tập sau ra khi nào?", "request_id": str(uuid4())},
                 ).raise_for_status().json()
                 msg_id = created["id"]
 
@@ -718,18 +718,28 @@ class SentimentEndToEndTests(unittest.TestCase):
                 # Viewer cannot access review queue or active learning export
                 self.assertEqual(client2.get("/api/analytics/absa/review-queue", headers=viewer_h).status_code, 403)
 
-                # Operator submits human correction on msg_id
-                corr = client2.put(
-                    f"/api/analytics/absa/{msg_id}",
-                    headers=op_h,
-                    json={
-                        "status": "labeled",
-                        "intents": ["opinion"],
-                        "opinions": [{"aspect": "music", "sentiment": "positive", "evidence": "Nhạc phim quá đỉnh"}],
-                    },
-                ).raise_for_status().json()
+                # Two operators use the same displayed revision. Only the first write can succeed.
+                items = client2.get("/api/analytics/absa/comments", headers=op_h).raise_for_status().json()["items"]
+                viewed = next(item for item in items if item["message_id"] == msg_id)
+                correction = {
+                    "content_version": viewed["content_version"],
+                    "label_updated_at": viewed["updated_at"],
+                    "status": "labeled",
+                    "intents": ["opinion", "schedule_question"],
+                    "opinions": [
+                        {"aspect": "music", "sentiment": "positive", "evidence": "Nhạc phim quá đỉnh"},
+                        {"aspect": "playback", "sentiment": "negative", "evidence": "app cứ đứng hình"},
+                    ],
+                }
+                url = f"/api/analytics/absa/{msg_id}"
+                response = client2.put(url, headers=op_h, json=correction)
+                self.assertEqual(response.status_code, 200, response.text)
+                corr = response.json()
                 self.assertTrue(corr["human_verified"])
                 self.assertEqual(corr["routing"], "human_corrected")
+                self.assertEqual(set(corr["intents"]), {"opinion", "schedule_question"})
+                self.assertEqual({op["aspect"] for op in corr["opinions"]}, {"music", "playback"})
+                self.assertEqual(client2.put(url, headers=op_h, json=correction).status_code, 409)
 
                 # Reprocess on same content_version MUST NOT clobber operator human correction
                 client2.post(
