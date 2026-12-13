@@ -116,9 +116,11 @@ def build_grouped_components(records: list[dict[str, Any]]) -> list[list[dict[st
         tk = str(row.get("text_key") or normalized_text_key(row["text"]))
         idx_by_text_key[tk].append(idx)
 
-        uid = row.get("upstream_id")
-        if uid:
-            idx_by_upstream_id[str(uid)].append(idx)
+        plain_text = normalized_text_key(row["text"], strip_word_sep=True)
+        if tk != plain_text:
+            idx_by_text_key[plain_text].append(idx)
+        for identifier in {row.get("upstream_id"), row.get("upstream_message_id")} - {None, ""}:
+            idx_by_upstream_id[str(identifier)].append(idx)
 
         fam = row.get("family")
         if fam:
@@ -258,8 +260,8 @@ def verify_split_integrity(
             bucket["ids"].add(rid)
             bucket["text_keys"].add(str(row.get("text_key") or normalized_text_key(row["text"])))
             bucket["plain_text_keys"].add(normalized_text_key(row["text"], strip_word_sep=True))
-            if row.get("upstream_id"):
-                bucket["upstream_ids"].add(str(row["upstream_id"]))
+            for identifier in {row.get("upstream_id"), row.get("upstream_message_id")} - {None, ""}:
+                bucket["upstream_ids"].add(str(identifier))
             if row.get("family"):
                 bucket["families"].add((str(row["source"]), str(row["family"])))
             conv_id = str(row.get("conversation_id") or "").strip()

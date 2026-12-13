@@ -29,9 +29,11 @@ from .sentiment_absa import (
     _predictions_from_raw_logits,
     collect_raw_logits,
     evaluate_contrast_file,
+    is_reference_label,
     score_predictions,
 )
 from .sentiment_pilot import canonical
+from .sentiment_split import build_grouped_components
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_TEACHER_MODEL = "qwen2.5:7b"
@@ -676,13 +678,9 @@ def train_routellm_router(
     win_cnt = tie_cnt = lose_cnt = 0
 
     for row, lp, tp in zip(val_rows, local_preds, teacher_preds):
-        feats = extract_router_features(row, lp)
         if not tp.get("valid", True):
-            X.append(feats)
-            y.append(0)
-            sample_weights.append(1.0)
-            tie_cnt += 1
             continue
+        feats = extract_router_features(row, lp)
         le = record_error_vector(row, lp)["composite_loss"]
         te = record_error_vector(row, tp)["composite_loss"]
         delta = le - te
@@ -705,10 +703,12 @@ def train_routellm_router(
     fb_used = 0
     fb_pos = 0
     for fb_row, fb_lp in zip(feedback_rows or [], feedback_local_preds or []):
+        t_snap = fb_row.get("teacher_pred")
+        if not fb_row.get("human_verified") or not isinstance(t_snap, dict):
+            continue
         feats = extract_router_features(fb_row, fb_lp)
         le = record_error_vector(fb_row, fb_lp)["composite_loss"]
-        base_w = float(fb_row.get("sample_weight") or (2.5 if fb_row.get("human_verified") else 1.0))
-        t_snap = fb_row.get("teacher_pred")
+        base_w = float(fb_row.get("sample_weight") or 2.5)
         if isinstance(t_snap, dict):
             tp = _teacher_snapshot_to_pred(str(fb_row.get("id") or "fb"), t_snap)
             te = record_error_vector(fb_row, tp)["composite_loss"]
@@ -729,19 +729,10 @@ def train_routellm_router(
                 y.append(0)
                 sample_weights.append(base_w)
                 tie_cnt += 1
-        elif bool(fb_row.get("force_positive_route")) and le > 0.0:
-            X.append(feats)
-            y.append(1)
-            sample_weights.append(max(2.0, base_w))
-            win_cnt += 1
-            fb_pos += 1
-        else:
-            X.append(feats)
-            y.append(0)
-            sample_weights.append(base_w * 0.75)
-            tie_cnt += 1
         fb_used += 1
 
+    if not X:
+        raise ValueError("Router requires paired local and teacher predictions with reference labels")
     if has_sklearn:
         scaler = StandardScaler()
         X_scaled_arr = scaler.fit_transform(X)
@@ -952,6 +943,21 @@ def _load_visobert_checkpoint(model_dir: Path, device: str | None = None):
     return model, tok, ckpt, dev
 
 
+def partition_router_validation(
+    rows: list[dict[str, Any]], *, seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    groups = build_grouped_components(rows)
+    if len(groups) < 2:
+        raise ValueError("Router validation requires at least two independent groups")
+    random.Random(seed).shuffle(groups)
+    cutoff = max(1, round(len(groups) * 0.7))
+    cutoff = min(cutoff, len(groups) - 1)
+    return (
+        [row for group in groups[:cutoff] for row in group],
+        [row for group in groups[cutoff:] for row in group],
+    )
+
+
 def run_step4_benchmark(
     *,
     model_dir: Path,
@@ -973,7 +979,11 @@ def run_step4_benchmark(
     resolved_provider, resolved_model = resolve_teacher_config(teacher_provider, teacher_model, ollama_url)
     val_all = read_rows(splits_dir / "validation.jsonl")
     test_all = read_rows(splits_dir / "test.jsonl")
-    val_sub = _stratified_eval_subset(val_all, max_vimovie=max_vimovie_per_split, seed=seed)
+    router_fit, calibration = partition_router_validation(val_all, seed=seed)
+    fit_sub = _stratified_eval_subset([row for row in router_fit if is_reference_label(row)], max_vimovie=max_vimovie_per_split, seed=seed)
+    val_sub = _stratified_eval_subset([row for row in calibration if is_reference_label(row)], max_vimovie=max_vimovie_per_split, seed=seed)
+    if not fit_sub or not val_sub:
+        raise ValueError("Router fitting and calibration both require reference labels")
     test_sub = _stratified_eval_subset(test_all, max_vimovie=max_vimovie_per_split, seed=seed)
     contrast_rows_raw = read_rows(contrasts_path)
     contrast_sub = [
@@ -982,7 +992,17 @@ def run_step4_benchmark(
     ]
     fb_rows: list[dict[str, Any]] = []
     if feedback_pairs_path is not None and Path(feedback_pairs_path).is_file():
-        fb_rows = read_rows(Path(feedback_pairs_path))
+        feedback = [
+            row for row in read_rows(Path(feedback_pairs_path))
+            if row.get("human_verified") and isinstance(row.get("teacher_pred"), dict)
+        ]
+        reserved = [*read_rows(splits_dir / "train.jsonl"), *val_all, *test_all, *contrast_sub]
+        feedback_ids = {str(row["id"]) for row in feedback}
+        fb_rows = [
+            row for group in build_grouped_components([*reserved, *feedback])
+            if all(str(row["id"]) in feedback_ids for row in group)
+            for row in group
+        ]
 
     model, tok, ckpt, dev = _load_visobert_checkpoint(model_dir)
     logit_bias = ckpt.get("logit_bias")
@@ -994,6 +1014,7 @@ def run_step4_benchmark(
             rows, raw_a, raw_i, raw_u, logit_bias=logit_bias, temperature=temperature
         )
 
+    local_fit = _predict_local(fit_sub)
     local_val = _predict_local(val_sub)
     local_test = _predict_local(test_sub)
     local_con = _predict_local(contrast_sub)
@@ -1007,11 +1028,11 @@ def run_step4_benchmark(
 
     print(
         f"Collecting/loading {resolved_provider}:{resolved_model} predictions for "
-        f"{len(val_sub) + len(test_sub) + len(contrast_sub)} rows...",
+        f"{len(fit_sub) + len(val_sub) + len(test_sub) + len(contrast_sub)} rows...",
         flush=True,
     )
     teacher_map = collect_teacher_cache(
-        [*contrast_sub, *val_sub, *test_sub],
+        [*fit_sub, *val_sub, *test_sub, *contrast_sub],
         cache_path,
         provider=resolved_provider,
         base_url=ollama_url,
@@ -1019,14 +1040,15 @@ def run_step4_benchmark(
         sleep_ms=sleep_ms,
         llm_client=llm_client,
     )
+    teacher_fit = [teacher_map[str(r["id"])] for r in fit_sub]
     teacher_val = [teacher_map[str(r["id"])] for r in val_sub]
     teacher_test = [teacher_map[str(r["id"])] for r in test_sub]
     teacher_con = [teacher_map[str(r["id"])] for r in contrast_sub]
 
     router, train_meta = train_routellm_router(
-        val_sub,
-        local_val,
-        teacher_val,
+        fit_sub,
+        local_fit,
+        teacher_fit,
         feedback_rows=fb_rows,
         feedback_local_preds=local_fb,
     )
@@ -1034,8 +1056,8 @@ def run_step4_benchmark(
     test_curve = evaluate_routing_strategies(test_sub, local_test, teacher_test, router)
     contrast_curve = evaluate_hybrid_contrasts(contrasts_path, local_con, teacher_con, router)
 
-    # Compare at 20% & 30% budgets on test to issue automatic MVP recommendation
-    t20 = next(x for x in test_curve["budget_curve"] if abs(x["target_budget"] - 0.2) < 1e-6)
+    # Select on calibration only. Test and contrast curves are diagnostics.
+    t20 = next(x for x in val_curve["budget_curve"] if abs(x["target_budget"] - 0.2) < 1e-6)
     sel_20 = t20["selective_classification"]
     rt_20 = t20["routellm"]
     gain_loss = round(sel_20["mean_composite_loss"] - rt_20["mean_composite_loss"], 4)
@@ -1066,6 +1088,9 @@ def run_step4_benchmark(
         "teacher_valid_rate": round(teacher_valid_cnt / max(1, len(val_sub) + len(test_sub) + len(contrast_sub)), 4),
         "router_train_meta": train_meta,
         "recommendation": recommendation,
+        "router_fit_rows": len(fit_sub),
+        "calibration_label_sources": dict(Counter(str(row.get("label_origin")) for row in val_sub)),
+        "historical_test_label_sources": dict(Counter(str(row.get("label_origin")) for row in test_sub)),
         "validation_curve": val_curve,
         "test_curve": test_curve,
         "contrast_curve": contrast_curve,

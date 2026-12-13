@@ -37,7 +37,7 @@ from services.streaming.sentiment_retrain import (
     count_unconsumed_active_samples,
     run_retrain_pipeline,
 )
-from services.streaming.sentiment_router import train_routellm_router
+from services.streaming.sentiment_router import partition_router_validation, train_routellm_router
 from services.streaming import sentiment_runtime
 from services.streaming.sentiment_split import (
     _source_bucket,
@@ -469,7 +469,7 @@ class ActiveLearningRetrainTests(unittest.TestCase):
                 """,
                 (now, now),
             )
-            # 4) Local-only row later fixed by human -> router feedback force_positive_route=True
+            # 4) Local-only review has no evidence that Gemini would fix the label
             txt_loc = "App chạy mượt mà nhưng diễn xuất hơi đơ một chút."
             op_loc = [{"aspect": "acting", "sentiment": "negative", "start": 23, "end": 48, "evidence": "diễn xuất hơi đơ một chút"}]
             conn.execute(
@@ -518,9 +518,8 @@ class ActiveLearningRetrainTests(unittest.TestCase):
         self.assertNotIn("M_REM", pairs_by_msg)
         self.assertNotIn("M_SUP", pairs_by_msg)
         self.assertIn("T2_GOLD_0", pairs_by_msg)
-        self.assertFalse(pairs_by_msg["T2_GOLD_0"]["force_positive_route"])
-        self.assertIn("M_LOC_FIX", pairs_by_msg)
-        self.assertTrue(pairs_by_msg["M_LOC_FIX"]["force_positive_route"])
+        self.assertNotIn("T2_SILV_0", pairs_by_msg)
+        self.assertNotIn("M_LOC_FIX", pairs_by_msg)
 
         # Verify RouteLLM trains cleanly with feedback_rows + feedback_local_preds
         router, meta = train_routellm_router(
@@ -531,8 +530,19 @@ class ActiveLearningRetrainTests(unittest.TestCase):
             feedback_local_preds=[p["local_pred"] for p in pairs],
         )
         self.assertEqual(meta["n_feedback_train"], len(pairs))
-        self.assertGreaterEqual(meta["feedback_positive"], 2)
+        self.assertGreaterEqual(meta["feedback_positive"], 1)
         self.assertEqual(len(router.weights), 28)
+
+    def test_router_partition_keeps_conversation_and_parent_groups_together(self) -> None:
+        rows = [
+            {"id": "a", "source": "active_learning", "text": "Comment one"},
+            {"id": "b", "source": "active_learning", "text": "Reply", "parent_id": "a", "conversation_id": "2"},
+            {"id": "c", "source": "active_learning", "text": "Reply again", "conversation_id": "2"},
+            {"id": "d", "source": "active_learning", "text": "Another conversation"},
+        ]
+        fit, calibration = partition_router_validation(rows, seed=42)
+        self.assertEqual({frozenset(row["id"] for row in group) for group in (fit, calibration)},
+                         {frozenset({"a", "b", "c"}), frozenset({"d"})})
 
     def test_frozen_eval_incremental_split_zero_leakage(self) -> None:
         base_dir = self.tmp_dir / "splits-v2"

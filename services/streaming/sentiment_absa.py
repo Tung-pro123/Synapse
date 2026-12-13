@@ -179,6 +179,11 @@ def is_silver_row(row: dict[str, Any]) -> bool:
     return str(row.get("label_origin") or "") in SILVER_LABEL_ORIGINS or row.get("quality_tier") == "silver"
 
 
+def is_reference_label(row: dict[str, Any]) -> bool:
+    """Use upstream annotations and human-reviewed labels for model selection."""
+    return row.get("label_origin") in {"upstream", "human_verified", "human_agreed", "human_gold", "human_single"}
+
+
 def row_sample_weight(row: dict[str, Any]) -> float:
     """Return per-sample training loss weight (Gold/Upstream=1.0, Silver=0.35 by default)."""
     if row.get("sample_weight") is not None:
@@ -920,7 +925,9 @@ def train_and_evaluate(
     )
     train_raw = read_rows(splits_dir / "train.jsonl")
     val_raw = read_rows(splits_dir / "validation.jsonl")
-    val_eval_rows = [r for r in val_raw if not is_silver_row(r)] or val_raw
+    val_eval_rows = [r for r in val_raw if is_reference_label(r)]
+    if not val_eval_rows:
+        raise ValueError("Validation requires upstream or human-reviewed labels")
     test_raw = read_rows(splits_dir / "test.jsonl")
 
     aspect_weights_list = compute_aspect_class_weights(train_raw)

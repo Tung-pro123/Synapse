@@ -673,7 +673,8 @@ def export_router_feedback_pairs_from_db(
             WHERE s.source NOT IN ('film_support', 'human_support_reply')
               AND s.status IN ('labeled', 'uncertain')
               AND s.local_pred_json IS NOT NULL
-              AND (COALESCE(s.human_verified, 0) = 1 OR s.teacher_pred_json IS NOT NULL)
+              AND s.human_verified = 1
+              AND s.teacher_pred_json IS NOT NULL
               AND m.raw_text != ''
               {mod_filter}
               {ver_filter}
@@ -701,7 +702,7 @@ def export_router_feedback_pairs_from_db(
             )
         except (ValueError, TypeError, json.JSONDecodeError):
             continue
-        if not isinstance(local_pred, dict) or "aspects" not in local_pred:
+        if not isinstance(local_pred, dict) or "aspects" not in local_pred or not isinstance(teacher_pred, dict):
             continue
         hv = bool(r["human_verified"])
         seen.add(tk)
@@ -722,7 +723,6 @@ def export_router_feedback_pairs_from_db(
             "router_score": float(r["router_score"]) if r["router_score"] is not None else None,
             "disagreement": bool(r["disagreement"]),
             "human_verified": hv,
-            "force_positive_route": bool(hv and teacher_pred is None),
             "sample_weight": 2.5 if hv else 1.0,
         })
     return pairs
