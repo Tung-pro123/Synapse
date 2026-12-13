@@ -86,36 +86,42 @@ def _pid_alive(pid: int) -> bool:
 
 @contextmanager
 def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
-    """Acquire an atomic single-instance lock file, recovering stale locks from dead processes."""
+    """Serialize retraining with an OS lock whose ownership ends if the process exits."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    acquired = False
-    for _ in range(2):
+    mutex_path = lock_path.with_suffix(".mutex")
+    # Keep the inode in place so every contender continues locking the same file.
+    with mutex_path.open("a+b") as mutex:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"pid": os.getpid(), "acquired_at": _utc_now_iso()}))
-            acquired = True
-            break
-        except FileExistsError:
+            if os.name == "nt":
+                import msvcrt
+                mutex.seek(0)
+                msvcrt.locking(mutex.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(mutex.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            yield False
+            return
+        except OSError as exc:
+            if os.name != "nt" or exc.errno not in (11, 13, 36):
+                raise
+            yield False
+            return
+
+        # Respect a runner still using the earlier PID lock convention.
+        if lock_path.is_file():
             try:
-                meta = json.loads(lock_path.read_text(encoding="utf-8"))
-                old_pid = int(meta.get("pid") or 0)
-            except Exception:
+                old_pid = int(json.loads(lock_path.read_text(encoding="utf-8")).get("pid") or 0)
+            except (ValueError, TypeError, OSError, AttributeError):
                 old_pid = 0
-            if old_pid and _pid_alive(old_pid):
-                break
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                break
-    try:
-        yield acquired
-    finally:
-        if acquired:
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if _pid_alive(old_pid):
+                yield False
+                return
+        _atomic_write_json(lock_path, {"pid": os.getpid(), "acquired_at": _utc_now_iso()})
+        try:
+            yield True
+        finally:
+            lock_path.unlink(missing_ok=True)
 
 
 def _ensure_retrain_tables_sync(db_path: Path) -> None:

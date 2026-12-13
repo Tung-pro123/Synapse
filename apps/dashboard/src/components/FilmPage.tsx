@@ -19,6 +19,7 @@ import {
   Play,
   Radio,
   Search,
+  Send,
   Sparkles,
   Trash2,
   User,
@@ -319,11 +320,8 @@ export default function FilmPage({
       ) : (
         <section id="catalog" className="cinema-section">
           <h1 ref={heading} tabIndex={-1}>
-            {catalogView === 'saved' ? 'Danh sách phim đã lưu' : 'Kho phim tuyển chọn'}
+            {catalogView === 'saved' ? 'Phim đã lưu' : 'Kho phim'}
           </h1>
-          <p className="text-sm text-slate-400">
-            Khám phá 540+ tác phẩm Việt và quốc tế, theo dõi lịch phát sóng và trao đổi không spoil.
-          </p>
 
           {catalogView === 'all' && playableFilms.length > 0 && !query.trim() && !genre && (
             <div className="mt-5 mb-7 space-y-3">
@@ -331,7 +329,6 @@ export default function FilmPage({
                 <h2 className="flex items-center gap-2 text-lg font-extrabold text-white">
                   <Play size={16} className="fill-amber-400 text-amber-400" /> Sẵn sàng phát ngay
                 </h2>
-                <span className="text-xs text-slate-400">{playableFilms.length} phim có video demo</span>
               </div>
               <div className="cinema-grid">
                 {playableFilms.slice(0, 4).map((item) => (
@@ -398,7 +395,7 @@ export default function FilmPage({
             <p role="status" className="cinema-empty mt-4">
               {status ||
                 (catalogView === 'saved'
-                  ? 'Bạn chưa lưu bộ phim nào. Hãy bấm nút Lưu trên phim bạn muốn xem sau.'
+                  ? 'Chưa có phim đã lưu.'
                   : 'Không tìm thấy phim phù hợp.')}
             </p>
           )}
@@ -608,7 +605,7 @@ function FilmRecommendations({
             </div>
           ) : (
             <p className="cinema-empty">
-              Chưa tìm được phim phù hợp. Thử nhập một chủ đề ngắn hơn hoặc nới bộ lọc.
+              Không tìm thấy phim phù hợp.
             </p>
           ))}
       </div>
@@ -637,7 +634,7 @@ function FilmDetail({
   const lastSavedPosRef = useRef<number>(0);
   const resumedOnceRef = useRef<boolean>(false);
   const [videoError, setVideoError] = useState(false);
-  const [mode, setMode] = useState<'comments' | 'support'>('comments');
+  const [supportOpen, setSupportOpen] = useState(false);
   const [detail, setDetail] = useState<FilmDetailPayload | null>(null);
   const [activeEpId, setActiveEpId] = useState<string>('');
 
@@ -721,7 +718,7 @@ function FilmDetail({
                 <Radio size={15} className="text-rose-400" /> Phòng xem chung
               </button>
             )}
-            <a className="cinema-secondary-btn" href="#discussion" onClick={() => setMode('comments')}>
+            <a className="cinema-secondary-btn" href="#discussion">
               <MessageCircle size={15} aria-hidden="true" /> Thảo luận
             </a>
           </div>
@@ -815,46 +812,40 @@ function FilmDetail({
       )}
 
       <section className="cinema-section cinema-detail" id="discussion" aria-labelledby="discussion-title">
-        <h2 id="discussion-title">Thảo luận về phim</h2>
-        {!effectiveVideoUrl && (
-          <p className="cinema-availability">
-            Phim này hiện chưa gắn luồng video demo; bạn vẫn có thể theo dõi lịch chiếu và bình luận bên dưới.
-          </p>
-        )}
-        <nav aria-label="Trao đổi về phim" className="cinema-tabs">
-          <button aria-pressed={mode === 'comments'} onClick={() => setMode('comments')}>
-            Bình luận cộng đồng
-          </button>
-          <button aria-pressed={mode === 'support'} onClick={() => setMode('support')}>
-            Chat riêng với hỗ trợ
-          </button>
-        </nav>
+        <h2 id="discussion-title">Bình luận</h2>
         <FilmDiscussion
-          key={film.film_id + mode}
+          key={film.film_id}
           selected={film.film_id}
-          mode={mode}
           viewerId={viewerId}
           canManage={canManage}
-          onSwitchMode={setMode}
+          onOpenSupport={() => setSupportOpen(true)}
         />
       </section>
+
+      <SupportChatWidget
+        key={`support-${film.film_id}`}
+        filmId={film.film_id}
+        filmTitle={film.title}
+        open={supportOpen}
+        onToggle={() => setSupportOpen((v) => !v)}
+        onClose={() => setSupportOpen(false)}
+      />
     </>
   );
 }
 
 function FilmDiscussion({
   selected,
-  mode,
   viewerId,
   canManage,
-  onSwitchMode,
+  onOpenSupport,
 }: {
   selected: string;
-  mode: 'comments' | 'support';
   viewerId: number;
   canManage: boolean;
-  onSwitchMode: (m: 'comments' | 'support') => void;
+  onOpenSupport: () => void;
 }) {
+  const mode = 'comments' as const;
   const [parent, setParent] = useState<Turn | null>(null);
   const [reportTarget, setReportTarget] = useState('');
   const [editingId, setEditingId] = useState('');
@@ -1068,7 +1059,7 @@ function FilmDiscussion({
 
   return (
     <div className="cinema-thread">
-      <h3 className="sr-only">{mode === 'comments' ? 'Bình luận cộng đồng' : 'Chat riêng với hỗ trợ'}</h3>
+      <h3 className="sr-only">Bình luận</h3>
       {historyError && <p role="status">{historyError}</p>}
       {notice && (
         <p role="status" className="mb-3 text-sm text-amber-300">
@@ -1085,11 +1076,7 @@ function FilmDiscussion({
         </button>
       )}
       {!historyError && allItems.length === 0 && (
-        <p className="cinema-empty">
-          {mode === 'comments'
-            ? 'Chưa có bình luận. Bạn nghĩ gì về phim này?'
-            : 'Bạn muốn hỏi riêng nhân viên hỗ trợ điều gì về phim hoặc gói xem?'}
-        </p>
+        <p className="cinema-empty">Chưa có bình luận nào.</p>
       )}
 
       <div aria-live="polite">
@@ -1120,7 +1107,7 @@ function FilmDiscussion({
               {isSpoilerHidden ? (
                 <div className="cinema-spoiler-box">
                   <span className="inline-flex items-center gap-1.5">
-                    <EyeOff size={14} /> Bình luận này có chứa tình tiết phim (Spoiler).
+                    <EyeOff size={14} /> Ẩn vì có Spoiler
                   </span>
                   <button
                     type="button"
@@ -1138,24 +1125,15 @@ function FilmDiscussion({
                 <div className="cinema-answer">
                   <strong>Synapse AI</strong>
                   <p className="text-slate-200">{t.reply}</p>
-                  {mode === 'comments' && t.needs_private_support && (
+                  {t.needs_private_support && (
                     <button
                       type="button"
-                      onClick={() => onSwitchMode('support')}
+                      onClick={onOpenSupport}
                       className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
                     >
-                      <Headphones size={13} /> Mở Chat riêng với hỗ trợ
+                      <Headphones size={13} /> Mở hỗ trợ
                     </button>
                   )}
-                </div>
-              )}
-
-              {mode === 'support' && t.human_reply && (
-                <div className="cinema-human-answer">
-                  <strong>
-                    Nhân viên hỗ trợ {t.reviewed_by ? `(${t.reviewed_by})` : ''} · Đã phản hồi
-                  </strong>
-                  <p className="text-emerald-50">{t.human_reply}</p>
                 </div>
               )}
 
@@ -1310,40 +1288,236 @@ function FilmDiscussion({
         )}
         <textarea
           ref={composer}
-          aria-label="Bình luận về phim"
+          aria-label="Bình luận"
           className="w-full p-3 text-sm"
           rows={3}
-          placeholder={
-            mode === 'comments'
-              ? 'Viết bình luận công khai hoặc hỏi lịch tập tiếp theo…'
-              : 'Nhập câu hỏi riêng gửi bộ phận CSKH…'
-          }
+          placeholder="Viết bình luận…"
           maxLength={500}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {mode === 'comments' ? (
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draftSpoiler}
-                onChange={(e) => setDraftSpoiler(e.target.checked)}
-                className="accent-amber-500 h-4 w-4"
-              />
-              Bình luận có tiết lộ tình tiết (Spoiler)
-            </label>
-          ) : (
-            <span className="text-xs text-slate-400">
-              Tin nhắn hỗ trợ giữ riêng tư theo tài khoản của bạn.
-            </span>
-          )}
+          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draftSpoiler}
+              onChange={(e) => setDraftSpoiler(e.target.checked)}
+              className="accent-amber-500 h-4 w-4"
+            />
+            Có Spoiler
+          </label>
           <button type="submit" disabled={busy || !draft.trim()} className="disabled:opacity-50">
-            {mode === 'comments' ? 'Đăng bình luận' : 'Gửi hỗ trợ riêng'}
+            Đăng bình luận
           </button>
         </div>
       </form>
     </div>
+  );
+}
+
+function SupportChatWidget({
+  filmId,
+  filmTitle,
+  open,
+  onToggle,
+  onClose,
+}: {
+  filmId: string;
+  filmTitle: string;
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+}) {
+  const [messages, setMessages] = useState<Turn[]>([]);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const endRef = useRef<HTMLDivElement>(null);
+  const pendingSend = useRef<{ requestId: string; text: string } | null>(null);
+  const sendController = useRef<AbortController | null>(null);
+  const sendRevision = useRef(0);
+
+  useEffect(() => () => sendController.current?.abort(), [filmId]);
+
+  useEffect(() => {
+    if (!open || !filmId) return;
+    const controller = new AbortController();
+    let polling = false;
+    const fetchSupport = async () => {
+      if (polling || sendController.current) return;
+      polling = true;
+      const revision = sendRevision.current;
+      try {
+        const res = await apiFetch(`${API_BASE_URL}/api/films/${encodeURIComponent(filmId)}/support`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error();
+        const rows: Omit<Turn, 'film'>[] = await res.json();
+        if (!controller.signal.aborted && revision === sendRevision.current) {
+          setLoadError('');
+          const serverMessages = rows.map((row) => ({ ...row, film: filmId }));
+          const serverIds = new Set(serverMessages.map((message) => message.id));
+          setMessages((previous) => [...serverMessages, ...previous.filter((message) => !serverIds.has(message.id))]);
+        }
+      } catch {
+        if (!controller.signal.aborted) setLoadError('Chưa tải được lịch sử hỗ trợ.');
+      } finally {
+        polling = false;
+      }
+    };
+    void fetchSupport();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchSupport();
+    }, 4500);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [filmId, open]);
+
+  useEffect(() => {
+    if (open) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, open]);
+
+  async function sendSupport(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = draft.trim();
+    if (!cleaned || sendController.current) return;
+    const requestId = pendingSend.current?.text === cleaned ? pendingSend.current.requestId : crypto.randomUUID();
+    const controller = new AbortController();
+    pendingSend.current = { requestId, text: cleaned };
+    sendController.current = controller;
+    sendRevision.current += 1;
+    setSending(true);
+    setDraft('');
+    try {
+      const res = await apiFetch(`${API_BASE_URL}/api/films/${encodeURIComponent(filmId)}/support`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: requestId, text: cleaned }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (controller.signal.aborted) return;
+      pendingSend.current = null;
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== data.id),
+        { id: data.id, film: filmId, text: cleaned, reply: data.reply_text },
+      ]);
+    } catch {
+      if (!controller.signal.aborted) {
+        toast.error('Không gửi được yêu cầu hỗ trợ. Vui lòng thử lại.');
+        setDraft((current) => current || cleaned);
+      }
+    } finally {
+      sendController.current = null;
+      if (!controller.signal.aborted) setSending(false);
+    }
+  }
+
+  return (
+    <>
+      {open && (
+        <section
+          role="dialog"
+          aria-label="Hỗ trợ"
+          className="fixed bottom-24 right-5 sm:right-6 z-40 w-[380px] max-w-[calc(100vw-2.5rem)] rounded-2xl border border-[#242D42] bg-[#121725] text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
+        >
+          <header className="flex items-center justify-between gap-2 border-b border-[#242D42] bg-[#0B0F19] px-4 py-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#F59E0B] text-[#0B0F19]">
+                <Headphones size={16} />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-sm font-bold text-white truncate">
+                  Hỗ trợ
+                </h3>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {filmTitle}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              aria-label="Đóng"
+            >
+              <X size={16} />
+            </button>
+          </header>
+
+          <div className="h-[340px] overflow-y-auto p-4 space-y-3 text-xs">
+            {loadError && <p className="text-amber-300">{loadError}</p>}
+            {!loadError && messages.length === 0 && (
+              <div className="rounded-xl border border-[#242D42] bg-[#0B0F19] p-3.5 text-slate-300">
+                <p className="font-semibold text-white">Xin chào! Bạn cần hỗ trợ gì?</p>
+              </div>
+            )}
+
+            {messages.map((m) => (
+              <div key={m.id} className="space-y-2">
+                <div className="ml-auto max-w-[85%] rounded-2xl bg-[#1E293B] px-3.5 py-2.5 text-slate-100 break-words">
+                  {m.text}
+                </div>
+                {m.reply && (
+                  <div className="mr-auto max-w-[90%] rounded-2xl border border-amber-500/30 bg-[#0B0F19] px-3.5 py-2.5 text-slate-200 break-words">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400 mb-1">
+                      Synapse AI
+                    </div>
+                    {m.reply}
+                  </div>
+                )}
+                {m.human_reply && (
+                  <div className="mr-auto max-w-[92%] rounded-2xl border border-emerald-500/40 bg-emerald-950/60 px-3.5 py-2.5 text-emerald-50 break-words">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 mb-1">
+                      Nhân viên hỗ trợ {m.reviewed_by ? `(${m.reviewed_by})` : ''} · Đã phản hồi
+                    </div>
+                    {m.human_reply}
+                  </div>
+                )}
+              </div>
+            ))}
+            <div ref={endRef} />
+          </div>
+
+          <form
+            onSubmit={(e) => void sendSupport(e)}
+            className="border-t border-[#242D42] bg-[#0B0F19] p-3 flex items-center gap-2"
+          >
+            <input
+              type="text"
+              maxLength={500}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="Nhập tin nhắn..."
+              className="flex-1 rounded-xl border border-[#242D42] bg-[#121725] px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-[#F59E0B] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={sending || !draft.trim()}
+              aria-label="Gửi"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#F59E0B] text-[#0B0F19] hover:bg-[#FBBF24] disabled:opacity-50"
+            >
+              <Send size={15} />
+            </button>
+          </form>
+        </section>
+      )}
+
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-label={open ? 'Đóng hỗ trợ' : 'Hỗ trợ'}
+        title="Hỗ trợ"
+        className="fixed bottom-6 right-5 sm:right-6 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-[#F59E0B] text-[#0B0F19] border-2 border-[#0B0F19] shadow-[0_14px_34px_rgba(0,0,0,0.55)] hover:bg-[#FBBF24] hover:scale-105 active:scale-95 transition-all"
+      >
+        {open ? <X size={22} /> : <Headphones size={24} />}
+      </button>
+    </>
   );
 }
 
@@ -1429,7 +1603,7 @@ function ViewerAccountModal({
       <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-700 bg-[#121725] p-6 text-slate-100 shadow-2xl space-y-6">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <FilmIcon size={18} className="text-amber-400" /> Tài khoản khán giả (@{user?.username || 'viewer'})
+            <FilmIcon size={18} className="text-amber-400" /> Tài khoản (@{user?.username || 'viewer'})
           </h2>
           <button
             type="button"
@@ -1454,13 +1628,13 @@ function ViewerAccountModal({
             />
           </label>
           <label className="block text-xs text-slate-300 space-y-1">
-            <span>Giới thiệu ngắn / Gu phim</span>
+            <span>Giới thiệu</span>
             <input
               type="text"
               maxLength={160}
               value={bio}
               onChange={(e) => setBio(e.target.value)}
-              placeholder="Ví dụ: Thích phim tâm lý, trinh thám tối cuối tuần"
+              placeholder="Gu phim của bạn..."
               className="w-full rounded-xl border border-slate-700 bg-[#0b0f19] px-3 py-2 text-sm text-white"
             />
           </label>

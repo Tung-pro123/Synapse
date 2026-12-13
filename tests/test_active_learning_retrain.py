@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -34,6 +36,7 @@ from services.streaming.sentiment_absa import (
 )
 from services.streaming.sentiment_retrain import (
     _mark_consumed_watermark_chunked,
+    _single_instance_lock,
     count_unconsumed_active_samples,
     run_retrain_pipeline,
 )
@@ -270,6 +273,27 @@ class ActiveLearningRetrainTests(unittest.TestCase):
             sentiment_runtime._CACHED_BUNDLE.clear()
             sentiment_runtime._CACHED_BUNDLE.update(self._saved_cache)
         self._tmp.cleanup()
+
+    def test_retrain_lock_excludes_another_process_and_releases(self) -> None:
+        lock_path = self.tmp_dir / "retrain.lock"
+        program = (
+            "from pathlib import Path; import sys\n"
+            "from services.streaming.sentiment_retrain import _single_instance_lock\n"
+            "with _single_instance_lock(Path(sys.argv[1])) as acquired:\n"
+            "    print('acquired' if acquired else 'busy')\n"
+        )
+        with _single_instance_lock(lock_path) as acquired:
+            self.assertTrue(acquired)
+            result = subprocess.run(
+                [sys.executable, "-c", program, str(lock_path)], capture_output=True, text=True,
+                check=True, timeout=15,
+            )
+            self.assertEqual(result.stdout.strip(), "busy")
+        result = subprocess.run(
+            [sys.executable, "-c", program, str(lock_path)], capture_output=True, text=True,
+            check=True, timeout=15,
+        )
+        self.assertEqual(result.stdout.strip(), "acquired")
 
     def test_consumption_skips_stale_or_removed_labels(self) -> None:
         first, stale, removed = _seed_db_absa_rows(self.dash_db, n_gold=3, n_silver=0, prefix="REV")

@@ -1,5 +1,5 @@
 import { apiFetch } from '../lib/api';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Bar,
   BarChart,
@@ -15,7 +15,7 @@ import {
 import { Loader2, Plug, PlugZap, Radio } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { formatPlatformName, formatTopic } from '@/lib/formatters';
 import { useTitleCatalog } from '@/lib/catalog';
@@ -153,7 +153,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
   const seenSocket = useRef(0);
   const seenIds = useRef(new Set<string>());
 
-  const buildDateQs = () => {
+  const buildDateQs = useCallback(() => {
     const params = new URLSearchParams();
     if (dateRange) {
       const start = new Date(dateRange.from.getFullYear(), dateRange.from.getMonth(), dateRange.from.getDate());
@@ -162,20 +162,20 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
       params.set('end_date', end.toISOString());
     }
     return params;
-  };
+  }, [dateRange]);
 
-  const buildFilterQs = (_includeBucket = true) => {
+  const buildFilterQs = useCallback(() => {
     const params = buildDateQs();
     if (platformFilter !== 'all') params.set('platform', platformFilter);
     if (sentimentFilter !== 'all') params.set('sentiment', sentimentFilter);
     if (filmFilter.trim()) params.set('film', filmFilter.trim());
     if (episodeFilter.trim()) params.set('episode', episodeFilter.trim());
     return params;
-  };
+  }, [buildDateQs, platformFilter, sentimentFilter, filmFilter, episodeFilter]);
 
-  const fetchOverview = async () => {
+  const fetchOverview = useCallback(async () => {
     try {
-      const qs = buildFilterQs(true).toString();
+      const qs = buildFilterQs().toString();
       const res = await apiFetch(`${API_BASE_URL}/api/analytics/overview?${qs}`);
       if (res.ok) {
         setOverview(await res.json());
@@ -184,7 +184,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
     } catch {
       // ignore transient overview errors
     }
-  };
+  }, [buildFilterQs]);
 
   const refreshWssStatus = async () => {
     try {
@@ -241,18 +241,18 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
       }
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [dateRange]);
+  }, [buildDateQs]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void fetchOverview();
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [dateRange, platformFilter, sentimentFilter, filmFilter, episodeFilter]);
+  }, [fetchOverview]);
 
   useEffect(() => {
     if (statsLoaded) onStatsChange?.(stats);
-  }, [stats, statsLoaded]);
+  }, [stats, statsLoaded, onStatsChange]);
 
   useEffect(() => {
     if (inbox.length < seenSocket.current) seenSocket.current = 0;
@@ -329,7 +329,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
     if (resolved) {
       setStats((prev) => ({ ...prev, pending_escalations: Math.max(0, prev.pending_escalations - 1) }));
     }
-  }, [inbox, dateRange]);
+  }, [inbox, dateRange, fetchOverview]);
 
   const handleConnectWss = async (e: FormEvent) => {
     e.preventDefault();
@@ -667,14 +667,7 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
       {/* Time-Series Chart (AI Analytics Tall Capsule Style) */}
       <Card className="border-border shadow-none rounded-xl">
         <CardHeader className="pb-4 flex flex-wrap flex-row items-center justify-between gap-3">
-          <div>
-            <CardTitle className="text-base font-semibold">Lưu lượng tương tác theo thời gian</CardTitle>
-            <CardDescription className="text-xs mt-0.5">
-              {overview?.timeline_grain === 'hour'
-                ? 'Nhóm theo giờ vì kỳ đang chọn không quá 48 giờ. Bình luận mới trong kỳ cộng vào cột mới nhất.'
-                : 'Nhóm theo ngày vì kỳ đang chọn dài hơn 48 giờ. Bình luận mới trong kỳ cộng vào cột mới nhất.'}
-            </CardDescription>
-          </div>
+          <CardTitle className="text-base font-semibold">Lưu lượng tương tác theo thời gian</CardTitle>
           <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-zinc-300 dark:bg-zinc-600" /> Tổng tương tác
@@ -751,9 +744,6 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
         <Card className="border-border shadow-sm flex flex-col">
           <CardHeader className="pb-3">
             <CardTitle className="text-base font-semibold">Phân bổ theo chủ đề</CardTitle>
-            <CardDescription className="text-xs">
-              Tỷ trọng các nhóm câu hỏi khán giả gửi về
-            </CardDescription>
           </CardHeader>
           <CardContent className="flex-1">
             {topicData.length === 0 ? (
@@ -791,9 +781,6 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
         <Card className="border-border shadow-sm flex flex-col">
           <CardHeader className="pb-2">
             <CardTitle className="text-base font-semibold">Tỷ lệ nền tảng</CardTitle>
-            <CardDescription className="text-xs">
-              Phân bổ tương tác giữa YouTube, Facebook và TikTok
-            </CardDescription>
           </CardHeader>
           <CardContent className="flex-1 flex flex-col justify-between gap-4">
             {platformData.length === 0 ? (
@@ -858,9 +845,6 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
         <Card className="border-border shadow-sm">
           <CardHeader className="pb-3">
             <CardTitle className="text-base font-semibold">Độ tin cậy &amp; Tỷ lệ cần hỗ trợ</CardTitle>
-            <CardDescription className="text-xs">
-              Thống kê phân tầng độ tin cậy và tỷ lệ chuyển nhân viên trên toàn bộ {overviewTotal.toLocaleString('vi-VN')} bản ghi khớp bộ lọc
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-3 gap-3">
@@ -910,9 +894,6 @@ export default function LiveMetrics({ inbox, dateRange, onNavigateTab, onStatsCh
         <Card className="border-border shadow-sm">
           <CardHeader className="pb-3">
             <CardTitle className="text-base font-semibold">Phân bổ theo Phim &amp; Tập</CardTitle>
-            <CardDescription className="text-xs">
-              Top phim và số tập được khán giả hỏi nhiều nhất trong bộ lọc hiện tại
-            </CardDescription>
           </CardHeader>
           <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div className="space-y-2">

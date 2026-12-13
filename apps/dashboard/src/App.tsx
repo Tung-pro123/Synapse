@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Bell, LogOut, Moon, PanelLeft, Sun, User } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -7,20 +7,21 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useWebSocket } from './hooks/useWebSocket';
 import { API_BASE_URL, DEFAULT_PREFERENCES, WS_URL, type AppPreferences, type DashboardStats, type UserProfile } from './types';
 import AuthPage from './components/AuthPage';
-import FilmPage from './components/FilmPage';
 import LandingPage from './components/LandingPage';
-import LiveRoomPage from './components/LiveRoomPage';
 import { apiFetch } from './lib/api';
-import ConversationsView from './components/ConversationsView';
 import DateRangePicker, { type DateRange } from './components/DateRangePicker';
-import DemoEvaluation from './components/DemoEvaluation';
 import ErrorPage, { DashboardErrorBoundary } from './components/ErrorPage';
-import EscalationQueue from './components/EscalationQueue';
-import LiveMetrics from './components/LiveMetrics';
-import ProfileSettings from './components/ProfileSettings';
 import Sidebar, { type NavTab } from './components/Sidebar';
-import TrendsAnalytics from './components/TrendsAnalytics';
-import WssIdempotencyLogs from './components/WssIdempotencyLogs';
+
+const FilmPage = lazy(() => import('./components/FilmPage'));
+const LiveRoomPage = lazy(() => import('./components/LiveRoomPage'));
+const ConversationsView = lazy(() => import('./components/ConversationsView'));
+const DemoEvaluation = lazy(() => import('./components/DemoEvaluation'));
+const EscalationQueue = lazy(() => import('./components/EscalationQueue'));
+const LiveMetrics = lazy(() => import('./components/LiveMetrics'));
+const ProfileSettings = lazy(() => import('./components/ProfileSettings'));
+const TrendsAnalytics = lazy(() => import('./components/TrendsAnalytics'));
+const WssIdempotencyLogs = lazy(() => import('./components/WssIdempotencyLogs'));
 
 const TAB_TITLES: Record<NavTab, string> = {
   live: 'Giám sát trực tiếp',
@@ -54,6 +55,10 @@ function getInitialTab(): NavTab {
 }
 
 export function App() {
+  return <Suspense fallback={<p role="status" className="p-6 text-sm">Đang tải…</p>}><SynapseApp /></Suspense>;
+}
+
+function SynapseApp() {
   const [activeTab, setActiveTab] = useState<NavTab>(getInitialTab);
   const [preferences, setPreferences] = useState<AppPreferences>(() => {
     try {
@@ -73,6 +78,9 @@ export function App() {
   );
   const [publicView, setPublicView] = useState<'landing' | 'login' | 'register'>(getInitialPublicView);
   const [pendingEscalations, setPendingEscalations] = useState(0);
+  const updatePending = useCallback((stats: DashboardStats) => {
+    setPendingEscalations(stats.pending_escalations);
+  }, []);
   const [dateRange, setDateRange] = useState<DateRange | null>(null);
   const isOperator = user?.role === 'admin' || user?.role === 'operator';
   const { isConnected, inbox } = useWebSocket(WS_URL, isOperator && token ? token : null);
@@ -416,9 +424,7 @@ export function App() {
                 inbox={inbox}
                 dateRange={dateRange}
                 onNavigateTab={setActiveTab}
-                onStatsChange={(s: DashboardStats) => {
-                  setPendingEscalations(s.pending_escalations);
-                }}
+                onStatsChange={updatePending}
               />
             )}
             {activeTab === 'trends' && (

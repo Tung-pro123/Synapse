@@ -277,13 +277,15 @@ def _resolve_bundle_slot_and_paths(
     router_path: Path | None = None,
     device: str | None = None,
     manifest_path: Path | None = None,
+    *,
+    read_manifest: bool = True,
 ) -> tuple[str, Path, Path, str, str | None]:
     env_model = os.getenv("SYNAPSE_ABSA_MODEL_DIR", "").strip()
     env_router = os.getenv("SYNAPSE_ABSA_ROUTER_PATH", "").strip()
     req_dev = (device or os.getenv("SYNAPSE_ABSA_DEVICE") or "auto").strip().lower()
     m_path = _resolve_manifest_path(manifest_path)
 
-    manifest = _read_active_manifest(m_path) if (model_dir is None and not env_model) else None
+    manifest = _read_active_manifest(m_path) if (read_manifest and model_dir is None and not env_model) else None
     run_id = str(manifest.get("run_id") or "") if manifest else None
 
     if model_dir is not None:
@@ -305,7 +307,7 @@ def _resolve_bundle_slot_and_paths(
         resolved_router_path = DEFAULT_ROUTER_PATH
 
     if model_dir is None and not env_model:
-        slot_key = f"active|{m_path.resolve()}|{env_router}|{req_dev}"
+        slot_key = f"active|{m_path.resolve()}|{router_path or env_router}|{req_dev}"
     else:
         slot_key = f"{resolved_model_dir.resolve()}|{resolved_router_path.resolve()}|{req_dev}"
     return slot_key, resolved_model_dir, resolved_router_path, req_dev, (run_id or None)
@@ -376,27 +378,23 @@ def _load_runtime_bundle(
     """Lazy-load cached ViSoBERT checkpoint and optional RouteLLM classifier (O(1) hot path)."""
     if os.getenv("SYNAPSE_ABSA_ENABLED", "1").strip() == "0":
         return None
-    slot_key, resolved_model_dir, resolved_router_path, req_dev, run_id = _resolve_bundle_slot_and_paths(
-        model_dir=model_dir,
-        router_path=router_path,
-        device=device,
-        manifest_path=manifest_path,
-    )
+    path_args = {"model_dir": model_dir, "router_path": router_path, "device": device, "manifest_path": manifest_path}
+    slot_key, *_ = _resolve_bundle_slot_and_paths(**path_args, read_manifest=False)
     with _RUNTIME_LOCK:
         cached = _CACHED_BUNDLE.get(slot_key)
         if cached is not None:
             return cached
 
-    ckpt_file = resolved_model_dir / "best_model.pt"
-    tok_dir = resolved_model_dir / "tokenizer"
-    if not (ckpt_file.is_file() and tok_dir.is_dir()):
-        return None
-
     with _LOAD_LOCK:
+        slot_key, resolved_model_dir, resolved_router_path, req_dev, run_id = _resolve_bundle_slot_and_paths(**path_args)
         with _RUNTIME_LOCK:
             cached = _CACHED_BUNDLE.get(slot_key)
             if cached is not None:
                 return cached
+        ckpt_file = resolved_model_dir / "best_model.pt"
+        tok_dir = resolved_model_dir / "tokenizer"
+        if not (ckpt_file.is_file() and tok_dir.is_dir()):
+            return None
         try:
             bundle = _build_bundle_from_disk(
                 resolved_model_dir,
@@ -501,6 +499,10 @@ def activate_prepared_candidate(run_id: str) -> dict[str, Any]:
         current = _read_active_manifest(manifest_path) or {}
         if current.get("run_id") not in {prepared.get("previous_run_id"), run_id}:
             raise ValueError("Active model changed after candidate preparation")
+        with _RUNTIME_LOCK:
+            cached = _CACHED_BUNDLE.get(slot_key)
+            if current.get("run_id") == run_id and cached and cached.get("run_id") == run_id:
+                return {"reloaded": True, "run_id": run_id, "model_dir": str(model_dir), "router_path": str(router_path)}
         new_bundle = _build_bundle_from_disk(model_dir, router_path, device, run_id=run_id, warmup=True)
         # Keep inference on the old in-memory bundle until the disk pointer is durable.
         if current.get("run_id") != run_id:
