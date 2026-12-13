@@ -1,91 +1,136 @@
-# Synapse
+# Synapse — Nền tảng AI Phân tích Bình luận & Hỗ trợ Cộng đồng Phim
 
-**Bắt đầu ở đây khi tiếp quản dự án:** [Bối cảnh sản phẩm, kiến trúc, hướng dẫn chạy và tiến trình](docs/ban-giao-synapse.md). Tài liệu ghi rõ phần đã có trên GitHub, phần đang phát triển trong workspace và kế hoạch phòng live.
+**Cuộc thi:** HUTECH IT Got Talent — Bảng D  
+**Tên đề tài:** *Synapse - Nền tảng AI phân tích bình luận và hỗ trợ phản hồi cho cộng đồng phim*  
+**Trải nghiệm sản phẩm:** **SynapseCinema** (Khán giả) & **LumaPlay Command Center** (Quản trị & AI)
 
-## Nền tảng ban đầu từ SEAL Hackathon
+---
 
-Synapse chuẩn bị cho Track 2 **AI Response Engine**. Luồng mẫu nhận tương tác, giới hạn tải gọi AI, ghi kết quả và đưa tương tác vào một trong ba nhánh `reply`, `ignore`, `escalate`. [Hợp đồng JSON nội bộ](contracts/message_contract.json) là bản dùng để tích hợp trong lúc chờ đề BTC.
+## 1. Giới thiệu bài toán & Điểm nhấn công nghệ
 
-Đề chính thức hướng đến trợ lý LumaPlay trả lời theo tài liệu, lịch sử cập nhật và ngữ cảnh hội thoại. [Trạng thái dự án và cách chạy Kafka](docs/trang-thai-du-an-track-2.md) · [Phân tích đề LumaPlay](docs/phan-tich-de-thi-track-2.md) · [Dashboard X-Ray](apps/dashboard/README.md)
+Các nền tảng xem phim và phòng chiếu trực tuyến thường gặp ba vấn đề lớn khi tương tác cộng đồng tăng cao: bình luận chứa nhiều ý trái chiều hoặc mỉa mai dễ bị đếm nhầm (ví dụ: *"Hay ghê, app văng ba lần 🙃. Nhạc phim thì cuốn thật. Tập sau mấy giờ chiếu?"*), trợ lý tự động hay spam dưới lời khen hoặc trả lời sai mốc thời gian phát sóng, và quy trình xử lý sự cố/báo cáo giữa khán giả với nhân viên bị đứt quãng.
 
-## Chạy thử ngay
+**Synapse** giải quyết trọn vẹn quy trình từ **Khán giả -> AI -> Nhân viên vận hành**:
 
-Cả đội có thể bắt đầu bằng một lệnh diễn tập và dùng bảng phân công cho giờ đầu khi nhận đề. [Kế hoạch trước ngày thi](docs/ke-hoach-truoc-ngay-thi.md)
+1. **Hiểu sâu bình luận tiếng Việt với Hybrid ABSA v2 (`ViSoBERT + Selective Classification + Gemini`):**
+   - Phân tích đồng thời **7 khía cạnh** (`Phim nói chung`, `Cốt truyện`, `Diễn xuất`, `Đạo diễn`, `Âm nhạc`, `Hình ảnh`, `Trải nghiệm phát / playback`) và **4 ý định** (`opinion`, `schedule_question`, `question`, `other`), gắn **bằng chứng nguyên văn theo từng mệnh đề**.
+   - Tách bạch rõ khen nội dung phim với phản ánh lỗi kỹ thuật ứng dụng; tự chuyển các ca khó (mỉa mai, phủ định tinh vi, độ tin cậy `< 0,65`) sang LLM `gemini-3.5-flash-lite` qua bộ xoay vòng key `RotatingLLMClient`.
+2. **Hỏi đáp RAG theo thời điểm thực & Guardrails (`M3 -> M1 -> M2 -> M4`):**
+   - Giải mã ngữ cảnh hội thoại nhiều lượt (*"Tập đó chiếu kênh nào?"*), truy xuất theo mốc hiệu lực thời gian thực (`UTC+7`, chặn `FUTURE_LEAK` và tài liệu hết hạn), kiểm chứng 7 bước trước khi trả lời.
+   - Dưới bình luận công khai `/phim`: tự động im lặng trước lời khen đơn thuần, chỉ đăng phản hồi sạch (ẩn mã nguồn nội bộ) khi khán giả hỏi lịch/gói cước/hỗ trợ, hoặc mời mở chat riêng nếu liên quan giao dịch/tài khoản.
+3. **Không gian Xem phim, Phòng chiếu Live & Kiểm duyệt khép kín:**
+   - **Khán giả (`/phim`, `/live`):** Giao diện **SynapseCinema** tìm/gợi ý phim từ danh mục 540 tác phẩm, phát video mẫu, xem danh sách tập & lịch phát sóng, lưu Watchlist & khôi phục mốc giây xem dở, đánh dấu/che Spoiler, báo cáo bình luận vi phạm, chat CSKH 2 chiều và tham gia **Phòng chiếu Live (`/live`)** hỗ trợ WebSocket bù tin nhắn tự động sau mất mạng (`after_seq`).
+   - **Vận hành & Active Learning:** Hàng đợi SQLite bền vững `absa_jobs` (tự phục hồi sau restart), khóa `human_verified` chống ghi đè, tab **Báo cáo cộng đồng** (Che Spoiler / Gỡ bình luận khỏi thống kê ABSA), hàng đợi **CSKH 2 chiều**, xuất dữ liệu `.jsonl` cho vòng tái huấn luyện `ViSoBERT` & `RouteLLM`.
 
-Tài liệu chung của Tùng, Bình và Nhật bao gồm cách chọn kiến trúc, số worker, giải pháp AI và cách đánh giá theo đề. [Công nghệ và cách làm Track 2](docs/cong-nghe-va-cach-lam-track-2.md)
+---
 
-Mở PowerShell tại thư mục gốc repo. Phần batch chạy với Python 3.10 trở lên và AI mẫu theo từ khóa.
+## 2. Kiến trúc thư mục
 
-```powershell
-python -m services.streaming simulate --output tmp/demo-input.jsonl
-python -m services.streaming batch tmp/demo-input.jsonl --run-id demo-batch --output tmp/demo-output.jsonl --failures-output tmp/demo-failures.jsonl
-python -m services.streaming eval tmp/demo-output.jsonl data/samples/demo-labels.jsonl
-```
+| Thành phần | Công nghệ chính | Vị trí |
+| --- | --- | --- |
+| **Giao diện Web** | React 19, TypeScript, Vite, Tailwind CSS, Recharts | [apps/dashboard/](apps/dashboard/) |
+| **API & Real-time** | FastAPI, aiosqlite, Pydantic, WebSocket (`/ws/dashboard`, `/ws/rooms/{room_id}`) | [services/sync_and_eval/](services/sync_and_eval/) |
+| **AI Engine (RAG M1–M4)** | BM25 tiếng Việt, Ollama embeddings (tùy chọn), Gemini Pool & Ollama fallback | [services/ai_engine/](services/ai_engine/) |
+| **Hybrid ABSA & Dữ liệu** | PyTorch `uitnlp/visobert`, Selective/RouteLLM router, App Store/TMDB/YouTube collectors, Kafka | [services/streaming/](services/streaming/), [infra/](infra/) |
+| **Kho tri thức & Đánh giá** | 540 phim, 3.097 tập, 3.098 lịch chiếu, `3.663` tri thức, 30 nhóm Contrast Sets | [data/](data/), [scripts/review-sentiment.html](scripts/review-sentiment.html) |
+| **Kiểm thử tự động & CI** | Python `unittest` (`77` tests), `oxlint`, `tsc` + `vite build`, GitHub Actions | [tests/](tests/), [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 
-Sáu tương tác mẫu cho ra hai `reply`, một `ignore`, hai `escalate` và một lỗi hết lượt thử. Một trong hai `reply` thành công sau retry. Lệnh `eval` so sánh `action` với năm nhãn mẫu, tính cả dự đoán bị thiếu vào mẫu số và in bảng nhầm lẫn. Các nhãn này minh họa cách đánh giá.
+---
 
-Chạy lại các test bằng `python -m unittest discover -s tests -v`.
+## 3. Kết quả đo kiểm hệ thống
 
-### Đánh giá & kiểm thử (Module 03)
+### Phân tích cảm xúc & ý định (`splits-v2/test`, `n = 1.196` & `Contrast Sets` 60 câu / 30 nhóm)
 
-Bộ test độc lập được lưu tách biệt tại [data/eval/](data/eval/) gồm 2 tập chính:
-- `data/eval/testset_core_v1.json` (10 ca: giá gói, lịch phát sóng, time-travel tại điểm cắt `18:00`, khuyến mãi, mã lỗi, coreference & từ chối ngoài KB).
-- `data/eval/testset_policy_v1.json` (10 ca: hoàn tiền, bảo mật/OTP, pháp lý/bản quyền, spam, lịch chưa công bố/thiếu tập, đa lượt `conversation_history`, clarify `POL010`).
+| Hệ thống | Tỉ lệ gọi LLM | `Contrast Sets` đúng | `any-film-praise` F1 | `film6` Macro-F1 | `playback` Macro-F1 | Composite Loss |
+| --- | --- | --- | --- | --- | --- | --- |
+| Luật cơ sở (`review_rules_v1`) | `0%` | `13/30` nhóm | `0,3974` *(v1)* | — | — | — |
+| `ViSoBERT v2` local (`2,27 ms/câu`) | `0%` | `25/30` nhóm (`55/60`) | `0,8908` *(subset)* | `0,5786` | `0,7451` | `0,1412` |
+| `Gemini 3.5 Flash-Lite` thuần | `100%` | `30/30` nhóm (`60/60`) | `0,9587` | `0,5979` | — | `0,1226` |
+| **`ViSoBERT v2 + Selective (tau=0,65)`** | **`30%`** | **`30/30` nhóm** *(ở 35%)* | **`0,9508`** | **`0,6413`** | **`0,8375`** | **`0,1079`** |
 
-Chạy kiểm thử và đánh giá tự động:
+- **Kiểm thử hồi quy RAG (`core_v1` & `policy_v1`):** đạt **10/10 PASS (100%)** trên cả hai tập `core_v1` (`F1 = 0,739`) và `policy_v1` (`F1 = 0,815`).
+- **Kiểm thử tự động toàn repo:** `77/77` unit & E2E integration tests đạt (`test_ai_engine.py`, `test_dashboard_api.py`, `test_hybrid_search.py`, `test_module_api.py`, `test_pipeline.py`, `test_sentiment_*.py`, `test_track_receiver.py`, `test_viewer_product_loops.py`), `oxlint` `0` cảnh báo, `vite build` đạt.
 
-```powershell
-# Chạy toàn bộ unit + integration + regression tests (33 tests)
-python -m unittest discover -s tests -v
+---
 
-# Chạy CLI đánh giá so sánh System vs Baseline (BM25 thuần) + xuất báo cáo Markdown
-python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine deterministic --report docs/eval_report_latest.md --min-pass-rate 0.8
+## 4. Cài đặt & Chạy thử trên Windows (PowerShell 5.1)
 
-# Đánh giá với mô hình Ollama qwen3:8b đang chạy cục bộ (ollama serve)
-python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine ollama --min-pass-rate 0.7
-```
-
-- Báo cáo kiểm thử đầy đủ (Data Validation 9 tiêu chí, kết quả `core_v1` & `policy_v1` trên `deterministic` và `ollama`, hồi quy & API): [docs/TEST_REPORT.md](docs/TEST_REPORT.md).
-- Quy trình CI/CD tự động: [.github/workflows/ci.yml](.github/workflows/ci.yml) tự chạy `unittest`, hồi quy `core_v1` & `policy_v1` (`--min-pass-rate 0.9`), upload artifact báo cáo và build `apps/dashboard` mỗi lần push/PR vào `main`.
-- Lưu ý test skip: 1 test (`test_kafka_outbox_is_durable_and_result_is_idempotent` trong `tests/test_track_receiver.py`) được đánh dấu `@unittest.skipUnless(..., "Install streaming/requirements.txt")` vì phụ thuộc `confluent_kafka` chỉ dùng khi chạy cụm Kafka/Docker trong `services/streaming/requirements.txt`.
-
-### Chạy cùng Kafka
-
-Cài và khởi động Docker Desktop, sau đó chạy các lệnh sau. Kafka UI tại [localhost:8080](http://localhost:8080) hiển thị input, phản hồi, escalation, sự kiện retry và tin lỗi.
-
+### Bước 1: Chuẩn bị môi trường (chạy một lần)
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r services/streaming/requirements.txt
-docker compose -f infra/docker-compose.yml up -d
-.\.venv\Scripts\python.exe -m services.streaming publish tmp/demo-input.jsonl
-.\.venv\Scripts\python.exe -m services.streaming worker --run-id demo-stream --workers 3 --idle-seconds 15
-python -m services.streaming export --run-id demo-stream --output tmp/demo-stream-output.csv
-python -m services.streaming export --run-id demo-stream --failures --output tmp/demo-stream-failures.jsonl
+.\.venv\Scripts\python -m pip install -r apps/dashboard/requirements.txt -r services/sync_and_eval/requirements.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+
+cd apps/dashboard; npm.cmd ci; cd ../..
 ```
+> Điền `GEMINI_API_KEYS` (hoặc cấu hình Ollama local) trong `.env`. File `.env` và thư mục `tmp/` luôn nằm ngoài Git.
 
-Bỏ `--idle-seconds` để worker tiếp tục nghe. Dùng `--run-id demo-replay` để đọc lại các input còn lưu trên broker và ghi một lần chạy riêng. Chạy lại với cùng `--run-id` và cùng SQLite để tiếp tục từ offset cũ. [Chi tiết cách chạy và xử lý lỗi](services/streaming/README.md)
+### Bước 2: Khởi động Full Stack (mở 3 terminal PowerShell tại thư mục gốc repo)
 
-Để giả lập 10.000 input, dùng `simulate --count 10000 --namespace load --output tmp/load.jsonl`. Với dữ liệu giả, đặt `--retry-delay 0` để đo khả năng đưa tin qua pipeline nhanh hơn. Dùng topic đầu vào riêng nếu muốn lần chạy này chỉ đọc bộ test tải.
+1. **Terminal 1 — AI Collector & Engine (cổng `8768`):**
+   ```powershell
+   .\.venv\Scripts\python -m apps.dashboard --port 8768 --db tmp/track2-events.sqlite3
+   ```
+   *(Chế độ hoàn toàn offline không cần internet: chạy `ollama serve` rồi thêm `--llm-provider ollama --llm-model qwen3:8b`.)*
 
-## Khi nhận đề BTC
+2. **Terminal 2 — FastAPI Backend & WebSocket Server (cổng `8000`):**
+   ```powershell
+   $env:SYNAPSE_TRACK_URL="http://127.0.0.1:8768"; $env:SYNAPSE_LLM_URL="http://127.0.0.1:8768"; $env:SYNAPSE_TRACK_DB="tmp/track2-events.sqlite3"
+   .\.venv\Scripts\python -m uvicorn services.sync_and_eval.dashboard_api:app --env-file .env --host localhost --port 8000
+   ```
 
-Xem [các phương án cho Track 2](services/ai_engine/track2.md) để chọn mô hình, phương thức chạy và cách đo theo đầu ra BTC yêu cầu. Xem nhanh tên cột bằng `python -m services.sync_and_eval.inspect_data tmp/demo-input.jsonl`. Thêm `--text-field text --id-field message_id` để đếm dòng lỗi hoặc ID lặp. Với file nhãn mẫu, thử `python -m services.sync_and_eval.inspect_data data/samples/demo-labels.jsonl --label-field action`.
+3. **Terminal 3 — Frontend React / Vite (cổng `5180`):**
+   ```powershell
+   cd apps/dashboard; npm.cmd run dev
+   ```
 
-1. **Tùng** đọc vài dòng thật, xác định cột ID, nội dung, hội thoại và cách nộp. Map tên cột qua CLI. Dùng `batch` để ra file sớm nếu BTC chấm file, hoặc nối `worker` nếu bài cần chạy luồng liên tục.
-2. **Bình** chốt nhãn nào hệ thống được nhận, nhãn nào phải dự đoán, rồi nối hàm AI hoặc endpoint HTTP. Chuyển nhãn nội bộ sang nhãn BTC tại lớp xuất theo đề.
-3. **Nhật** dùng tập có nhãn để kiểm tra đầu ra, chọn vài ca demo và đọc kết quả từ Kafka UI hoặc file export. Nếu BTC chấm chất lượng câu trả lời, bổ sung tiêu chí của BTC vào bộ đánh giá.
-4. Cả đội chạy vài dòng theo đúng định dạng nộp trước khi chạy toàn bộ. Giữ ID gốc và kiểm tra số dòng thành công, số dòng lỗi và thứ tự nếu BTC chấm theo thứ tự.
+### Bước 3: Truy cập các màn hình chính
+- **Trang giới thiệu & Đăng nhập:** `http://localhost:5180/` · `http://localhost:5180/login`
+- **Khán giả xem phim & bình luận:** `http://localhost:5180/phim`
+- **Phòng chiếu Live (Watch Party):** `http://localhost:5180/live`
+- **API Health & Swagger:** `http://localhost:8000/health` · `http://localhost:8000/docs`
 
-Ví dụ ánh xạ một file CSV giả định nếu cột `id`, `session` và `comment` là đầu vào. Cờ `--context-field` dùng cho một cột BTC cho phép dùng lúc dự đoán.
+> Làm theo từng bước click chi tiết cho cả hai vai trò (`viewer` và `operator`) tại [Kịch bản kiểm thử E2E](docs/kich-ban-kiem-thu-e2e.md).
+
+---
+
+## 5. Kiểm thử, Đánh giá & Thu thập dữ liệu
 
 ```powershell
-python -m services.streaming batch data/samples/input.csv --run-id official-v1 --field message_id=id --field conversation_id=session --field text=comment --context-field intent_hint --handler services.ai_engine.engine:respond --output tmp/submission.csv --failures-output tmp/submission-errors.jsonl
+# Chạy toàn bộ test suite (Backend, AI Engine, ABSA, Moderation, Live Room)
+$env:HF_HUB_DISABLE_SYMLINKS_WARNING = "1"
+.\.venv\Scripts\python -m unittest discover -s tests -v
+
+# Kiểm tra lint & build Frontend
+cd apps/dashboard; npm.cmd run lint; npm.cmd run build; cd ../..
+
+# Chạy bộ đánh giá hồi quy RAG (core_v1 & policy_v1)
+.\.venv\Scripts\python -m services.sync_and_eval.evaluation --testset core_v1 --testset policy_v1 --engine deterministic --report tmp/eval_report_latest.md --min-pass-rate 0.9
+
+# Kéo đánh giá thật từ App Store VN (FPT Play, VieON, TV360, Galaxy Play) phục vụ Active Learning
+.\.venv\Scripts\python -m services.streaming.real_comments appstore --max-pages 4 --out tmp/sentiment-pilot/appstore-vn-real.jsonl
 ```
 
-`input.csv`, `intent_hint` và `services.ai_engine.engine:respond` là ví dụ, thay bằng tên thực tế khi tích hợp. `batch` giữ thứ tự input trong file kết quả. CSV xuất ra dùng các trường nội bộ, cần map schema nộp sau khi có đề. File lỗi giúp đối chiếu các ID chưa có kết quả.
+### Chạy cụm Kafka / Redpanda (tùy chọn streaming phân tán)
+```powershell
+.\.venv\Scripts\python -m pip install -r services/streaming/requirements.txt
+docker compose -f infra/docker-compose.yml up -d
+```
+Chi tiết vận hành Kafka worker, retry và DLQ xem tại [services/streaming/README.md](services/streaming/README.md).
 
-| Thành viên | Thư mục |
+---
+
+## 6. Tài liệu kỹ thuật & Phân công nhóm
+
+| Thành viên | Phụ trách chính |
 | --- | --- |
-| Tùng | [Streaming](services/streaming/) và [hạ tầng](infra/) |
-| Bình | [AI engine](services/ai_engine/) |
-| Nhật | [Demo](apps/dashboard/) và [đồng bộ, giả lập, đánh giá](services/sync_and_eval/) |
+| **Tùng** | ABSA tiếng Việt (`ViSoBERT`, `Selective`/`RouteLLM`), [Streaming & Collectors](services/streaming/), [Hạ tầng Kafka](infra/) |
+| **Bình** | [AI Engine (M1–M4 RAG, Time-Aware Retriever, Guardrails)](services/ai_engine/) |
+| **Nhật** | [Giao diện Web SynapseCinema & Dashboard](apps/dashboard/), [API, WebSocket & Đánh giá](services/sync_and_eval/) |
+
+Tài liệu chi tiết hơn trong thư mục `docs/`:
+- [Hồ sơ bàn giao tổng thể Synapse](docs/ban-giao-synapse.md)
+- [Báo cáo & tái lập module phân tích bình luận ABSA](docs/ban-giao-phan-tich-binh-luan.md)
+- [Quy tắc AI trả lời công khai dưới bình luận phim](docs/quy-tac-ai-tra-loi-binh-luan.md)
+- [Kế hoạch hoàn thiện sản phẩm](docs/ke-hoach-chuc-nang-con-thieu.md)
+- [Kịch bản kiểm thử E2E từng thao tác](docs/kich-ban-kiem-thu-e2e.md)
