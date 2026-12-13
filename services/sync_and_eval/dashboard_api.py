@@ -40,6 +40,7 @@ from services.streaming.sentiment_pilot import canonical as canonical_absa
 from services.streaming.sentiment_runtime import (
     aggregate_absa_rows,
     analyze_comment_absa,
+    activate_prepared_candidate,
     reload_runtime_bundle,
     summarize_absa_metrics,
 )
@@ -2845,9 +2846,14 @@ async def export_absa_active_learning(user: dict[str, Any] = Depends(get_current
     return {"count": len(records), "records": records}
 
 
+class AbsaReloadRequest(BaseModel):
+    run_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+
+
 @app.post("/api/analytics/absa/reload-model")
 async def reload_absa_runtime_model(
     request: Request,
+    body: AbsaReloadRequest | None = None,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Warm-preload promoted ViSoBERT/RouteLLM manifest and atomically swap pointer (0ms reader stall)."""
@@ -2865,6 +2871,8 @@ async def reload_absa_runtime_model(
         if user.get("role") not in {"operator", "admin"}:
             raise HTTPException(403, detail="Operator permission required")
     try:
+        if body is not None:
+            return await asyncio.to_thread(activate_prepared_candidate, body.run_id)
         info = await asyncio.to_thread(reload_runtime_bundle, warmup=True)
     except Exception as exc:
         raise HTTPException(422, detail=f"Failed to warm-reload ABSA model (kept active model): {exc}") from exc

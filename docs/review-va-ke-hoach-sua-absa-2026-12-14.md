@@ -111,6 +111,8 @@ for tau in (0, 0.5488, 0.65):
 4. Đề xuất API nhận run ID, nạp thử từ manifest ứng viên, giữ bộ cũ để quay lại. Kiểm tra phản hồi gồm `reloaded`, run ID, model và router đúng. Chỉ xác nhận thành công và cập nhật dấu đã dùng sau khi kiểm chứng. Nếu mất phản hồi, đối chiếu trạng thái runtime trước khi thử lại. Khi lỗi phải phục hồi cả RAM, manifest và trạng thái DB, kể cả khi khởi động lại. Nếu có nhiều worker cần xác nhận từng worker hoặc giới hạn chế độ tự động cho một worker.
 5. Test thiếu token, 401/422, timeout sau khi server đã đổi, trả 200 sai run ID, router v2 với model v3, file hỏng, lỗi DB giữa hai lô ghi, mất điện giả lập và nạp thành công. Tách lỗi reload khỏi test B bằng hai báo cáo hợp lệ. Chạy đồng thời nhiều lượt đọc để phát hiện trộn phiên bản. Không đưa token vào log.
 
+Mặc định lệnh retrain chỉ chuẩn bị ứng viên. Khi có chủ đích kích hoạt trên dashboard một worker, dùng `--promote --reload-url` với URL reload của dashboard và token loopback đã cấu hình. Nếu yêu cầu bị gián đoạn, dùng `--resume-run RUN_ID --reload-url` để xác nhận lại và ghi nhận mẫu. Lệnh resume dùng lại checkpoint và báo cáo, không chạy train. Máy huấn luyện và dashboard cần dùng chung thư mục ứng viên dưới thư mục manifest.
+
 ## F · Tách dữ liệu huấn luyện và kiểm định
 
 **Đã tái hiện** — Trong 10 Gold từng chuyển Gemini của fixture, 8 nằm trong train và 2 trong validation, cả 10 lại dùng chấm cổng hồi quy. Router còn dùng test để chọn chiến lược và ngưỡng. Một số nhãn do Gemini tạo cũng được dùng làm đáp án để chấm chính Gemini.

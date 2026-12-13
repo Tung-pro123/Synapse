@@ -763,14 +763,16 @@ class ActiveLearningRetrainTests(unittest.TestCase):
                     "evaluation": prev_report["evaluation"],
                 }
                 (output_dir / "best_model.pt").touch()
+                (output_dir / "tokenizer").mkdir()
+                (output_dir / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
                 (output_dir / "eval_report.json").write_text(json.dumps(rep), encoding="utf-8")
                 return rep
 
             return _train
 
-        def fake_router(*, router_out_path: Path, **_kw):
+        def fake_router(*, router_out_path: Path, model_dir: Path, **_kw):
             router_out_path.parent.mkdir(parents=True, exist_ok=True)
-            router_out_path.write_text(json.dumps({"recommendation": "adopt_routellm"}), encoding="utf-8")
+            router_out_path.write_text(json.dumps({"recommendation": "adopt_routellm", "backbone_model_dir": str(model_dir)}), encoding="utf-8")
             return {"recommendation": "adopt_routellm"}
 
         manifest_path = models_root / "active_manifest.json"
@@ -798,7 +800,16 @@ class ActiveLearningRetrainTests(unittest.TestCase):
 
         def fake_reload():
             reload_called["count"] += 1
-            return {"reloaded": True}
+            if reload_called["count"] == 1:
+                return {"ok": False, "status_code": 422}
+            def fake_bundle(model_dir, router_path, device, *, run_id, warmup):
+                self.assertTrue(warmup)
+                return {"model_dir": str(model_dir), "router_path": str(router_path), "run_id": run_id}
+            with (
+                patch.dict(os.environ, {"SYNAPSE_ABSA_MANIFEST_PATH": str(manifest_path)}),
+                patch.object(sentiment_runtime, "_build_bundle_from_disk", side_effect=fake_bundle),
+            ):
+                return sentiment_runtime.activate_prepared_candidate("v3_good")
 
         def reg_eval(model_dir: Path, rows: list[dict]):
             if "visobert-absa-v2" in str(model_dir):
@@ -818,11 +829,19 @@ class ActiveLearningRetrainTests(unittest.TestCase):
             router_fn=fake_router,
             regression_eval_fn=reg_eval,
             reload_fn=fake_reload,
+            promote=True,
+        )
+        self.assertEqual(win["status"], "pending_confirmation")
+        self.assertFalse(manifest_path.exists())
+        self.assertEqual(count_unconsumed_active_samples(self.dash_db)["total"], 205)
+        win = run_retrain_pipeline(
+            db_path=self.dash_db, models_root=models_root, manifest_path=manifest_path,
+            resume_run="v3_good", reload_fn=fake_reload,
         )
         self.assertEqual(win["status"], "promoted")
         self.assertTrue(manifest_path.is_file())
         self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8"))["run_id"], "v3_good")
-        self.assertEqual(reload_called["count"], 1)
+        self.assertEqual(reload_called["count"], 2)
         self.assertEqual(count_unconsumed_active_samples(self.dash_db)["total"], 0)
 
         # Verify POST /api/analytics/absa/reload-model RBAC + loopback token

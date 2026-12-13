@@ -17,11 +17,13 @@ from hashlib import sha256
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from services.ai_engine.llm_client import load_local_env
 from services.sync_and_eval.absa_schema import absa_migration_statements
@@ -481,19 +483,62 @@ def evaluate_promotion_gate(
     }
 
 
-def _notify_reload_endpoint(reload_url: str, *, reload_token: str | None = None, bearer_token: str | None = None) -> dict[str, Any]:
+def _notify_reload_endpoint(reload_url: str, *, run_id: str, reload_token: str | None = None, bearer_token: str | None = None) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     token = (reload_token or os.getenv("SYNAPSE_RELOAD_TOKEN") or "").strip()
     if token:
         headers["X-Synapse-Reload-Token"] = token
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
-    req = Request(reload_url, data=b"{}", headers=headers, method="POST")
+    req = Request(reload_url, data=json.dumps({"run_id": run_id}).encode("utf-8"), headers=headers, method="POST")
     try:
         with urlopen(req, timeout=30) as resp:
             return {"ok": True, "status_code": resp.status, "body": json.loads(resp.read().decode("utf-8") or "{}")}
     except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def _finish_prepared_candidate(
+    *,
+    db_path: Path,
+    prepared: dict[str, Any],
+    samples: list[dict[str, Any]],
+    reload_url: str | None,
+    reload_token: str | None,
+    reload_bearer_token: str | None,
+    reload_fn: Callable[[], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    run_id = prepared["run_id"]
+    if reload_fn is not None:
+        reply = reload_fn()
+    elif reload_url:
+        reply = _notify_reload_endpoint(
+            reload_url, run_id=run_id, reload_token=reload_token, bearer_token=reload_bearer_token
+        )
+    else:
+        raise ValueError("Promotion requires a dashboard reload endpoint")
+
+    ack = reply.get("body") if reply.get("ok") is True else reply
+    if not isinstance(ack, dict) or ack.get("reloaded") is not True or any(
+        ack.get(key) != prepared[key] for key in ("run_id", "model_dir", "router_path")
+    ):
+        return {"status": "pending_confirmation", "run_id": run_id, "reload": reply}
+
+    _mark_consumed_watermark_chunked(db_path, samples, run_id)
+    # Recover the full count if a previous attempt stopped after writing the watermark.
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        marked = conn.execute(
+            "SELECT COUNT(*) FROM comment_sentiment_analyses WHERE consumed_by_run_id = ?", (run_id,)
+        ).fetchone()[0]
+    _record_retrain_run(
+        db_path, run_id=run_id, started_at=prepared["started_at"], finished_at=_utc_now_iso(),
+        status="promoted", unconsumed_gold=sum(row["quality_tier"] == "gold" for row in samples),
+        unconsumed_silver=sum(row["quality_tier"] != "gold" for row in samples),
+        candidate_model_dir=prepared["model_dir"], candidate_router_path=prepared["router_path"],
+        metrics={"gate": prepared["gate"], "marked_consumed": marked, "reload": ack},
+        reason="PROMOTED_AND_CONFIRMED",
+    )
+    return {"status": "promoted", "run_id": run_id, "marked_consumed": marked, "reload": ack}
 
 
 def run_retrain_pipeline(
@@ -519,6 +564,8 @@ def run_retrain_pipeline(
     init_from_prev: bool = False,
     out_version: str | None = None,
     reload_url: str | None = None,
+    promote: bool = False,
+    resume_run: str | None = None,
     reload_token: str | None = None,
     reload_bearer_token: str | None = None,
     seed: int = 42,
@@ -531,13 +578,25 @@ def run_retrain_pipeline(
     """Execute full offline batch Active Learning retrain cycle with lock, threshold, gate & hot-reload."""
     started_at = _utc_now_iso()
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    run_id = out_version or f"v3_{ts_tag}"
+    run_id = resume_run or out_version or f"v3_{ts_tag}_{uuid4().hex[:10]}"
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
+        raise ValueError("Invalid run ID")
     resolved_manifest = manifest_path or (models_root / "active_manifest.json")
     lock_path = models_root / "retrain.lock"
 
     with _single_instance_lock(lock_path) as acquired:
         if not acquired:
             return {"status": "skipped", "run_id": run_id, "reason": "SKIPPED_ALREADY_RUNNING"}
+
+        cand_root = (models_root / "candidates" / run_id).resolve()
+        if resume_run:
+            prepared = json.loads((cand_root / "prepared.json").read_text(encoding="utf-8"))
+            split_manifest = json.loads((cand_root / "splits" / "manifest.json").read_text(encoding="utf-8"))
+            new_samples = [row for row in split_manifest["accepted_active_records"] if not row["consumed_by_run_id"]]
+            return _finish_prepared_candidate(
+                db_path=db_path, prepared=prepared, samples=new_samples, reload_url=reload_url,
+                reload_token=reload_token, reload_bearer_token=reload_bearer_token, reload_fn=reload_fn,
+            )
 
         counts = count_unconsumed_active_samples(db_path)
         n_gold, n_silver, n_total = counts["gold"], counts["silver"], counts["total"]
@@ -570,13 +629,12 @@ def run_retrain_pipeline(
         active_rows = export_active_learning_from_db(db_path, exclude_paths=exclude_paths)
         feedback_pairs = export_router_feedback_pairs_from_db(db_path, exclude_paths=exclude_paths)
 
-        cand_root = models_root / "candidates" / run_id
         cand_splits_dir = cand_root / "splits"
         cand_model_dir = cand_root / "visobert"
         cand_router_path = cand_root / "routellm.json"
         cand_router_report_path = cand_root / "router_report.json"
         feedback_path = cand_root / "router_feedback.jsonl"
-        cand_root.mkdir(parents=True, exist_ok=True)
+        cand_root.mkdir(parents=True, exist_ok=False)
         write_rows(feedback_path, feedback_pairs)
 
         _record_retrain_run(
@@ -735,60 +793,33 @@ def run_retrain_pipeline(
                     seed=seed,
                 )
 
-            # Step 7: Atomic Promotion, Chunked Watermark Update & Warm Hot-Reload
-            promoted_at = _utc_now_iso()
-            manifest_payload = {
+            from .sentiment_runtime import candidate_artifact_hashes
+
+            active = json.loads(resolved_manifest.read_text(encoding="utf-8")) if resolved_manifest.is_file() else {}
+            prepared = {
                 "run_id": run_id,
-                "promoted_at": promoted_at,
+                "started_at": started_at,
+                "previous_run_id": active.get("run_id"),
                 "model_dir": str(cand_model_dir),
                 "router_path": str(cand_router_path),
                 "splits_dir": str(cand_splits_dir),
-                "metrics_delta": gate_result["delta"],
                 "gate": gate_result,
                 "router_recommendation": router_report.get("recommendation"),
+                "artifacts": candidate_artifact_hashes(cand_root),
             }
-            _atomic_write_json(resolved_manifest, manifest_payload)
-
-            marked_rows = _mark_consumed_watermark_chunked(db_path, new_samples, run_id)
-
-            reload_info: dict[str, Any] | None = None
-            if reload_fn is not None:
-                reload_info = reload_fn()
-            elif reload_url:
-                reload_info = _notify_reload_endpoint(
-                    reload_url,
-                    reload_token=reload_token,
-                    bearer_token=reload_bearer_token,
-                )
-
+            _atomic_write_json(cand_root / "prepared.json", prepared)
             _record_retrain_run(
-                db_path,
-                run_id=run_id,
-                started_at=started_at,
-                finished_at=promoted_at,
-                status="promoted",
-                unconsumed_gold=n_gold,
-                unconsumed_silver=n_silver,
-                candidate_model_dir=str(cand_model_dir),
-                candidate_router_path=str(cand_router_path),
-                metrics={
-                    "gate": gate_result,
-                    "marked_consumed": marked_rows,
-                    "split_added": split_manifest["added_counts"],
-                    "reload": reload_info,
-                },
-                reason="PROMOTED_ALL_GATES_PASSED",
+                db_path, run_id=run_id, started_at=started_at, finished_at=None,
+                status="running", unconsumed_gold=n_gold, unconsumed_silver=n_silver,
+                metrics={"gate": gate_result}, reason="CANDIDATE_PREPARED",
             )
-            return {
-                "status": "promoted",
-                "run_id": run_id,
-                "manifest_path": str(resolved_manifest),
-                "model_dir": str(cand_model_dir),
-                "router_path": str(cand_router_path),
-                "marked_consumed": marked_rows,
-                "gate": gate_result,
-                "reload": reload_info,
-            }
+            if not promote:
+                return {"status": "candidate_ready", "run_id": run_id, "gate": gate_result}
+
+            return _finish_prepared_candidate(
+                db_path=db_path, prepared=prepared, samples=new_samples, reload_url=reload_url,
+                reload_token=reload_token, reload_bearer_token=reload_bearer_token, reload_fn=reload_fn,
+            )
         except Exception as exc:
             _record_retrain_run(
                 db_path,
@@ -829,6 +860,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init-from-prev", action="store_true")
     parser.add_argument("--out-version", default=None)
     parser.add_argument("--reload-url", default=None)
+    parser.add_argument("--promote", action="store_true")
+    parser.add_argument("--resume-run", default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -854,10 +887,12 @@ def main(argv: list[str] | None = None) -> int:
         init_from_prev=args.init_from_prev,
         out_version=args.out_version,
         reload_url=args.reload_url,
+        promote=args.promote,
+        resume_run=args.resume_run,
         seed=args.seed,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result["status"] in {"promoted", "skipped", "rejected"} else 1
+    return 0 if result["status"] in {"promoted", "skipped", "rejected", "candidate_ready"} else 1
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any
 import json
+from hashlib import sha256
+from tempfile import NamedTemporaryFile
 
 from services.ai_engine.feedback import film_review_sentiment
 from services.ai_engine.llm_client import RotatingLLMClient
@@ -294,10 +296,10 @@ def _resolve_bundle_slot_and_paths(
 
     if router_path is not None:
         resolved_router_path = Path(router_path)
-    elif env_router:
-        resolved_router_path = Path(env_router)
     elif manifest and manifest.get("router_path"):
         resolved_router_path = Path(str(manifest["router_path"]))
+    elif env_router:
+        resolved_router_path = Path(env_router)
     else:
         resolved_router_path = DEFAULT_ROUTER_PATH
 
@@ -447,6 +449,77 @@ def reload_runtime_bundle(
             "run_id": new_bundle.get("run_id"),
             "device": new_bundle["device"],
         }
+
+
+def candidate_artifact_hashes(directory: Path) -> dict[str, str]:
+    required = {"visobert/best_model.pt", "routellm.json"}
+    tokenizer_files = [
+        path for path in (directory / "visobert" / "tokenizer").rglob("*") if path.is_file()
+    ]
+    if not tokenizer_files:
+        raise ValueError("Candidate tokenizer is missing")
+    paths = sorted([*(directory / item for item in required), *tokenizer_files])
+    fingerprints = {}
+    for path in paths:
+        if not path.resolve().is_relative_to(directory.resolve()):
+            raise ValueError("Candidate artifact points outside candidate directory")
+        fingerprint = sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                fingerprint.update(chunk)
+        fingerprints[path.relative_to(directory).as_posix()] = fingerprint.hexdigest()
+    return fingerprints
+
+
+def activate_prepared_candidate(run_id: str) -> dict[str, Any]:
+    """Warm a prepared bundle and persist its pointer before publishing it in memory."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
+        raise ValueError("Invalid candidate run ID")
+    if os.getenv("SYNAPSE_ABSA_MODEL_DIR", "").strip():
+        raise ValueError("Explicit model override prevents candidate activation")
+
+    manifest_path = _resolve_manifest_path()
+    root = (manifest_path.parent / "candidates").resolve()
+    directory = (root / run_id).resolve()
+    if directory.parent != root:
+        raise ValueError("Invalid candidate directory")
+    prepared = json.loads((directory / "prepared.json").read_text(encoding="utf-8"))
+    model_dir, router_path = directory / "visobert", directory / "routellm.json"
+    if prepared["run_id"] != run_id or prepared["gate"].get("passed") is not True:
+        raise ValueError("Candidate has not passed evaluation")
+    if prepared["model_dir"] != str(model_dir) or prepared["router_path"] != str(router_path):
+        raise ValueError("Candidate artifacts do not match the prepared paths")
+
+    slot_key, _, _, device, _ = _resolve_bundle_slot_and_paths(manifest_path=manifest_path)
+    with _LOAD_LOCK:
+        if candidate_artifact_hashes(directory) != prepared["artifacts"]:
+            raise ValueError("Candidate artifacts changed after preparation")
+        router = json.loads(router_path.read_text(encoding="utf-8"))
+        if Path(router.get("backbone_model_dir", "")).resolve() != model_dir:
+            raise ValueError("Candidate model and router do not match")
+        current = _read_active_manifest(manifest_path) or {}
+        if current.get("run_id") not in {prepared.get("previous_run_id"), run_id}:
+            raise ValueError("Active model changed after candidate preparation")
+        new_bundle = _build_bundle_from_disk(model_dir, router_path, device, run_id=run_id, warmup=True)
+        # Keep inference on the old in-memory bundle until the disk pointer is durable.
+        if current.get("run_id") != run_id:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=manifest_path.parent, delete=False) as file:
+                staged_manifest = Path(file.name)
+                try:
+                    json.dump(prepared, file, ensure_ascii=False)
+                    file.flush()
+                    os.fsync(file.fileno())
+                except BaseException:
+                    file.close()
+                    staged_manifest.unlink(missing_ok=True)
+                    raise
+            try:
+                staged_manifest.replace(manifest_path)
+            finally:
+                staged_manifest.unlink(missing_ok=True)
+        with _RUNTIME_LOCK:
+            _CACHED_BUNDLE[slot_key] = new_bundle
+    return {"reloaded": True, "run_id": run_id, "model_dir": str(model_dir), "router_path": str(router_path)}
 
 
 def _select_clause_evidence_with_model(
