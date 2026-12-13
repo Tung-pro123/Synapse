@@ -505,12 +505,15 @@ def export_active_learning_from_db(
     *,
     include_escalated: bool = True,
     include_human_verified: bool = True,
+    only_disagreements_for_silver: bool = False,
+    only_unconsumed: bool = False,
+    min_silver_chars: int = 6,
     exclude_paths: tuple[Path, ...] = (
         Path("tmp/sentiment-pilot/splits-v2/test.jsonl"),
         Path("data/eval/sentiment_contrasts.csv"),
     ),
 ) -> list[dict[str, Any]]:
-    """Export human-verified ABSA corrections and escalated Gemini labels for ViSoBERT v3 / RouteLLM training."""
+    """Export tiered Gold (human_verified) & Silver (gemini_silver) DB comments for ViSoBERT v3."""
     if not db_path.exists():
         return []
     blocked = _load_existing_text_keys(exclude_paths)
@@ -519,33 +522,67 @@ def export_active_learning_from_db(
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         cols = {r[1] for r in db.execute("PRAGMA table_info(comment_sentiment_analyses)").fetchall()}
-        if not cols:
+        msg_cols = {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}
+        if not cols or not msg_cols:
             return []
-        has_hv = "human_verified" in cols
-        hv_expr = "COALESCE(s.human_verified, 0)" if has_hv else "0"
+        hv_expr = "COALESCE(s.human_verified, 0)" if "human_verified" in cols else "0"
+        init_rt_expr = "COALESCE(s.initial_routing, '')" if "initial_routing" in cols else "''"
+        rscore_expr = "s.router_score" if "router_score" in cols else "NULL"
+        disagree_expr = "COALESCE(s.disagreement, 0)" if "disagreement" in cols else "0"
+        consumed_expr = "s.consumed_by_run_id" if "consumed_by_run_id" in cols else "NULL"
+        conv_expr = "COALESCE(m.conversation_id, '')" if "conversation_id" in msg_cols else "''"
+        mod_filter = (
+            "AND COALESCE(m.moderation_status, 'visible') != 'removed'"
+            if "moderation_status" in msg_cols
+            else ""
+        )
+        ver_filter = (
+            "AND COALESCE(s.content_version, 1) = COALESCE(m.content_version, 1)"
+            if ("content_version" in cols and "content_version" in msg_cols)
+            else ""
+        )
+        unconsumed_filter = (
+            "AND s.consumed_by_run_id IS NULL"
+            if (only_unconsumed and "consumed_by_run_id" in cols)
+            else ""
+        )
         rows = db.execute(
             f"""
             SELECT s.message_id, s.source, s.film_id, s.parent_id, s.parent_text,
-                   s.status, s.routing, s.intents_json, s.opinions_json,
-                   {hv_expr} AS human_verified, s.updated_at, m.raw_text
+                   s.status, s.routing, s.intents_json, s.opinions_json, s.confidence,
+                   {hv_expr} AS human_verified, {init_rt_expr} AS initial_routing,
+                   {rscore_expr} AS router_score, {disagree_expr} AS disagreement,
+                   {consumed_expr} AS consumed_by_run_id, {conv_expr} AS conversation_id,
+                   s.updated_at, m.raw_text
             FROM comment_sentiment_analyses s
             JOIN messages m ON m.message_id = s.message_id
             WHERE s.source NOT IN ('film_support', 'human_support_reply')
               AND s.status IN ('labeled', 'uncertain')
               AND m.raw_text != ''
-            ORDER BY s.updated_at DESC
+              {mod_filter}
+              {ver_filter}
+              {unconsumed_filter}
+            ORDER BY {hv_expr} DESC, s.updated_at DESC
             """
         ).fetchall()
 
     for r in rows:
         hv = bool(r["human_verified"])
         routing = str(r["routing"] or "")
+        initial_routing = str(r["initial_routing"] or "")
+        disagreement = bool(r["disagreement"])
         is_escalated = routing in {"escalated_selective", "escalated_routellm"}
         if not ((hv and include_human_verified) or (is_escalated and include_escalated)):
             continue
         text = str(r["raw_text"] or "").strip()
+        parent_text = str(r["parent_text"] or "")
         if not text:
             continue
+        if not hv:
+            if len(text) < min_silver_chars and not parent_text.strip():
+                continue
+            if only_disagreements_for_silver and not disagreement:
+                continue
         tk = text_key(text)
         if tk in seen:
             continue
@@ -562,21 +599,130 @@ def export_active_learning_from_db(
             continue
         seen.add(tk)
         digest = _short_hash(f"{r['message_id']}:{text}")
+        quality_tier = "gold" if hv else "silver"
+        label_origin = "human_verified" if hv else "gemini_silver"
+        sample_weight = 1.0 if hv else 0.35
+        conv_id = str(r["conversation_id"] or "").strip() or None
         records.append({
             "id": f"active:{r['message_id']}:{digest}",
             "source": "active_learning",
             "upstream_message_id": str(r["message_id"]),
+            "conversation_id": conv_id,
             "origin_routing": routing,
+            "initial_routing": initial_routing or routing,
+            "router_score": float(r["router_score"]) if r["router_score"] is not None else None,
+            "disagreement": disagreement,
+            "consumed_by_run_id": r["consumed_by_run_id"],
             "film_id": r["film_id"],
             "text": text,
             "parent_id": r["parent_id"],
-            "parent_text": str(r["parent_text"] or ""),
+            "parent_text": parent_text,
             "annotation": ann,
-            "label_origin": "human_verified" if hv else "gemini_escalated",
+            "label_origin": label_origin,
+            "quality_tier": quality_tier,
+            "sample_weight": sample_weight,
             "family": f"active:{digest}",
             "derived_from": None,
         })
     return records
+
+
+def export_router_feedback_pairs_from_db(
+    db_path: Path,
+    *,
+    exclude_paths: tuple[Path, ...] = (
+        Path("tmp/sentiment-pilot/splits-v2/test.jsonl"),
+        Path("data/eval/sentiment_contrasts.csv"),
+    ),
+) -> list[dict[str, Any]]:
+    """Export paired (text, local_pred, teacher_pred, gold_annotation) rows from SQLite for RouteLLM v3."""
+    if not db_path.exists():
+        return []
+    blocked = _load_existing_text_keys(exclude_paths)
+    seen: set[str] = set(blocked)
+    pairs: list[dict[str, Any]] = []
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        cols = {r[1] for r in db.execute("PRAGMA table_info(comment_sentiment_analyses)").fetchall()}
+        msg_cols = {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}
+        if "local_pred_json" not in cols or not msg_cols:
+            return []
+        mod_filter = (
+            "AND COALESCE(m.moderation_status, 'visible') != 'removed'"
+            if "moderation_status" in msg_cols
+            else ""
+        )
+        ver_filter = (
+            "AND COALESCE(s.content_version, 1) = COALESCE(m.content_version, 1)"
+            if ("content_version" in cols and "content_version" in msg_cols)
+            else ""
+        )
+        conv_expr = "COALESCE(m.conversation_id, '')" if "conversation_id" in msg_cols else "''"
+        rows = db.execute(
+            f"""
+            SELECT s.message_id, s.source, s.film_id, s.parent_id, s.parent_text,
+                   s.status, s.routing, s.initial_routing, s.router_score,
+                   s.intents_json, s.opinions_json, s.human_verified,
+                   s.local_pred_json, s.teacher_pred_json, s.disagreement,
+                   {conv_expr} AS conversation_id, m.raw_text
+            FROM comment_sentiment_analyses s
+            JOIN messages m ON m.message_id = s.message_id
+            WHERE s.source NOT IN ('film_support', 'human_support_reply')
+              AND s.status IN ('labeled', 'uncertain')
+              AND s.local_pred_json IS NOT NULL
+              AND (COALESCE(s.human_verified, 0) = 1 OR s.teacher_pred_json IS NOT NULL)
+              AND m.raw_text != ''
+              {mod_filter}
+              {ver_filter}
+            ORDER BY COALESCE(s.human_verified, 0) DESC, s.updated_at DESC
+            """
+        ).fetchall()
+
+    for r in rows:
+        text = str(r["raw_text"] or "").strip()
+        if not text:
+            continue
+        tk = text_key(text)
+        if tk in seen:
+            continue
+        try:
+            local_pred = json.loads(r["local_pred_json"])
+            teacher_pred = json.loads(r["teacher_pred_json"]) if r["teacher_pred_json"] else None
+            gold_ann = canonical(
+                {
+                    "status": str(r["status"]),
+                    "intents": json.loads(r["intents_json"] or "[]"),
+                    "opinions": json.loads(r["opinions_json"] or "[]"),
+                },
+                text,
+            )
+        except (ValueError, TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(local_pred, dict) or "aspects" not in local_pred:
+            continue
+        hv = bool(r["human_verified"])
+        seen.add(tk)
+        digest = _short_hash(f"{r['message_id']}:{text}")
+        pairs.append({
+            "id": f"routerfb:{r['message_id']}:{digest}",
+            "upstream_message_id": str(r["message_id"]),
+            "conversation_id": str(r["conversation_id"] or "").strip() or None,
+            "source": "active_learning",
+            "film_id": r["film_id"],
+            "text": text,
+            "parent_id": r["parent_id"],
+            "parent_text": str(r["parent_text"] or ""),
+            "annotation": gold_ann,
+            "local_pred": local_pred,
+            "teacher_pred": teacher_pred,
+            "initial_routing": str(r["initial_routing"] or r["routing"] or ""),
+            "router_score": float(r["router_score"]) if r["router_score"] is not None else None,
+            "disagreement": bool(r["disagreement"]),
+            "human_verified": hv,
+            "force_positive_route": bool(hv and teacher_pred is None),
+            "sample_weight": 2.5 if hv else 1.0,
+        })
+    return pairs
 
 
 def main() -> None:
@@ -613,9 +759,15 @@ def main() -> None:
     geval_p.add_argument("--allow-single-reviewer", action="store_true")
     geval_p.add_argument("--allow-llm", action="store_true")
 
-    act_p = subs.add_parser("active-export", help="Export human-corrected & Gemini-escalated DB comments")
+    act_p = subs.add_parser("active-export", help="Export tiered Gold/Silver DB comments for ViSoBERT retraining")
     act_p.add_argument("--db", type=Path, default=Path("tmp/react-dashboard.sqlite3"))
+    act_p.add_argument("--only-disagreements-silver", action="store_true")
+    act_p.add_argument("--only-unconsumed", action="store_true")
     act_p.add_argument("--out", type=Path, required=True)
+
+    rfb_p = subs.add_parser("router-export", help="Export paired local/teacher/gold feedback for RouteLLM retraining")
+    rfb_p.add_argument("--db", type=Path, default=Path("tmp/react-dashboard.sqlite3"))
+    rfb_p.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args()
     if args.cmd == "appstore":
@@ -657,7 +809,20 @@ def main() -> None:
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.cmd == "active-export":
-        rows = export_active_learning_from_db(args.db)
+        rows = export_active_learning_from_db(
+            args.db,
+            only_disagreements_for_silver=args.only_disagreements_silver,
+            only_unconsumed=args.only_unconsumed,
+        )
+        write_rows(args.out, rows)
+        print(json.dumps({
+            "exported": len(rows),
+            "gold": sum(1 for r in rows if r.get("quality_tier") == "gold"),
+            "silver": sum(1 for r in rows if r.get("quality_tier") == "silver"),
+            "out": str(args.out),
+        }, ensure_ascii=False))
+    elif args.cmd == "router-export":
+        rows = export_router_feedback_pairs_from_db(args.db)
         write_rows(args.out, rows)
         print(json.dumps({"exported": len(rows), "out": str(args.out)}, ensure_ascii=False))
 

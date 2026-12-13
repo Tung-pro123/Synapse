@@ -36,6 +36,7 @@ from .sentiment_router import (
 
 DEFAULT_MODEL_DIR = Path("tmp/sentiment-models/visobert-absa-v2")
 DEFAULT_ROUTER_PATH = Path("tmp/sentiment-models/routellm-v2.json")
+DEFAULT_MANIFEST_PATH = Path("tmp/sentiment-models/active_manifest.json")
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?:[,;.!?\n]+|\b(?:nhưng|mà|dù|tuy|còn|but)\b)", re.IGNORECASE)
 _QUESTION_RE = re.compile(
@@ -101,6 +102,7 @@ _NEU_CUES = ("tam duoc", "tam on", "binh thuong", "tron vai", "trung binh", "tro
 
 
 _RUNTIME_LOCK = threading.Lock()
+_LOAD_LOCK = threading.Lock()
 _CACHED_BUNDLE: dict[str, Any] = {}
 
 
@@ -247,61 +249,204 @@ def deterministic_absa(text: str, *, parent_text: str = "") -> dict[str, Any]:
     return {"status": canon["status"], "intents": canon["intents"], "opinions": enriched_ops}
 
 
+def _resolve_manifest_path(manifest_path: Path | None = None) -> Path:
+    env_manifest = os.getenv("SYNAPSE_ABSA_MANIFEST_PATH", "").strip()
+    if manifest_path is not None:
+        return Path(manifest_path)
+    if env_manifest:
+        return Path(env_manifest)
+    return DEFAULT_MANIFEST_PATH
+
+
+def _read_active_manifest(manifest_path: Path | None = None) -> dict[str, Any] | None:
+    path = _resolve_manifest_path(manifest_path)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _resolve_bundle_slot_and_paths(
+    model_dir: Path | None = None,
+    router_path: Path | None = None,
+    device: str | None = None,
+    manifest_path: Path | None = None,
+) -> tuple[str, Path, Path, str, str | None]:
+    env_model = os.getenv("SYNAPSE_ABSA_MODEL_DIR", "").strip()
+    env_router = os.getenv("SYNAPSE_ABSA_ROUTER_PATH", "").strip()
+    req_dev = (device or os.getenv("SYNAPSE_ABSA_DEVICE") or "auto").strip().lower()
+    m_path = _resolve_manifest_path(manifest_path)
+
+    manifest = _read_active_manifest(m_path) if (model_dir is None and not env_model) else None
+    run_id = str(manifest.get("run_id") or "") if manifest else None
+
+    if model_dir is not None:
+        resolved_model_dir = Path(model_dir)
+    elif env_model:
+        resolved_model_dir = Path(env_model)
+    elif manifest and manifest.get("model_dir"):
+        resolved_model_dir = Path(str(manifest["model_dir"]))
+    else:
+        resolved_model_dir = DEFAULT_MODEL_DIR
+
+    if router_path is not None:
+        resolved_router_path = Path(router_path)
+    elif env_router:
+        resolved_router_path = Path(env_router)
+    elif manifest and manifest.get("router_path"):
+        resolved_router_path = Path(str(manifest["router_path"]))
+    else:
+        resolved_router_path = DEFAULT_ROUTER_PATH
+
+    if model_dir is None and not env_model:
+        slot_key = f"active|{m_path.resolve()}|{env_router}|{req_dev}"
+    else:
+        slot_key = f"{resolved_model_dir.resolve()}|{resolved_router_path.resolve()}|{req_dev}"
+    return slot_key, resolved_model_dir, resolved_router_path, req_dev, (run_id or None)
+
+
+def _build_bundle_from_disk(
+    resolved_model_dir: Path,
+    resolved_router_path: Path,
+    req_dev: str,
+    *,
+    run_id: str | None = None,
+    warmup: bool = False,
+) -> dict[str, Any]:
+    ckpt_file = resolved_model_dir / "best_model.pt"
+    tok_dir = resolved_model_dir / "tokenizer"
+    if not (ckpt_file.is_file() and tok_dir.is_dir()):
+        raise FileNotFoundError(f"Missing checkpoint or tokenizer in {resolved_model_dir}")
+
+    torch, _, _, _, AutoTokenizer, _, _, Cls = _build_model_and_dataset_classes()
+    if req_dev == "auto":
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        dev = req_dev
+
+    ckpt = torch.load(ckpt_file, map_location=dev, weights_only=True)
+    if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt or "backbone" not in ckpt:
+        raise ValueError(f"Invalid ABSA checkpoint payload in {ckpt_file}")
+
+    tok = AutoTokenizer.from_pretrained(tok_dir)
+    from_cfg = bool(ckpt.get("from_config_only", False))
+    model = Cls(backbone=ckpt["backbone"], from_config_only=from_cfg).to(dev)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    router = None
+    router_meta: dict[str, Any] = {}
+    if resolved_router_path.is_file():
+        router_meta = json.loads(resolved_router_path.read_text(encoding="utf-8"))
+        if "classifier" in router_meta:
+            router = RouteLLMClassifier.from_dict(router_meta["classifier"])
+
+    version_prefix = str(ckpt.get("model_version_prefix") or (f"visobert-absa-{run_id}" if run_id else "visobert-absa-v2"))
+    bundle = {
+        "model": model,
+        "tokenizer": tok,
+        "device": dev,
+        "logit_bias": ckpt.get("logit_bias"),
+        "temperature": float(ckpt.get("temperature") or 1.0),
+        "model_version": f"{version_prefix}-ep{ckpt.get('epoch', '?')}",
+        "model_dir": str(resolved_model_dir),
+        "router_path": str(resolved_router_path),
+        "run_id": run_id,
+        "router": router,
+        "router_meta": router_meta,
+    }
+    if warmup:
+        warm_row = [{"id": "warmup:0", "source": "runtime", "text": "Phim hay quá", "parent_text": ""}]
+        collect_raw_logits(model, tok, warm_row, batch_size=1, device=dev)
+    return bundle
+
+
 def _load_runtime_bundle(
     model_dir: Path | None = None,
     router_path: Path | None = None,
     device: str | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Lazy-load cached ViSoBERT checkpoint and optional RouteLLM classifier if available."""
+    """Lazy-load cached ViSoBERT checkpoint and optional RouteLLM classifier (O(1) hot path)."""
     if os.getenv("SYNAPSE_ABSA_ENABLED", "1").strip() == "0":
         return None
-    resolved_model_dir = Path(model_dir or os.getenv("SYNAPSE_ABSA_MODEL_DIR") or DEFAULT_MODEL_DIR)
+    slot_key, resolved_model_dir, resolved_router_path, req_dev, run_id = _resolve_bundle_slot_and_paths(
+        model_dir=model_dir,
+        router_path=router_path,
+        device=device,
+        manifest_path=manifest_path,
+    )
+    with _RUNTIME_LOCK:
+        cached = _CACHED_BUNDLE.get(slot_key)
+        if cached is not None:
+            return cached
+
     ckpt_file = resolved_model_dir / "best_model.pt"
     tok_dir = resolved_model_dir / "tokenizer"
     if not (ckpt_file.is_file() and tok_dir.is_dir()):
         return None
 
-    resolved_router_path = Path(router_path or os.getenv("SYNAPSE_ABSA_ROUTER_PATH") or DEFAULT_ROUTER_PATH)
-    cache_key = f"{resolved_model_dir.resolve()}|{resolved_router_path.resolve()}|{device or os.getenv('SYNAPSE_ABSA_DEVICE', 'auto')}"
-    with _RUNTIME_LOCK:
-        if cache_key in _CACHED_BUNDLE:
-            return _CACHED_BUNDLE[cache_key]
+    with _LOAD_LOCK:
+        with _RUNTIME_LOCK:
+            cached = _CACHED_BUNDLE.get(slot_key)
+            if cached is not None:
+                return cached
         try:
-            torch, _, _, _, AutoTokenizer, _, _, Cls = _build_model_and_dataset_classes()
-        except RuntimeError:
+            bundle = _build_bundle_from_disk(
+                resolved_model_dir,
+                resolved_router_path,
+                req_dev,
+                run_id=run_id,
+                warmup=False,
+            )
+        except (RuntimeError, FileNotFoundError, ValueError, OSError):
             return None
-
-        req_dev = (device or os.getenv("SYNAPSE_ABSA_DEVICE") or "auto").strip().lower()
-        if req_dev == "auto":
-            dev = "cuda" if torch.cuda.is_available() else "cpu"
-        else:
-            dev = req_dev
-
-        ckpt = torch.load(ckpt_file, map_location=dev, weights_only=True)
-        tok = AutoTokenizer.from_pretrained(tok_dir)
-        model = Cls(backbone=ckpt["backbone"], from_config_only=False).to(dev)
-        model.load_state_dict(ckpt["model_state_dict"])
-        model.eval()
-
-        router = None
-        router_meta: dict[str, Any] = {}
-        if resolved_router_path.is_file():
-            router_meta = json.loads(resolved_router_path.read_text(encoding="utf-8"))
-            if "classifier" in router_meta:
-                router = RouteLLMClassifier.from_dict(router_meta["classifier"])
-
-        bundle = {
-            "model": model,
-            "tokenizer": tok,
-            "device": dev,
-            "logit_bias": ckpt.get("logit_bias"),
-            "temperature": float(ckpt.get("temperature") or 1.0),
-            "model_version": f"visobert-absa-v2-ep{ckpt.get('epoch', '?')}",
-            "router": router,
-            "router_meta": router_meta,
-        }
-        _CACHED_BUNDLE[cache_key] = bundle
+        with _RUNTIME_LOCK:
+            _CACHED_BUNDLE[slot_key] = bundle
         return bundle
+
+
+def reload_runtime_bundle(
+    *,
+    model_dir: Path | None = None,
+    router_path: Path | None = None,
+    device: str | None = None,
+    manifest_path: Path | None = None,
+    warmup: bool = True,
+) -> dict[str, Any]:
+    """Warm-preload candidate bundle off-lock, run warmup forward pass, then atomically swap pointer."""
+    slot_key, resolved_model_dir, resolved_router_path, req_dev, run_id = _resolve_bundle_slot_and_paths(
+        model_dir=model_dir,
+        router_path=router_path,
+        device=device,
+        manifest_path=manifest_path,
+    )
+    with _LOAD_LOCK:
+        # Build and warm up completely outside _RUNTIME_LOCK so live readers never stall.
+        # Any exception leaves existing _CACHED_BUNDLE untouched.
+        new_bundle = _build_bundle_from_disk(
+            resolved_model_dir,
+            resolved_router_path,
+            req_dev,
+            run_id=run_id,
+            warmup=warmup,
+        )
+        with _RUNTIME_LOCK:
+            previous = _CACHED_BUNDLE.get(slot_key)
+            _CACHED_BUNDLE[slot_key] = new_bundle
+        return {
+            "reloaded": True,
+            "slot_key": slot_key,
+            "previous_model_version": previous.get("model_version") if isinstance(previous, dict) else None,
+            "model_version": new_bundle["model_version"],
+            "model_dir": new_bundle["model_dir"],
+            "router_path": new_bundle["router_path"],
+            "run_id": new_bundle.get("run_id"),
+            "device": new_bundle["device"],
+        }
 
 
 def _select_clause_evidence_with_model(
@@ -400,6 +545,94 @@ def summarize_absa_metrics(
     }
 
 
+def _extract_raw_head(local_pred: dict[str, Any]) -> dict[str, Any]:
+    """Build compact immutable local ViSoBERT head snapshot for DB persistence & RouteLLM."""
+    return {
+        "aspects": local_pred["aspects"],
+        "intents": list(local_pred.get("intents") or []),
+        "intent_probs": dict(local_pred.get("intent_probs") or {}),
+        "uncertain": bool(local_pred.get("uncertain")),
+        "uncertain_prob": float(local_pred.get("uncertain_prob", 0.0)),
+        "min_film_aspect_confidence": float(local_pred.get("min_film_aspect_confidence", 0.0)),
+    }
+
+
+def _materialize_local_output(
+    raw_text: str,
+    local_pred: dict[str, Any],
+    bundle: dict[str, Any],
+) -> dict[str, Any]:
+    """Post-process local ViSoBERT head outputs into canonical intents, verbatim spans & raw_head."""
+    raw_head = _extract_raw_head(local_pred)
+    if local_pred.get("uncertain"):
+        status = "uncertain"
+        intents_out: list[str] = []
+        opinions_out: list[dict[str, Any]] = []
+    else:
+        status = "labeled"
+        active = [
+            (asp, local_pred["aspects"][asp]["label"], float(local_pred["aspects"][asp]["confidence"]))
+            for asp in ASPECTS
+            if local_pred["aspects"][asp]["label"] in POLARITIES
+        ]
+        opinions_raw = _select_clause_evidence_with_model(raw_text, active, bundle)
+        conf_by_span = {(o["aspect"], o["sentiment"], o["start"], o["end"]): o["confidence"] for o in opinions_raw}
+        intents_in = list(local_pred.get("intents") or [])
+        if "schedule_question" in intents_in and "question" in intents_in:
+            intents_in = [i for i in intents_in if i != "question"]
+        if "other" in intents_in and len(set(intents_in)) > 1:
+            intents_in = [i for i in intents_in if i != "other"]
+        if opinions_raw and "opinion" not in intents_in:
+            intents_in.append("opinion")
+        if not opinions_raw and "opinion" in intents_in:
+            intents_in = [i for i in intents_in if i != "opinion"]
+        if not intents_in:
+            intents_in = ["other"]
+        canon = canonical({"status": "labeled", "intents": intents_in, "opinions": opinions_raw}, raw_text)
+        intents_out = canon["intents"]
+        opinions_out = [
+            {**op, "confidence": conf_by_span.get((op["aspect"], op["sentiment"], op["start"], op["end"]), 0.85)}
+            for op in canon["opinions"]
+        ]
+    return {
+        "model_version": bundle["model_version"],
+        "status": status,
+        "intents": intents_out,
+        "opinions": opinions_out,
+        "confidence": float(local_pred.get("min_film_aspect_confidence", 0.0)),
+        "raw_head": raw_head,
+    }
+
+
+def _predictions_disagree(
+    local_raw_head: dict[str, Any],
+    teacher_status: str,
+    teacher_intents: list[str],
+    teacher_opinions: list[dict[str, Any]],
+) -> bool:
+    """Return True when Teacher prediction differs from Local top-1 status, aspect-polarity set, or intents."""
+    local_status = "uncertain" if bool(local_raw_head.get("uncertain")) else "labeled"
+    if local_status != teacher_status:
+        return True
+    if teacher_status == "uncertain":
+        return False
+    local_ops = {
+        (asp, str(local_raw_head["aspects"][asp]["label"]))
+        for asp in ASPECTS
+        if str(local_raw_head["aspects"][asp]["label"]) in POLARITIES
+    }
+    teacher_ops = {
+        (str(op.get("aspect")), str(op.get("sentiment")))
+        for op in teacher_opinions
+        if op.get("aspect") in ASPECTS and op.get("sentiment") in POLARITIES
+    }
+    if local_ops != teacher_ops:
+        return True
+    local_intents = {str(x) for x in (local_raw_head.get("intents") or [])}
+    teacher_intent_set = {str(x) for x in teacher_intents}
+    return local_intents != teacher_intent_set
+
+
 def analyze_comment_absa(
     text: str,
     *,
@@ -409,6 +642,7 @@ def analyze_comment_absa(
     model_dir: Path | None = None,
     router_path: Path | None = None,
     device: str | None = None,
+    manifest_path: Path | None = None,
     allow_llm: bool | None = None,
     routing_mode: str | None = None,
     selective_tau: float | None = None,
@@ -429,7 +663,12 @@ def analyze_comment_absa(
         else (os.getenv("SYNAPSE_ABSA_TEACHER_ENABLED", "0").strip() == "1")
     )
     mode = (routing_mode or os.getenv("SYNAPSE_ABSA_ROUTING_MODE", "auto")).strip().lower()
-    bundle = _load_runtime_bundle(model_dir=model_dir, router_path=router_path, device=device)
+    bundle = _load_runtime_bundle(
+        model_dir=model_dir,
+        router_path=router_path,
+        device=device,
+        manifest_path=manifest_path,
+    )
 
     if bundle is None:
         fb = deterministic_absa(raw_text, parent_text=parent_text)
@@ -447,6 +686,9 @@ def analyze_comment_absa(
                 4,
             ),
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "local_prediction": None,
+            "teacher_prediction": None,
+            "disagreement": False,
             **summary,
         }
 
@@ -456,6 +698,7 @@ def analyze_comment_absa(
     local_pred = _predictions_from_raw_logits(
         [row], raw_a, raw_i, raw_u, logit_bias=bundle.get("logit_bias"), temperature=bundle.get("temperature", 1.0)
     )[0]
+    local_raw_head = _extract_raw_head(local_pred)
 
     router: RouteLLMClassifier | None = bundle.get("router")
     router_meta = bundle.get("router_meta") or {}
@@ -513,10 +756,19 @@ def analyze_comment_absa(
             status = "uncertain" if t_res.get("uncertain") else "labeled"
             intents = [] if status == "uncertain" else list(t_res.get("intents") or ["other"])
             opinions = list(t_res.get("opinions") or [])
+            used_teacher_model = str(t_res.get("model") or resolved_teacher_model or DEFAULT_GEMINI_MODEL)
+            teacher_snapshot = {
+                "provider": str(t_res.get("provider") or resolved_teacher_provider),
+                "model": used_teacher_model,
+                "status": status,
+                "intents": intents,
+                "opinions": opinions,
+            }
+            disagreement = _predictions_disagree(local_raw_head, status, intents, opinions)
             summary = summarize_absa_metrics(status, intents, opinions)
             return {
                 "schema_version": "absa_v2",
-                "model_version": f"{bundle['model_version']}+{t_res.get('model', resolved_teacher_model or DEFAULT_GEMINI_MODEL)}",
+                "model_version": f"{bundle['model_version']}+{used_teacher_model}",
                 "routing": routing_label,
                 "router_score": round(float(router_score), 4) if router_score is not None else None,
                 "status": status,
@@ -524,52 +776,28 @@ def analyze_comment_absa(
                 "opinions": opinions,
                 "confidence": 0.9,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "local_prediction": local_raw_head,
+                "teacher_prediction": teacher_snapshot,
+                "disagreement": disagreement,
                 **summary,
             }
         routing_label = "local_after_llm_fallback"
 
-    if local_pred.get("uncertain"):
-        status = "uncertain"
-        intents_out: list[str] = []
-        opinions_out: list[dict[str, Any]] = []
-    else:
-        status = "labeled"
-        active = [
-            (asp, local_pred["aspects"][asp]["label"], float(local_pred["aspects"][asp]["confidence"]))
-            for asp in ASPECTS
-            if local_pred["aspects"][asp]["label"] in POLARITIES
-        ]
-        opinions_raw = _select_clause_evidence_with_model(raw_text, active, bundle)
-        conf_by_span = {(o["aspect"], o["sentiment"], o["start"], o["end"]): o["confidence"] for o in opinions_raw}
-        intents_in = list(local_pred.get("intents") or [])
-        if "schedule_question" in intents_in and "question" in intents_in:
-            intents_in = [i for i in intents_in if i != "question"]
-        if "other" in intents_in and len(set(intents_in)) > 1:
-            intents_in = [i for i in intents_in if i != "other"]
-        if opinions_raw and "opinion" not in intents_in:
-            intents_in.append("opinion")
-        if not opinions_raw and "opinion" in intents_in:
-            intents_in = [i for i in intents_in if i != "opinion"]
-        if not intents_in:
-            intents_in = ["other"]
-        canon = canonical({"status": "labeled", "intents": intents_in, "opinions": opinions_raw}, raw_text)
-        intents_out = canon["intents"]
-        opinions_out = [
-            {**op, "confidence": conf_by_span.get((op["aspect"], op["sentiment"], op["start"], op["end"]), 0.85)}
-            for op in canon["opinions"]
-        ]
-
-    summary = summarize_absa_metrics(status, intents_out, opinions_out)
+    mat = _materialize_local_output(raw_text, local_pred, bundle)
+    summary = summarize_absa_metrics(mat["status"], mat["intents"], mat["opinions"])
     return {
         "schema_version": "absa_v2",
-        "model_version": bundle["model_version"],
+        "model_version": mat["model_version"],
         "routing": routing_label,
         "router_score": round(float(router_score), 4) if router_score is not None else None,
-        "status": status,
-        "intents": intents_out,
-        "opinions": opinions_out,
-        "confidence": float(local_pred.get("min_film_aspect_confidence", 0.0)),
+        "status": mat["status"],
+        "intents": mat["intents"],
+        "opinions": mat["opinions"],
+        "confidence": mat["confidence"],
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "local_prediction": mat["raw_head"],
+        "teacher_prediction": None,
+        "disagreement": False,
         **summary,
     }
 

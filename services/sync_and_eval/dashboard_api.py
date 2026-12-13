@@ -40,6 +40,7 @@ from services.streaming.sentiment_pilot import canonical as canonical_absa
 from services.streaming.sentiment_runtime import (
     aggregate_absa_rows,
     analyze_comment_absa,
+    reload_runtime_bundle,
     summarize_absa_metrics,
 )
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
@@ -107,10 +108,22 @@ async def upsert_comment_sentiment_analysis(
     human_verified: bool = False,
     reviewed_by: str | None = None,
     reviewed_at: str | None = None,
+    initial_routing: str | None = None,
+    router_score: float | None = None,
+    local_pred: dict[str, Any] | None = None,
+    teacher_pred: dict[str, Any] | None = None,
+    disagreement: bool = False,
 ) -> bool:
-    """Monotonically upsert ABSA row; older edits or automated re-runs never clobber human verification."""
+    """Monotonically upsert ABSA row; preserves immutable local/teacher snapshots across human edits."""
     if source in {"film_support", "human_support_reply"}:
         return False
+    eff_initial_routing = (
+        initial_routing
+        if initial_routing is not None
+        else ("" if routing in {"queued", "pending", "human_corrected"} else routing)
+    )
+    local_json = json.dumps(local_pred, ensure_ascii=False) if local_pred is not None else None
+    teacher_json = json.dumps(teacher_pred, ensure_ascii=False) if teacher_pred is not None else None
     cur = await db.execute(
         """
         INSERT INTO comment_sentiment_analyses (
@@ -118,9 +131,10 @@ async def upsert_comment_sentiment_analysis(
             parent_id, parent_text, status, routing, intents_json, opinions_json,
             has_film_praise, has_overall_praise, has_playback_issue,
             confidence, latency_ms, human_verified, reviewed_by, reviewed_at,
-            created_at, updated_at
+            initial_routing, router_score, local_pred_json, teacher_pred_json,
+            disagreement, consumed_by_run_id, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
             source = excluded.source,
             film_id = excluded.film_id,
@@ -151,6 +165,38 @@ async def upsert_comment_sentiment_analysis(
                 WHEN excluded.human_verified = 1 THEN excluded.reviewed_at
                 WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN NULL
                 ELSE comment_sentiment_analyses.reviewed_at
+            END,
+            initial_routing = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN excluded.initial_routing
+                WHEN comment_sentiment_analyses.initial_routing IN ('', 'queued', 'pending')
+                     AND excluded.initial_routing NOT IN ('', 'queued', 'pending', 'human_corrected')
+                THEN excluded.initial_routing
+                ELSE comment_sentiment_analyses.initial_routing
+            END,
+            router_score = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN excluded.router_score
+                WHEN excluded.human_verified = 1 THEN COALESCE(comment_sentiment_analyses.router_score, excluded.router_score)
+                ELSE COALESCE(excluded.router_score, comment_sentiment_analyses.router_score)
+            END,
+            local_pred_json = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN excluded.local_pred_json
+                WHEN excluded.human_verified = 1 THEN COALESCE(comment_sentiment_analyses.local_pred_json, excluded.local_pred_json)
+                ELSE COALESCE(excluded.local_pred_json, comment_sentiment_analyses.local_pred_json)
+            END,
+            teacher_pred_json = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN excluded.teacher_pred_json
+                WHEN excluded.human_verified = 1 THEN COALESCE(comment_sentiment_analyses.teacher_pred_json, excluded.teacher_pred_json)
+                ELSE COALESCE(excluded.teacher_pred_json, comment_sentiment_analyses.teacher_pred_json)
+            END,
+            disagreement = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN excluded.disagreement
+                WHEN excluded.human_verified = 1 THEN comment_sentiment_analyses.disagreement
+                ELSE excluded.disagreement
+            END,
+            consumed_by_run_id = CASE
+                WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN NULL
+                WHEN excluded.human_verified = 1 AND comment_sentiment_analyses.human_verified = 0 THEN NULL
+                ELSE comment_sentiment_analyses.consumed_by_run_id
             END,
             updated_at = excluded.updated_at
         WHERE (excluded.human_verified = 1 AND excluded.content_version >= comment_sentiment_analyses.content_version)
@@ -185,6 +231,11 @@ async def upsert_comment_sentiment_analysis(
             int(bool(human_verified)),
             reviewed_by,
             reviewed_at,
+            eff_initial_routing,
+            router_score,
+            local_json,
+            teacher_json,
+            int(bool(disagreement)),
             created_at,
             updated_at,
         ),
@@ -361,6 +412,11 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
                 latency_ms=int(round(float(res["latency_ms"]))),
                 created_at=str(job_row["created_at"]),
                 updated_at=done_iso,
+                initial_routing=str(res["routing"]),
+                router_score=res.get("router_score"),
+                local_pred=res.get("local_prediction"),
+                teacher_pred=res.get("teacher_prediction"),
+                disagreement=bool(res.get("disagreement")),
             )
             await db.execute(
                 "UPDATE absa_jobs SET status = 'done', last_error = NULL, updated_at = ? WHERE job_id = ?",
@@ -864,7 +920,17 @@ async def add_owasp_security_headers(request: Request, call_next):
         trusted_ingestor = ingestion and ingest_token and hmac.compare_digest(
             authorization.encode(), f"Bearer {ingest_token}".encode()
         )
-        if not trusted_ingestor:
+        reload_secret = os.getenv("SYNAPSE_RELOAD_TOKEN", "").strip()
+        supplied_reload = (request.headers.get("x-synapse-reload-token") or "").strip()
+        client_host = request.client.host if request.client else ""
+        trusted_reloader = bool(
+            path == "/api/analytics/absa/reload-model"
+            and reload_secret
+            and supplied_reload
+            and hmac.compare_digest(reload_secret, supplied_reload)
+            and client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
+        )
+        if not trusted_ingestor and not trusted_reloader:
             try:
                 user = await get_current_user(authorization)
                 if not viewer_path and user["role"] not in {"operator", "admin"}:
@@ -2572,6 +2638,72 @@ async def get_absa_review_queue(
     return {"items": items, "count": len(items), "queue_stats": queue_stats}
 
 
+@app.get("/api/analytics/absa/comments")
+async def get_absa_labeled_comments(
+    film_id: str | None = None,
+    q: str | None = None,
+    limit: int = Query(default=40, ge=1, le=200),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List all recent public comments with their assigned ABSA labels, triplets, intents, and routing."""
+    if user.get("role") not in {"operator", "admin"}:
+        raise HTTPException(403, detail="Operator permission required")
+    target_film = film_id.strip().upper() if film_id else None
+    needle = f"%{q.strip()}%" if (q and q.strip()) else None
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """
+                SELECT s.message_id, s.source, s.film_id, COALESCE(f.title, '') AS film_title,
+                       s.content_version, s.analysis_version, s.status, s.routing,
+                       s.intents_json, s.opinions_json, s.has_film_praise, s.has_overall_praise,
+                       s.has_playback_issue, s.confidence, s.latency_ms,
+                       s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
+                       s.created_at, s.updated_at, m.raw_text AS text
+                FROM comment_sentiment_analyses s
+                JOIN messages m ON m.message_id = s.message_id
+                LEFT JOIN kb_films f ON upper(f.film_id) = upper(coalesce(s.film_id, ''))
+                WHERE s.source NOT IN ('film_support', 'human_support_reply')
+                  AND s.status != 'skipped'
+                  AND COALESCE(m.moderation_status, 'visible') != 'removed'
+                  AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
+                  AND (? IS NULL OR m.raw_text LIKE ? OR coalesce(f.title, '') LIKE ?)
+                ORDER BY s.updated_at DESC, s.created_at DESC
+                LIMIT ?
+                """,
+                (target_film, target_film, needle, needle, needle, limit),
+            )
+        ).fetchall()
+    items = [
+        {
+            "message_id": r["message_id"],
+            "source": r["source"],
+            "film_id": r["film_id"],
+            "film_title": r["film_title"] or r["film_id"] or "",
+            "text": r["text"],
+            "parent_text": r["parent_text"] or "",
+            "content_version": int(r["content_version"] or 1),
+            "analysis_version": r["analysis_version"],
+            "status": r["status"],
+            "routing": r["routing"],
+            "intents": json.loads(r["intents_json"] or "[]"),
+            "opinions": json.loads(r["opinions_json"] or "[]"),
+            "has_film_praise": bool(r["has_film_praise"]),
+            "has_overall_praise": bool(r["has_overall_praise"]),
+            "has_playback_issue": bool(r["has_playback_issue"]),
+            "confidence": float(r["confidence"] or 0.0),
+            "latency_ms": int(r["latency_ms"] or 0),
+            "human_verified": bool(r["human_verified"]),
+            "reviewed_by": r["reviewed_by"],
+            "reviewed_at": r["reviewed_at"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+        for r in rows
+    ]
+    return {"items": items, "count": len(items)}
+
+
 @app.put("/api/analytics/absa/{message_id}")
 async def correct_absa_prediction(
     message_id: str,
@@ -2680,6 +2812,32 @@ async def export_absa_active_learning(user: dict[str, Any] = Depends(get_current
         raise HTTPException(403, detail="Operator permission required")
     records = await asyncio.to_thread(export_active_learning_from_db, DB_PATH)
     return {"count": len(records), "records": records}
+
+
+@app.post("/api/analytics/absa/reload-model")
+async def reload_absa_runtime_model(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Warm-preload promoted ViSoBERT/RouteLLM manifest and atomically swap pointer (0ms reader stall)."""
+    loopback_secret = os.getenv("SYNAPSE_RELOAD_TOKEN", "").strip()
+    supplied_secret = (request.headers.get("X-Synapse-Reload-Token") or "").strip()
+    client_host = request.client.host if request.client else ""
+    is_loopback_authorized = bool(
+        loopback_secret
+        and supplied_secret
+        and hmac.compare_digest(loopback_secret, supplied_secret)
+        and client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
+    )
+    if not is_loopback_authorized:
+        user = await get_current_user(authorization=authorization)
+        if user.get("role") not in {"operator", "admin"}:
+            raise HTTPException(403, detail="Operator permission required")
+    try:
+        info = await asyncio.to_thread(reload_runtime_bundle, warmup=True)
+    except Exception as exc:
+        raise HTTPException(422, detail=f"Failed to warm-reload ABSA model (kept active model): {exc}") from exc
+    return info
 
 
 @app.get("/api/kb/catalog")

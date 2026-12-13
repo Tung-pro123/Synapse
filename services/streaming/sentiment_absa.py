@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import math
+import os
 from pathlib import Path
 import random
 import re
@@ -169,16 +171,46 @@ def compute_aspect_class_weights(
     return weights
 
 
+SILVER_LABEL_ORIGINS = {"gemini_silver", "gemini_escalated"}
+
+
+def is_silver_row(row: dict[str, Any]) -> bool:
+    """Return True for unverified LLM/teacher silver-labeled records."""
+    return str(row.get("label_origin") or "") in SILVER_LABEL_ORIGINS or row.get("quality_tier") == "silver"
+
+
+def row_sample_weight(row: dict[str, Any]) -> float:
+    """Return per-sample training loss weight (Gold/Upstream=1.0, Silver=0.35 by default)."""
+    if row.get("sample_weight") is not None:
+        return max(0.05, float(row["sample_weight"]))
+    return 0.35 if is_silver_row(row) else 1.0
+
+
 def build_training_schedule_rows(
     train_rows: list[dict[str, Any]],
     *,
     synapse_oversample: int = 8,
+    silver_oversample: int = 2,
 ) -> list[dict[str, Any]]:
-    """Repeat Synapse/BTC operational examples cleanly inside the training split only."""
-    repeat = max(1, int(synapse_oversample))
+    """Repeat Synapse/BTC operational examples inside training split with lower repeats for Silver."""
+    n_synapse_gold = sum(
+        1 for row in train_rows if row.get("source") != "vimovieabsa" and not is_silver_row(row)
+    )
+    req_gold = max(1, int(synapse_oversample))
+    if n_synapse_gold > 500:
+        gold_repeat = max(2, min(req_gold, 2500 // max(1, n_synapse_gold)))
+    else:
+        gold_repeat = req_gold
+    silver_repeat = max(1, int(silver_oversample))
+
     expanded: list[dict[str, Any]] = []
     for row in train_rows:
-        times = repeat if row.get("source") != "vimovieabsa" else 1
+        if row.get("source") == "vimovieabsa":
+            times = 1
+        elif is_silver_row(row):
+            times = silver_repeat
+        else:
+            times = gold_repeat
         expanded.extend([row] * times)
     return expanded
 
@@ -357,6 +389,7 @@ def _build_model_and_dataset_classes():
             self.texts = [normalize_social_text(r.get("text")) for r in rows]
             self.parents = [normalize_social_text(r.get("parent_text")) for r in rows]
             self.targets = [encode_record_targets(r) for r in rows]
+            self.sample_weights = [row_sample_weight(r) for r in rows]
 
         def __len__(self) -> int:
             return len(self.rows)
@@ -371,6 +404,7 @@ def _build_model_and_dataset_classes():
                 "intent_mask": t["intent_mask"],
                 "uncertain_target": t["uncertain_target"],
                 "uncertain_mask": t["uncertain_mask"],
+                "sample_weight": self.sample_weights[idx],
             }
 
     class ViSoBERTMultiTaskClassifier(nn.Module):
@@ -443,6 +477,7 @@ def make_collate_fn(tokenizer, max_length: int, torch_mod):
             "intent_mask": torch_mod.tensor([b["intent_mask"] for b in batch], dtype=torch_mod.float32),
             "uncertain_target": torch_mod.tensor([b["uncertain_target"] for b in batch], dtype=torch_mod.float32),
             "uncertain_mask": torch_mod.tensor([b["uncertain_mask"] for b in batch], dtype=torch_mod.float32),
+            "sample_weight": torch_mod.tensor([b.get("sample_weight", 1.0) for b in batch], dtype=torch_mod.float32),
         }
 
     return _collate
@@ -578,15 +613,16 @@ def focal_cross_entropy(
     weight=None,
     gamma: float = 0.0,
     label_smoothing: float = 0.0,
+    sample_weights=None,
 ):
-    """Compute multiclass focal cross-entropy over valid non-masked targets."""
+    """Compute multiclass focal cross-entropy over valid non-masked targets with optional per-sample weights."""
     _, _, F, _, _, _, _, _ = _build_model_and_dataset_classes()
     valid = targets >= 0
     if not valid.any():
         return logits.sum() * 0.0
     v_logits = logits[valid]
     v_targets = targets[valid]
-    if gamma <= 0.0 and label_smoothing <= 0.0:
+    if gamma <= 0.0 and label_smoothing <= 0.0 and sample_weights is None:
         return F.cross_entropy(v_logits, v_targets, weight=weight)
     ce_loss = F.cross_entropy(
         v_logits,
@@ -595,12 +631,51 @@ def focal_cross_entropy(
         label_smoothing=float(label_smoothing),
         reduction="none",
     )
-    if gamma <= 0.0:
-        return ce_loss.mean()
-    probs = F.softmax(v_logits.float(), dim=-1)
-    p_t = probs.gather(1, v_targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
-    modulator = ((1.0 - p_t) ** float(gamma)).to(ce_loss.dtype)
-    return (modulator * ce_loss).mean()
+    if gamma > 0.0:
+        probs = F.softmax(v_logits.float(), dim=-1)
+        p_t = probs.gather(1, v_targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
+        modulator = ((1.0 - p_t) ** float(gamma)).to(ce_loss.dtype)
+        loss_vec = modulator * ce_loss
+    else:
+        loss_vec = ce_loss
+    if sample_weights is not None:
+        sw = sample_weights[valid].to(loss_vec.dtype)
+        return (loss_vec * sw).sum() / sw.sum().clamp(min=1e-6)
+    return loss_vec.mean()
+
+
+def resolve_device_and_batching(
+    torch_mod,
+    requested_batch_size: int,
+    *,
+    micro_batch_size: int | None = None,
+    vram_guard: bool = True,
+) -> tuple[Any, int, int, str]:
+    """Select training device and micro-batch/grad-accum schedule while reserving VRAM for live worker."""
+    req_bs = max(1, int(requested_batch_size))
+    if not torch_mod.cuda.is_available():
+        eff_micro = min(req_bs, max(1, int(micro_batch_size))) if micro_batch_size else req_bs
+        grad_accum = max(1, math.ceil(req_bs / eff_micro))
+        return torch_mod.device("cpu"), eff_micro, grad_accum, "cpu_no_cuda"
+
+    if vram_guard:
+        try:
+            free_bytes, _ = torch_mod.cuda.mem_get_info()
+            free_gb = free_bytes / float(1024 ** 3)
+        except Exception:
+            free_gb = 8.0
+        if free_gb < 1.2:
+            eff_micro = min(req_bs, max(1, int(micro_batch_size or 8)))
+            grad_accum = max(1, math.ceil(req_bs / eff_micro))
+            return torch_mod.device("cpu"), eff_micro, grad_accum, f"cpu_vram_guard({free_gb:.2f}GB_free)"
+        if free_gb < 2.2:
+            eff_micro = min(req_bs, max(1, int(micro_batch_size or 8)))
+            grad_accum = max(1, math.ceil(req_bs / eff_micro))
+            return torch_mod.device("cuda"), eff_micro, grad_accum, f"cuda_microbatch_guard({free_gb:.2f}GB_free)"
+
+    eff_micro = min(req_bs, max(1, int(micro_batch_size))) if micro_batch_size else req_bs
+    grad_accum = max(1, math.ceil(req_bs / eff_micro))
+    return torch_mod.device("cuda"), eff_micro, grad_accum, "cuda_normal"
 
 
 def tune_aspect_logit_bias(
@@ -813,39 +888,62 @@ def train_and_evaluate(
     lr: float = 3e-5,
     max_length: int = 256,
     synapse_oversample: int = 8,
+    silver_oversample: int = 2,
     focal_gamma: float = 1.5,
     label_smoothing: float = 0.05,
     playback_head_weight: float = 1.75,
     enable_logit_adjustment: bool = True,
+    init_checkpoint: Path | None = None,
+    micro_batch_size: int | None = None,
+    gpu_yield_ms: int = 0,
+    vram_guard: bool = True,
+    cpu_threads: int | None = None,
+    from_config_only: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Fine-tune multi-task ViSoBERT on train split, select best checkpoint on validation, then evaluate test."""
+    """Fine-tune multi-task ViSoBERT with Gold/Silver sample weights, VRAM guard & Gold-only validation selection."""
     torch, nn, F, DataLoader, AutoTokenizer, get_sched, ABSADataset, ViSoBERTMultiTaskClassifier = (
         _build_model_and_dataset_classes()
     )
+    if cpu_threads is not None and int(cpu_threads) > 0:
+        torch.set_num_threads(int(cpu_threads))
     random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev, eff_micro_bs, grad_accum, device_policy = resolve_device_and_batching(
+        torch,
+        batch_size,
+        micro_batch_size=micro_batch_size,
+        vram_guard=vram_guard,
+    )
     train_raw = read_rows(splits_dir / "train.jsonl")
     val_raw = read_rows(splits_dir / "validation.jsonl")
+    val_eval_rows = [r for r in val_raw if not is_silver_row(r)] or val_raw
     test_raw = read_rows(splits_dir / "test.jsonl")
 
     aspect_weights_list = compute_aspect_class_weights(train_raw)
     aspect_weight_tensors = [
         torch.tensor(w, dtype=torch.float32, device=dev) for w in aspect_weights_list
     ]
-    train_rows = build_training_schedule_rows(train_raw, synapse_oversample=synapse_oversample)
+    train_rows = build_training_schedule_rows(
+        train_raw,
+        synapse_oversample=synapse_oversample,
+        silver_oversample=silver_oversample,
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(backbone)
-    model = ViSoBERTMultiTaskClassifier(backbone=backbone).to(dev)
+    model = ViSoBERTMultiTaskClassifier(backbone=backbone, from_config_only=from_config_only).to(dev)
+    if init_checkpoint is not None and Path(init_checkpoint).is_file():
+        init_ckpt = torch.load(Path(init_checkpoint), map_location=dev, weights_only=True)
+        model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
     collate_fn = make_collate_fn(tokenizer, max_length, torch)
-    train_loader = DataLoader(ABSADataset(train_rows), batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
+    train_loader = DataLoader(ABSADataset(train_rows), batch_size=eff_micro_bs, shuffle=True, collate_fn=collate_fn)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-    total_steps = max(1, len(train_loader) * epochs)
+    steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
+    total_steps = max(1, steps_per_epoch * epochs)
     scheduler = get_sched(optimizer, num_warmup_steps=max(1, int(total_steps * 0.1)), num_training_steps=total_steps)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda"))
 
@@ -859,8 +957,8 @@ def train_and_evaluate(
         t0 = time.perf_counter()
         model.train()
         running_loss = 0.0
-        for batch in train_loader:
-            optimizer.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True)
+        for step_idx, batch in enumerate(train_loader, 1):
             input_ids = batch["input_ids"].to(dev)
             attention_mask = batch["attention_mask"].to(dev)
             aspect_targets = batch["aspect_targets"].to(dev)
@@ -868,6 +966,7 @@ def train_and_evaluate(
             intent_mask = batch["intent_mask"].to(dev)
             uncertain_target = batch["uncertain_target"].to(dev)
             uncertain_mask = batch["uncertain_mask"].to(dev)
+            sample_w = batch["sample_weight"].to(dev)
 
             with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
                 aspect_logits, intent_logits, uncertain_logits = model(input_ids, attention_mask)
@@ -885,34 +984,44 @@ def train_and_evaluate(
                             weight=w,
                             gamma=focal_gamma,
                             label_smoothing=label_smoothing,
+                            sample_weights=sample_w,
                         )
                         active_heads += 1
                 if active_heads > 0:
                     aspect_loss = aspect_loss / active_heads
 
                 intent_loss = torch.tensor(0.0, device=dev)
-                if intent_mask.sum() > 0:
+                intent_w = intent_mask * sample_w
+                if intent_w.sum() > 0:
                     per_item = F.binary_cross_entropy_with_logits(intent_logits, intent_targets, reduction="none").mean(dim=-1)
-                    intent_loss = (per_item * intent_mask).sum() / intent_mask.sum().clamp(min=1.0)
+                    intent_loss = (per_item * intent_w).sum() / intent_w.sum().clamp(min=1e-6)
 
                 uncertain_loss = torch.tensor(0.0, device=dev)
-                if uncertain_mask.sum() > 0:
+                unc_w = uncertain_mask * sample_w
+                if unc_w.sum() > 0:
                     per_u = F.binary_cross_entropy_with_logits(uncertain_logits, uncertain_target, reduction="none")
-                    uncertain_loss = (per_u * uncertain_mask).sum() / uncertain_mask.sum().clamp(min=1.0)
+                    uncertain_loss = (per_u * unc_w).sum() / unc_w.sum().clamp(min=1e-6)
 
-                loss = aspect_loss + 0.85 * intent_loss + 0.35 * uncertain_loss
+                raw_loss = aspect_loss + 0.85 * intent_loss + 0.35 * uncertain_loss
+                loss = raw_loss / float(grad_accum)
 
             scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
-            running_loss += float(loss.item())
+            running_loss += float(raw_loss.item())
+            if step_idx % grad_accum == 0 or step_idx == len(train_loader):
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+            if dev.type == "cuda" and gpu_yield_ms > 0:
+                time.sleep(float(gpu_yield_ms) / 1000.0)
 
-        val_preds, val_ms = predict_records(model, tokenizer, val_raw, batch_size=batch_size, max_length=max_length, device=str(dev))
-        val_metrics = score_predictions(val_raw, val_preds)
-        # Model selection strictly on validation split (film6 + any-praise dominant; playback & intents tie-break)
+        val_preds, val_ms = predict_records(
+            model, tokenizer, val_eval_rows, batch_size=eff_micro_bs, max_length=max_length, device=str(dev)
+        )
+        val_metrics = score_predictions(val_eval_rows, val_preds)
+        # Model selection strictly on Gold/Upstream validation split (Silver excluded to avoid Teacher bias)
         playback_f1 = val_metrics["aspects"].get("playback", {}).get("polarity_macro_f1", 0.0)
         q_f1 = val_metrics["intents"].get("question", {}).get("f1", 0.0)
         sq_f1 = val_metrics["intents"].get("schedule_question", {}).get("f1", 0.0)
@@ -942,7 +1051,15 @@ def train_and_evaluate(
         if val_selector > best_score:
             best_score = val_selector
             best_epoch = epoch
-            torch.save({"model_state_dict": model.state_dict(), "backbone": backbone, "epoch": epoch}, ckpt_path)
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "backbone": backbone,
+                    "from_config_only": from_config_only,
+                    "epoch": epoch,
+                },
+                ckpt_path,
+            )
             tokenizer.save_pretrained(output_dir / "tokenizer")
 
     # Reload best validation checkpoint for final frozen validation, post-hoc calibration, held-out test & contrasts
@@ -950,35 +1067,35 @@ def train_and_evaluate(
     model.load_state_dict(ckpt["model_state_dict"])
 
     raw_val_a, raw_val_i, raw_val_u, val_ms = collect_raw_logits(
-        model, tokenizer, val_raw, batch_size=batch_size, max_length=max_length, device=str(dev)
+        model, tokenizer, val_eval_rows, batch_size=eff_micro_bs, max_length=max_length, device=str(dev)
     )
     raw_test_a, raw_test_i, raw_test_u, test_ms = collect_raw_logits(
-        model, tokenizer, test_raw, batch_size=batch_size, max_length=max_length, device=str(dev)
+        model, tokenizer, test_raw, batch_size=eff_micro_bs, max_length=max_length, device=str(dev)
     )
 
-    val_preds_raw = _predictions_from_raw_logits(val_raw, raw_val_a, raw_val_i, raw_val_u)
+    val_preds_raw = _predictions_from_raw_logits(val_eval_rows, raw_val_a, raw_val_i, raw_val_u)
     test_preds_raw = _predictions_from_raw_logits(test_raw, raw_test_a, raw_test_i, raw_test_u)
-    val_metrics_raw = score_predictions(val_raw, val_preds_raw)
+    val_metrics_raw = score_predictions(val_eval_rows, val_preds_raw)
     test_metrics_raw = score_predictions(test_raw, test_preds_raw)
     contrast_metrics_raw = evaluate_contrast_file(model, tokenizer, contrast_path, device=str(dev))
 
     if enable_logit_adjustment:
-        logit_bias = tune_aspect_logit_bias(val_raw, raw_val_a, classes_to_tune=(3,), min_class_support=8, min_gain=0.012)
-        temperature = tune_aspect_temperature(val_raw, raw_val_a, logit_bias=logit_bias)
+        logit_bias = tune_aspect_logit_bias(val_eval_rows, raw_val_a, classes_to_tune=(3,), min_class_support=8, min_gain=0.012)
+        temperature = tune_aspect_temperature(val_eval_rows, raw_val_a, logit_bias=logit_bias)
     else:
         logit_bias = [[0.0] * len(ASPECT_CLASSES) for _ in ASPECTS]
         temperature = 1.0
 
     val_preds = _predictions_from_raw_logits(
-        val_raw, raw_val_a, raw_val_i, raw_val_u, logit_bias=logit_bias, temperature=temperature
+        val_eval_rows, raw_val_a, raw_val_i, raw_val_u, logit_bias=logit_bias, temperature=temperature
     )
     test_preds = _predictions_from_raw_logits(
         test_raw, raw_test_a, raw_test_i, raw_test_u, logit_bias=logit_bias, temperature=temperature
     )
 
-    val_metrics = score_predictions(val_raw, val_preds)
+    val_metrics = score_predictions(val_eval_rows, val_preds)
     test_metrics = score_predictions(test_raw, test_preds)
-    val_selective = selective_threshold_sweep(val_raw, val_preds)
+    val_selective = selective_threshold_sweep(val_eval_rows, val_preds)
     test_high_conf_errors = count_high_confidence_praise_errors(test_raw, test_preds)
     test_raw_high_conf_errors = count_high_confidence_praise_errors(test_raw, test_preds_raw)
     contrast_metrics = evaluate_contrast_file(
@@ -990,6 +1107,7 @@ def train_and_evaluate(
         {
             "model_state_dict": ckpt["model_state_dict"],
             "backbone": backbone,
+            "from_config_only": from_config_only,
             "epoch": best_epoch,
             "logit_bias": logit_bias,
             "temperature": temperature,
@@ -1002,13 +1120,21 @@ def train_and_evaluate(
     summary = {
         "backbone": backbone,
         "device": str(dev) + (f" ({torch.cuda.get_device_name(0)})" if dev.type == "cuda" else ""),
+        "device_policy": device_policy,
         "seed": seed,
         "config": {
             "epochs": epochs,
             "batch_size": batch_size,
+            "micro_batch_size": eff_micro_bs,
+            "grad_accum_steps": grad_accum,
+            "gpu_yield_ms": gpu_yield_ms,
             "lr": lr,
             "max_length": max_length,
             "synapse_oversample": synapse_oversample,
+            "silver_oversample": silver_oversample,
+            "init_checkpoint": str(init_checkpoint) if init_checkpoint else None,
+            "val_total_rows": len(val_raw),
+            "val_gold_eval_rows": len(val_eval_rows),
             "focal_gamma": focal_gamma,
             "label_smoothing": label_smoothing,
             "playback_head_weight": playback_head_weight,
@@ -1049,6 +1175,12 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--max-length", type=int, default=256)
     parser.add_argument("--synapse-oversample", type=int, default=8)
+    parser.add_argument("--silver-oversample", type=int, default=2)
+    parser.add_argument("--init-checkpoint", type=Path, default=None)
+    parser.add_argument("--micro-batch-size", type=int, default=None)
+    parser.add_argument("--gpu-yield-ms", type=int, default=0)
+    parser.add_argument("--no-vram-guard", action="store_true")
+    parser.add_argument("--cpu-threads", type=int, default=None)
     parser.add_argument("--focal-gamma", type=float, default=1.5)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--playback-head-weight", type=float, default=1.75)
@@ -1066,6 +1198,12 @@ def main() -> None:
         lr=args.lr,
         max_length=args.max_length,
         synapse_oversample=args.synapse_oversample,
+        silver_oversample=args.silver_oversample,
+        init_checkpoint=args.init_checkpoint,
+        micro_batch_size=args.micro_batch_size,
+        gpu_yield_ms=args.gpu_yield_ms,
+        vram_guard=not args.no_vram_guard,
+        cpu_threads=args.cpu_threads,
         focal_gamma=args.focal_gamma,
         label_smoothing=args.label_smoothing,
         playback_head_weight=args.playback_head_weight,

@@ -57,9 +57,20 @@ def normalized_text_key(text: str, strip_word_sep: bool = False) -> str:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
+SYNAPSE_OPERATIONAL_SOURCES = {
+    "btc_synthetic",
+    "synapse_authored",
+    "active_learning",
+    "film_community",
+    "appstore_vn",
+    "playstore_vn",
+    "youtube_comment",
+}
+
+
 def _source_bucket(group: list[dict[str, Any]]) -> str:
     sources = {row["source"] for row in group}
-    return "synapse_btc" if sources & {"btc_synthetic", "synapse_authored"} else "vimovieabsa"
+    return "synapse_btc" if (sources & SYNAPSE_OPERATIONAL_SOURCES) else "vimovieabsa"
 
 
 def _row_stratify_tags(row: dict[str, Any]) -> list[str]:
@@ -88,12 +99,13 @@ def _row_stratify_tags(row: dict[str, Any]) -> list[str]:
 
 
 def build_grouped_components(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Group related records via text_key, upstream_id, parent_id, family, and derived_from."""
+    """Group related records via text_key, upstream_id, conversation_id, parent_id, family, and derived_from."""
     uf = _UnionFind(len(records))
     idx_by_id: dict[str, int] = {}
     idx_by_text_key: dict[str, list[int]] = defaultdict(list)
     idx_by_upstream_id: dict[str, list[int]] = defaultdict(list)
     idx_by_family: dict[tuple[str, str], list[int]] = defaultdict(list)
+    idx_by_conversation_id: dict[str, list[int]] = defaultdict(list)
 
     for idx, row in enumerate(records):
         rid = str(row["id"])
@@ -112,7 +124,11 @@ def build_grouped_components(records: list[dict[str, Any]]) -> list[list[dict[st
         if fam:
             idx_by_family[(str(row["source"]), str(fam))].append(idx)
 
-    for bucket in (idx_by_text_key, idx_by_upstream_id, idx_by_family):
+        conv_id = str(row.get("conversation_id") or "").strip()
+        if conv_id:
+            idx_by_conversation_id[conv_id].append(idx)
+
+    for bucket in (idx_by_text_key, idx_by_upstream_id, idx_by_family, idx_by_conversation_id):
         for indices in bucket.values():
             first = indices[0]
             for other in indices[1:]:
@@ -225,6 +241,7 @@ def verify_split_integrity(
             "plain_text_keys": set(),
             "upstream_ids": set(),
             "families": set(),
+            "conversation_ids": set(),
             "parent_links": set(),
             "derived_links": set(),
         }
@@ -245,6 +262,9 @@ def verify_split_integrity(
                 bucket["upstream_ids"].add(str(row["upstream_id"]))
             if row.get("family"):
                 bucket["families"].add((str(row["source"]), str(row["family"])))
+            conv_id = str(row.get("conversation_id") or "").strip()
+            if conv_id:
+                bucket["conversation_ids"].add(conv_id)
             if row.get("derived_from"):
                 bucket["derived_links"].add(str(row["derived_from"]))
             if row.get("parent_id"):
@@ -252,7 +272,7 @@ def verify_split_integrity(
                 bucket["parent_links"].add(f"{row['source']}:{row['parent_id']}")
 
     checks: dict[str, bool] = {}
-    for key_name in ("ids", "text_keys", "plain_text_keys", "upstream_ids", "families"):
+    for key_name in ("ids", "text_keys", "plain_text_keys", "upstream_ids", "families", "conversation_ids"):
         overlaps = (
             (sets_by_split["train"][key_name] & sets_by_split["validation"][key_name])
             | (sets_by_split["train"][key_name] & sets_by_split["test"][key_name])
@@ -423,6 +443,252 @@ def split_corpus(
     return splits, manifest
 
 
+def build_incremental_splits(
+    frozen_splits_dir: Path,
+    new_records: list[dict[str, Any]],
+    *,
+    seed: int = 42,
+    val_ratio: float = 0.15,
+    contrast_path: Path | None = None,
+    gold_eval_path: Path | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Keep frozen test.jsonl 100% immutable and allocate unseen active-learning groups into train/validation."""
+    frozen_dir = Path(frozen_splits_dir)
+    base_train = [dict(r) for r in read_rows(frozen_dir / "train.jsonl")]
+    base_val = [dict(r) for r in read_rows(frozen_dir / "validation.jsonl")]
+    frozen_test = [dict(r) for r in read_rows(frozen_dir / "test.jsonl")]
+
+    test_guard_ids: set[str] = set()
+    test_guard_tks: set[str] = set()
+    test_guard_plain_tks: set[str] = set()
+    test_guard_upstream: set[str] = set()
+    test_guard_convs: set[str] = set()
+    test_guard_families: set[tuple[str, str]] = set()
+
+    for row in frozen_test:
+        test_guard_ids.add(str(row["id"]))
+        test_guard_tks.add(str(row.get("text_key") or normalized_text_key(row["text"])))
+        test_guard_plain_tks.add(normalized_text_key(row["text"], strip_word_sep=True))
+        if row.get("upstream_id"):
+            test_guard_upstream.add(str(row["upstream_id"]))
+        if row.get("upstream_message_id"):
+            test_guard_upstream.add(str(row["upstream_message_id"]))
+        conv = str(row.get("conversation_id") or "").strip()
+        if conv:
+            test_guard_convs.add(conv)
+        if row.get("family"):
+            test_guard_families.add((str(row["source"]), str(row["family"])))
+
+    for extra_guard_path in (contrast_path, gold_eval_path):
+        if extra_guard_path is not None and Path(extra_guard_path).exists():
+            for row in read_rows(Path(extra_guard_path)):
+                txt = str(row.get("text") or (row.get("item") or {}).get("text") or "").strip()
+                if txt:
+                    test_guard_tks.add(normalized_text_key(txt))
+                    test_guard_plain_tks.add(normalized_text_key(txt, strip_word_sep=True))
+
+    # Index existing train/validation rows for in-place Gold upgrades & conversation pinning
+    existing_by_split = {"train": base_train, "validation": base_val}
+    existing_lookup: dict[str, tuple[str, int]] = {}
+    existing_conv_split: dict[str, str] = {}
+    existing_family_split: dict[tuple[str, str], str] = {}
+    existing_id_split: dict[str, str] = {}
+
+    for sp_name, rows in existing_by_split.items():
+        for idx, row in enumerate(rows):
+            rid = str(row["id"])
+            tk = str(row.get("text_key") or normalized_text_key(row["text"]))
+            ptk = normalized_text_key(row["text"], strip_word_sep=True)
+            existing_id_split[rid] = sp_name
+            existing_lookup[f"id:{rid}"] = (sp_name, idx)
+            existing_lookup[f"tk:{tk}"] = (sp_name, idx)
+            existing_lookup[f"ptk:{ptk}"] = (sp_name, idx)
+            if row.get("upstream_message_id"):
+                existing_lookup[f"umsg:{row['upstream_message_id']}"] = (sp_name, idx)
+            conv = str(row.get("conversation_id") or "").strip()
+            if conv:
+                existing_conv_split[conv] = sp_name
+            if row.get("family"):
+                existing_family_split[(str(row["source"]), str(row["family"]))] = sp_name
+
+    silver_origins = {"gemini_silver", "gemini_escalated", "codex_draft", "machine_draft"}
+    gold_origins = {"human_verified", "human_agreed", "human_single", "human_gold"}
+
+    blocked_leakage_ids: list[str] = []
+    upgraded_in_place_ids: list[str] = []
+    skipped_duplicate_ids: list[str] = []
+    candidate_new: list[dict[str, Any]] = []
+    seen_new_ids: set[str] = set()
+    seen_new_tks: set[str] = set()
+
+    for raw_row in new_records:
+        row = dict(raw_row)
+        txt = str(row.get("text") or "").strip()
+        if not txt:
+            continue
+        rid = str(row["id"])
+        tk = str(row.get("text_key") or normalized_text_key(txt))
+        ptk = normalized_text_key(txt, strip_word_sep=True)
+        row["text_key"] = tk
+        conv = str(row.get("conversation_id") or "").strip()
+        pid = str(row.get("parent_id") or "").strip()
+        fam_key = (str(row.get("source") or "active_learning"), str(row["family"])) if row.get("family") else None
+        umsg = str(row.get("upstream_message_id") or "").strip()
+        uid = str(row.get("upstream_id") or "").strip()
+
+        touches_test = (
+            rid in test_guard_ids
+            or tk in test_guard_tks
+            or ptk in test_guard_plain_tks
+            or (uid and uid in test_guard_upstream)
+            or (umsg and umsg in test_guard_upstream)
+            or (conv and conv in test_guard_convs)
+            or (pid and (pid in test_guard_ids or f"{row.get('source')}:{pid}" in test_guard_ids))
+            or (fam_key is not None and fam_key in test_guard_families)
+        )
+        if touches_test:
+            blocked_leakage_ids.append(rid)
+            continue
+
+        match_loc = None
+        for key in (
+            f"umsg:{umsg}" if umsg else "",
+            f"id:{rid}",
+            f"tk:{tk}",
+            f"ptk:{ptk}",
+        ):
+            if key and key in existing_lookup:
+                match_loc = existing_lookup[key]
+                break
+        if match_loc is not None:
+            sp_name, idx = match_loc
+            old_row = existing_by_split[sp_name][idx]
+            new_is_gold = str(row.get("label_origin") or "") in gold_origins or row.get("quality_tier") == "gold"
+            old_is_silver = str(old_row.get("label_origin") or "") in silver_origins or old_row.get("quality_tier") == "silver"
+            if new_is_gold and old_is_silver and isinstance(row.get("annotation"), dict):
+                old_row["annotation"] = row["annotation"]
+                old_row["label_origin"] = "human_verified"
+                old_row["quality_tier"] = "gold"
+                old_row["sample_weight"] = 1.0
+                upgraded_in_place_ids.append(rid)
+            else:
+                skipped_duplicate_ids.append(rid)
+            continue
+
+        if rid in seen_new_ids or tk in seen_new_tks or ptk in seen_new_tks:
+            skipped_duplicate_ids.append(rid)
+            continue
+        seen_new_ids.add(rid)
+        seen_new_tks.add(tk)
+        seen_new_tks.add(ptk)
+        candidate_new.append(row)
+
+    added_train: list[dict[str, Any]] = []
+    added_val: list[dict[str, Any]] = []
+    if candidate_new:
+        components = build_grouped_components(candidate_new)
+        pinned_train: list[list[dict[str, Any]]] = []
+        pinned_val: list[list[dict[str, Any]]] = []
+        fresh_components: list[list[dict[str, Any]]] = []
+
+        for grp in components:
+            touched_splits: set[str] = set()
+            for r in grp:
+                c = str(r.get("conversation_id") or "").strip()
+                if c and c in existing_conv_split:
+                    touched_splits.add(existing_conv_split[c])
+                p = str(r.get("parent_id") or "").strip()
+                if p:
+                    for cand_p in (p, f"{r.get('source')}:{p}"):
+                        if cand_p in existing_id_split:
+                            touched_splits.add(existing_id_split[cand_p])
+                if r.get("family"):
+                    fk = (str(r.get("source")), str(r["family"]))
+                    if fk in existing_family_split:
+                        touched_splits.add(existing_family_split[fk])
+            if "validation" in touched_splits:
+                pinned_val.append(grp)
+            elif "train" in touched_splits:
+                pinned_train.append(grp)
+            else:
+                fresh_components.append(grp)
+
+        # Allocate fresh unseen groups into train (1 - val_ratio) and validation (val_ratio), test = 0%
+        rng = random.Random(seed)
+        val_r = max(0.01, min(0.49, float(val_ratio)))
+        alloc_tv: dict[str, list[list[dict[str, Any]]]] = {"train": [], "validation": []}
+        if fresh_components:
+            # Tiny 1-group batches go to train so small incremental batches always enter training
+            if len(fresh_components) == 1:
+                alloc_tv["train"].append(fresh_components[0])
+            else:
+                # Reuse multi-label deficit allocator across train/validation only
+                total_rows = sum(len(g) for g in fresh_components)
+                target = {"train": total_rows * (1.0 - val_r), "validation": total_rows * val_r}
+                label_totals: Counter[str] = Counter()
+                g_infos: list[tuple[list[dict[str, Any]], Counter[str], int]] = []
+                for g in fresh_components:
+                    c_tags: Counter[str] = Counter()
+                    for r in g:
+                        for tag in set(_row_stratify_tags(r)):
+                            c_tags[tag] += 1
+                    label_totals.update(c_tags)
+                    g_infos.append((g, c_tags, len(g)))
+                order = list(range(len(g_infos)))
+                rng.shuffle(order)
+                tie_rank = {i: pos for pos, i in enumerate(order)}
+                ordered = sorted(
+                    range(len(g_infos)),
+                    key=lambda i: (-(min((label_totals[t] for t in g_infos[i][1]), default=total_rows) - g_infos[i][2] * 2.0), tie_rank[i]),
+                )
+                sp_rows = {"train": 0, "validation": 0}
+                sp_labels = {"train": Counter(), "validation": Counter()}
+                for idx in ordered:
+                    g, g_tags, g_len = g_infos[idx]
+                    best_sp = "train"
+                    best_sc = -1e18
+                    for sp_name, ratio in (("train", 1.0 - val_r), ("validation", val_r)):
+                        r_def = (target[sp_name] - sp_rows[sp_name]) / max(target[sp_name], 1.0)
+                        l_def = 0.0
+                        for tag, cnt in g_tags.items():
+                            desire = max(label_totals[tag] * ratio, 0.25)
+                            l_def += (desire - sp_labels[sp_name][tag]) / desire * cnt
+                        sc = l_def * 2.0 + r_def + rng.random() * 1e-6
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_sp = sp_name
+                    alloc_tv[best_sp].append(g)
+                    sp_rows[best_sp] += g_len
+                    sp_labels[best_sp].update(g_tags)
+
+        for grp in pinned_train + alloc_tv["train"]:
+            added_train.extend(dict(r, split="train") for r in grp)
+        for grp in pinned_val + alloc_tv["validation"]:
+            added_val.extend(dict(r, split="validation") for r in grp)
+
+    splits: dict[str, list[dict[str, Any]]] = {
+        "train": base_train + added_train,
+        "validation": base_val + added_val,
+        "test": frozen_test,
+    }
+    integrity = verify_split_integrity(splits, contrast_path=contrast_path)
+    manifest = {
+        "split_version": "synapse_incremental_frozen_test_v3",
+        "frozen_splits_dir": str(frozen_dir),
+        "seed": seed,
+        "val_ratio": val_ratio,
+        "added_counts": {"train": len(added_train), "validation": len(added_val), "test": 0},
+        "upgraded_in_place_count": len(upgraded_in_place_ids),
+        "blocked_leakage_count": len(blocked_leakage_ids),
+        "blocked_leakage_ids": blocked_leakage_ids[:50],
+        "skipped_duplicate_count": len(skipped_duplicate_ids),
+        "integrity": integrity,
+        "splits": {name: summarize_split_labels(splits[name]) for name in SPLIT_NAMES},
+        "ids_by_split": {name: [str(r["id"]) for r in splits[name]] for name in SPLIT_NAMES},
+    }
+    return splits, manifest
+
+
 def evaluate_rule_baseline(splits: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """Measure current rule baseline (classify_review) separately per split on ViMovieABSA & Synapse."""
     report: dict[str, Any] = {"classifier": "review_rules_v1", "splits": {}}
@@ -491,20 +757,35 @@ def main() -> None:
     parser.add_argument("--ratios", type=float, nargs=3, default=(0.8, 0.1, 0.1))
     parser.add_argument("--synapse-ratios", type=float, nargs=3, default=(0.6, 0.2, 0.2))
     parser.add_argument("--preserve-splits-dir", type=Path, default=None)
+    parser.add_argument("--freeze-from-dir", type=Path, default=None)
+    parser.add_argument("--new-records", type=Path, default=None)
+    parser.add_argument("--gold-eval", type=Path, default=None)
+    parser.add_argument("--val-ratio", type=float, default=0.15)
     args = parser.parse_args()
 
-    corpus_bytes = args.corpus.read_bytes()
-    corpus_sha = hashlib.sha256(corpus_bytes).hexdigest()
-    records = read_rows(args.corpus)
-    splits, manifest = split_corpus(
-        records,
-        seed=args.seed,
-        ratios=tuple(args.ratios),
-        synapse_ratios=tuple(args.synapse_ratios),
-        contrast_path=args.contrasts,
-        corpus_sha256=corpus_sha,
-        preserve_splits_dir=args.preserve_splits_dir,
-    )
+    if args.freeze_from_dir is not None:
+        extra_rows = read_rows(args.new_records) if args.new_records and args.new_records.exists() else []
+        splits, manifest = build_incremental_splits(
+            args.freeze_from_dir,
+            extra_rows,
+            seed=args.seed,
+            val_ratio=args.val_ratio,
+            contrast_path=args.contrasts,
+            gold_eval_path=args.gold_eval,
+        )
+    else:
+        corpus_bytes = args.corpus.read_bytes()
+        corpus_sha = hashlib.sha256(corpus_bytes).hexdigest()
+        records = read_rows(args.corpus)
+        splits, manifest = split_corpus(
+            records,
+            seed=args.seed,
+            ratios=tuple(args.ratios),
+            synapse_ratios=tuple(args.synapse_ratios),
+            contrast_path=args.contrasts,
+            corpus_sha256=corpus_sha,
+            preserve_splits_dir=args.preserve_splits_dir,
+        )
     baseline_report = evaluate_rule_baseline(splits)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

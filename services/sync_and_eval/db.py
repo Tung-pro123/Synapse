@@ -7,6 +7,7 @@ from typing import AsyncIterator
 
 import aiosqlite
 from services.streaming.review_store import REVIEW_SCHEMA
+from .absa_schema import absa_migration_statements
 
 DB_PATH = Path(os.getenv("SYNAPSE_DASHBOARD_DB") or Path(__file__).resolve().parent / "synapse.db")
 
@@ -254,10 +255,29 @@ CREATE TABLE IF NOT EXISTS comment_sentiment_analyses (
     human_verified INTEGER NOT NULL DEFAULT 0,
     reviewed_by TEXT,
     reviewed_at TEXT,
+    initial_routing TEXT NOT NULL DEFAULT '',
+    router_score REAL,
+    local_pred_json TEXT,
+    teacher_pred_json TEXT,
+    disagreement INTEGER NOT NULL DEFAULT 0,
+    consumed_by_run_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comment_absa_film_src ON comment_sentiment_analyses(film_id, source, status);
+
+CREATE TABLE IF NOT EXISTS absa_retrain_runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK(status IN ('running', 'skipped', 'rejected', 'promoted', 'failed')),
+    unconsumed_gold_count INTEGER NOT NULL DEFAULT 0,
+    unconsumed_silver_count INTEGER NOT NULL DEFAULT 0,
+    candidate_model_dir TEXT,
+    candidate_router_path TEXT,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    reason TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS absa_jobs (
     job_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -341,6 +361,8 @@ async def init_db(db_path: Path | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(target) as db:
         await db.executescript(SCHEMA_SQL)
+        # Serialize column checks and ALTERs with the nightly SQLite writer.
+        await db.execute("BEGIN IMMEDIATE")
         await db.execute(REVIEW_SCHEMA)
         # Lightweight column migration for existing local DBs
         user_cols = {
@@ -378,13 +400,8 @@ async def init_db(db_path: Path | None = None) -> None:
         absa_cols = {
             row[1] for row in await (await db.execute("PRAGMA table_info(comment_sentiment_analyses)")).fetchall()
         }
-        for col, sql in (
-            ("human_verified", "ALTER TABLE comment_sentiment_analyses ADD COLUMN human_verified INTEGER NOT NULL DEFAULT 0"),
-            ("reviewed_by", "ALTER TABLE comment_sentiment_analyses ADD COLUMN reviewed_by TEXT"),
-            ("reviewed_at", "ALTER TABLE comment_sentiment_analyses ADD COLUMN reviewed_at TEXT"),
-        ):
-            if col not in absa_cols:
-                await db.execute(sql)
+        for sql in absa_migration_statements(absa_cols):
+            await db.execute(sql)
         migrations = [
             ("bio", "ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''"),
             ("links_json", "ALTER TABLE users ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'"),

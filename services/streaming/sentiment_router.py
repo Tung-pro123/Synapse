@@ -625,10 +625,41 @@ def _fit_logistic_fallback(
     return weights, bias
 
 
+def _teacher_snapshot_to_pred(rid: str, teacher_snap: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a DB teacher_pred_json snapshot into the unified prediction dict used by record_error_vector."""
+    if isinstance(teacher_snap.get("aspects"), dict):
+        return {"id": rid, "valid": bool(teacher_snap.get("valid", True)), **teacher_snap}
+    is_unc = str(teacher_snap.get("status") or "") == "uncertain" or bool(teacher_snap.get("uncertain"))
+    op_map = {
+        str(op.get("aspect")): str(op.get("sentiment"))
+        for op in (teacher_snap.get("opinions") or [])
+        if op.get("aspect") in ASPECTS and op.get("sentiment") in POLARITIES
+    }
+    aspects = {}
+    for asp in ASPECTS:
+        lbl = "none" if is_unc else op_map.get(asp, "none")
+        aspects[asp] = {
+            "label": lbl,
+            "confidence": 0.9,
+            "probs": {c: (0.9 if c == lbl else 0.0333) for c in ASPECT_CLASSES},
+        }
+    return {
+        "id": rid,
+        "valid": True,
+        "aspects": aspects,
+        "intents": [] if is_unc else list(teacher_snap.get("intents") or []),
+        "uncertain": is_unc,
+        "uncertain_prob": 1.0 if is_unc else 0.0,
+    }
+
+
 def train_routellm_router(
     val_rows: list[dict[str, Any]],
     local_preds: list[dict[str, Any]],
     teacher_preds: list[dict[str, Any]],
+    *,
+    feedback_rows: list[dict[str, Any]] | None = None,
+    feedback_local_preds: list[dict[str, Any]] | None = None,
 ) -> tuple[RouteLLMClassifier, dict[str, Any]]:
     """Train regularized logistic regression predicting when Teacher strictly fixes a local mistake."""
     try:
@@ -671,6 +702,46 @@ def train_routellm_router(
             y.append(0)
             sample_weights.append(0.75)
 
+    fb_used = 0
+    fb_pos = 0
+    for fb_row, fb_lp in zip(feedback_rows or [], feedback_local_preds or []):
+        feats = extract_router_features(fb_row, fb_lp)
+        le = record_error_vector(fb_row, fb_lp)["composite_loss"]
+        base_w = float(fb_row.get("sample_weight") or (2.5 if fb_row.get("human_verified") else 1.0))
+        t_snap = fb_row.get("teacher_pred")
+        if isinstance(t_snap, dict):
+            tp = _teacher_snapshot_to_pred(str(fb_row.get("id") or "fb"), t_snap)
+            te = record_error_vector(fb_row, tp)["composite_loss"]
+            delta = le - te
+            if delta >= 0.15:
+                X.append(feats)
+                y.append(1)
+                sample_weights.append(base_w * (1.0 + min(2.0, delta)))
+                win_cnt += 1
+                fb_pos += 1
+            elif delta < -0.05:
+                X.append(feats)
+                y.append(0)
+                sample_weights.append(base_w * (1.0 + min(2.0, -delta)))
+                lose_cnt += 1
+            else:
+                X.append(feats)
+                y.append(0)
+                sample_weights.append(base_w)
+                tie_cnt += 1
+        elif bool(fb_row.get("force_positive_route")) and le > 0.0:
+            X.append(feats)
+            y.append(1)
+            sample_weights.append(max(2.0, base_w))
+            win_cnt += 1
+            fb_pos += 1
+        else:
+            X.append(feats)
+            y.append(0)
+            sample_weights.append(base_w * 0.75)
+            tie_cnt += 1
+        fb_used += 1
+
     if has_sklearn:
         scaler = StandardScaler()
         X_scaled_arr = scaler.fit_transform(X)
@@ -710,6 +781,8 @@ def train_routellm_router(
 
     meta = {
         "n_train": len(X),
+        "n_feedback_train": fb_used,
+        "feedback_positive": fb_pos,
         "teacher_wins": win_cnt,
         "ties": tie_cnt,
         "teacher_regressions": lose_cnt,
@@ -887,6 +960,7 @@ def run_step4_benchmark(
     cache_path: Path,
     out_report_path: Path,
     router_out_path: Path,
+    feedback_pairs_path: Path | None = None,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     teacher_provider: str = "ollama",
     teacher_model: str | None = None,
@@ -906,6 +980,9 @@ def run_step4_benchmark(
         {"id": f"contrast:{i}", "source": "contrast", "text": r["text"], "parent_text": ""}
         for i, r in enumerate(contrast_rows_raw)
     ]
+    fb_rows: list[dict[str, Any]] = []
+    if feedback_pairs_path is not None and Path(feedback_pairs_path).is_file():
+        fb_rows = read_rows(Path(feedback_pairs_path))
 
     model, tok, ckpt, dev = _load_visobert_checkpoint(model_dir)
     logit_bias = ckpt.get("logit_bias")
@@ -920,6 +997,7 @@ def run_step4_benchmark(
     local_val = _predict_local(val_sub)
     local_test = _predict_local(test_sub)
     local_con = _predict_local(contrast_sub)
+    local_fb = _predict_local(fb_rows) if fb_rows else []
 
     # Free GPU VRAM cleanly before loading local/cloud teacher model
     torch, *_ = _build_model_and_dataset_classes()
@@ -945,7 +1023,13 @@ def run_step4_benchmark(
     teacher_test = [teacher_map[str(r["id"])] for r in test_sub]
     teacher_con = [teacher_map[str(r["id"])] for r in contrast_sub]
 
-    router, train_meta = train_routellm_router(val_sub, local_val, teacher_val)
+    router, train_meta = train_routellm_router(
+        val_sub,
+        local_val,
+        teacher_val,
+        feedback_rows=fb_rows,
+        feedback_local_preds=local_fb,
+    )
     val_curve = evaluate_routing_strategies(val_sub, local_val, teacher_val, router)
     test_curve = evaluate_routing_strategies(test_sub, local_test, teacher_test, router)
     contrast_curve = evaluate_hybrid_contrasts(contrasts_path, local_con, teacher_con, router)
@@ -1000,6 +1084,7 @@ def main() -> None:
     parser.add_argument("--cache", type=Path, default=Path("tmp/sentiment-pilot/teacher-qwen25-7b.jsonl"))
     parser.add_argument("--out-report", type=Path, default=Path("tmp/sentiment-models/router-v2-report.json"))
     parser.add_argument("--router-out", type=Path, default=Path("tmp/sentiment-models/routellm-v2.json"))
+    parser.add_argument("--feedback-pairs", type=Path, default=None)
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     parser.add_argument("--teacher-provider", default="ollama", choices=("auto", "gemini", "ollama", "openai"))
     parser.add_argument("--teacher-model", default=None)
@@ -1015,6 +1100,7 @@ def main() -> None:
         cache_path=args.cache,
         out_report_path=args.out_report,
         router_out_path=args.router_out,
+        feedback_pairs_path=args.feedback_pairs,
         ollama_url=args.ollama_url,
         teacher_provider=args.teacher_provider,
         teacher_model=args.teacher_model,
