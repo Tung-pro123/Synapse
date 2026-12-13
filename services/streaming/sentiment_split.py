@@ -488,6 +488,7 @@ def build_incremental_splits(
                     test_guard_plain_tks.add(normalized_text_key(txt, strip_word_sep=True))
 
     # Index existing train/validation rows for in-place Gold upgrades & conversation pinning
+    existing_text_splits: dict[str, set[str]] = defaultdict(set)
     existing_by_split = {"train": base_train, "validation": base_val}
     existing_lookup: dict[str, tuple[str, int]] = {}
     existing_conv_split: dict[str, str] = {}
@@ -501,8 +502,9 @@ def build_incremental_splits(
             ptk = normalized_text_key(row["text"], strip_word_sep=True)
             existing_id_split[rid] = sp_name
             existing_lookup[f"id:{rid}"] = (sp_name, idx)
-            existing_lookup[f"tk:{tk}"] = (sp_name, idx)
-            existing_lookup[f"ptk:{ptk}"] = (sp_name, idx)
+            parent_key = normalized_text_key(str(row.get("parent_text") or ""), strip_word_sep=True)
+            existing_lookup[f"context:{ptk}:{parent_key}"] = (sp_name, idx)
+            existing_text_splits[ptk].add(sp_name)
             if row.get("upstream_message_id"):
                 existing_lookup[f"umsg:{row['upstream_message_id']}"] = (sp_name, idx)
             conv = str(row.get("conversation_id") or "").strip()
@@ -519,7 +521,8 @@ def build_incremental_splits(
     skipped_duplicate_ids: list[str] = []
     candidate_new: list[dict[str, Any]] = []
     seen_new_ids: set[str] = set()
-    seen_new_tks: set[str] = set()
+    seen_new_contexts: set[tuple[str, str]] = set()
+    accepted_records: list[dict[str, Any]] = []
 
     for raw_row in new_records:
         row = dict(raw_row)
@@ -530,6 +533,8 @@ def build_incremental_splits(
         tk = str(row.get("text_key") or normalized_text_key(txt))
         ptk = normalized_text_key(txt, strip_word_sep=True)
         row["text_key"] = tk
+        parent_key = normalized_text_key(str(row.get("parent_text") or ""), strip_word_sep=True)
+        context_key = (ptk, parent_key)
         conv = str(row.get("conversation_id") or "").strip()
         pid = str(row.get("parent_id") or "").strip()
         fam_key = (str(row.get("source") or "active_learning"), str(row["family"])) if row.get("family") else None
@@ -554,8 +559,7 @@ def build_incremental_splits(
         for key in (
             f"umsg:{umsg}" if umsg else "",
             f"id:{rid}",
-            f"tk:{tk}",
-            f"ptk:{ptk}",
+            f"context:{ptk}:{parent_key}",
         ):
             if key and key in existing_lookup:
                 match_loc = existing_lookup[key]
@@ -565,22 +569,27 @@ def build_incremental_splits(
             old_row = existing_by_split[sp_name][idx]
             new_is_gold = str(row.get("label_origin") or "") in gold_origins or row.get("quality_tier") == "gold"
             old_is_silver = str(old_row.get("label_origin") or "") in silver_origins or old_row.get("quality_tier") == "silver"
-            if new_is_gold and old_is_silver and isinstance(row.get("annotation"), dict):
+            same_message = umsg and umsg == str(old_row.get("upstream_message_id") or "")
+            if same_message and old_row.get("label_updated_at") != row.get("label_updated_at"):
+                existing_by_split[sp_name][idx] = dict(row, split=sp_name)
+                accepted_records.append(row)
+                upgraded_in_place_ids.append(rid)
+            elif new_is_gold and old_is_silver and isinstance(row.get("annotation"), dict):
                 old_row["annotation"] = row["annotation"]
                 old_row["label_origin"] = "human_verified"
                 old_row["quality_tier"] = "gold"
                 old_row["sample_weight"] = 1.0
+                accepted_records.append(row)
                 upgraded_in_place_ids.append(rid)
             else:
                 skipped_duplicate_ids.append(rid)
             continue
 
-        if rid in seen_new_ids or tk in seen_new_tks or ptk in seen_new_tks:
+        if rid in seen_new_ids or context_key in seen_new_contexts:
             skipped_duplicate_ids.append(rid)
             continue
         seen_new_ids.add(rid)
-        seen_new_tks.add(tk)
-        seen_new_tks.add(ptk)
+        seen_new_contexts.add(context_key)
         candidate_new.append(row)
 
     added_train: list[dict[str, Any]] = []
@@ -594,6 +603,8 @@ def build_incremental_splits(
         for grp in components:
             touched_splits: set[str] = set()
             for r in grp:
+                plain_key = normalized_text_key(r["text"], strip_word_sep=True)
+                touched_splits.update(existing_text_splits.get(plain_key, ()))
                 c = str(r.get("conversation_id") or "").strip()
                 if c and c in existing_conv_split:
                     touched_splits.add(existing_conv_split[c])
@@ -606,7 +617,9 @@ def build_incremental_splits(
                     fk = (str(r.get("source")), str(r["family"]))
                     if fk in existing_family_split:
                         touched_splits.add(existing_family_split[fk])
-            if "validation" in touched_splits:
+            if len(touched_splits) > 1:
+                blocked_leakage_ids.extend(str(r["id"]) for r in grp)
+            elif "validation" in touched_splits:
                 pinned_val.append(grp)
             elif "train" in touched_splits:
                 pinned_train.append(grp)
@@ -677,6 +690,13 @@ def build_incremental_splits(
         "frozen_splits_dir": str(frozen_dir),
         "seed": seed,
         "val_ratio": val_ratio,
+        "accepted_active_records": [
+            {key: row.get(key) for key in (
+                "id", "upstream_message_id", "content_version", "label_updated_at", "consumed_by_run_id", "quality_tier"
+            )}
+            for row in [*accepted_records, *added_train, *added_val]
+            if row.get("upstream_message_id")
+        ],
         "added_counts": {"train": len(added_train), "validation": len(added_val), "test": 0},
         "upgraded_in_place_count": len(upgraded_in_place_ids),
         "blocked_leakage_count": len(blocked_leakage_ids),

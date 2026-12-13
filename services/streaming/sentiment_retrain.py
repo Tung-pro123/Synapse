@@ -242,29 +242,27 @@ def _record_retrain_run(
 
 def _mark_consumed_watermark_chunked(
     db_path: Path,
-    message_ids: list[str],
+    samples: list[dict[str, Any]],
     run_id: str,
-    *,
-    chunk_size: int = 200,
 ) -> int:
-    """Stamp consumed_by_run_id in short chunked transactions (<5ms each) to never block live traffic."""
-    unique_ids = sorted({mid for mid in message_ids if mid})
-    if not unique_ids:
-        return 0
-    _ensure_retrain_tables_sync(db_path)
-    updated = 0
-    for i in range(0, len(unique_ids), max(1, int(chunk_size))):
-        chunk = unique_ids[i : i + chunk_size]
-        placeholders = ",".join("?" for _ in chunk)
-        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            cur = conn.execute(
-                f"UPDATE comment_sentiment_analyses SET consumed_by_run_id = ? WHERE message_id IN ({placeholders})",
-                [run_id, *chunk],
-            )
-            conn.commit()
-            updated += int(cur.rowcount or 0)
-    return updated
+    """Mark only the exact, still-current label revisions used by the candidate."""
+    with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn, conn:
+        cur = conn.executemany(
+            """
+            UPDATE comment_sentiment_analyses
+            SET consumed_by_run_id = ?
+            WHERE message_id = ? AND content_version = ? AND updated_at = ?
+              AND consumed_by_run_id IS NULL
+              AND EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.message_id = comment_sentiment_analyses.message_id
+                    AND m.content_version = comment_sentiment_analyses.content_version
+                    AND m.moderation_status != 'removed'
+              )
+            """,
+            [(run_id, row["upstream_message_id"], row["content_version"], row["label_updated_at"]) for row in samples],
+        )
+        return cur.rowcount
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -601,6 +599,20 @@ def run_retrain_pipeline(
                 contrast_path=contrasts_path,
                 gold_eval_path=gold_path,
             )
+            new_samples = [
+                row for row in split_manifest["accepted_active_records"] if not row["consumed_by_run_id"]
+            ]
+            n_gold = sum(row["quality_tier"] == "gold" for row in new_samples)
+            n_total = len(new_samples)
+            n_silver = n_total - n_gold
+            if not force and n_gold < min_unconsumed_gold and n_total < min_unconsumed_total:
+                reason = f"SKIPPED_ELIGIBLE_BATCH_TOO_SMALL (gold={n_gold}, total={n_total})"
+                _record_retrain_run(
+                    db_path, run_id=run_id, started_at=started_at, finished_at=_utc_now_iso(),
+                    status="skipped", unconsumed_gold=n_gold, unconsumed_silver=n_silver,
+                    reason=reason, metrics={"split": split_manifest},
+                )
+                return {"status": "skipped", "run_id": run_id, "reason": reason}
             cand_splits_dir.mkdir(parents=True, exist_ok=True)
             for sp_name in SPLIT_NAMES:
                 write_rows(cand_splits_dir / f"{sp_name}.jsonl", splits[sp_name])
@@ -737,8 +749,7 @@ def run_retrain_pipeline(
             }
             _atomic_write_json(resolved_manifest, manifest_payload)
 
-            consumed_ids = [str(r["upstream_message_id"]) for r in active_rows if r.get("upstream_message_id")]
-            marked_rows = _mark_consumed_watermark_chunked(db_path, consumed_ids, run_id, chunk_size=200)
+            marked_rows = _mark_consumed_watermark_chunked(db_path, new_samples, run_id)
 
             reload_info: dict[str, Any] | None = None
             if reload_fn is not None:

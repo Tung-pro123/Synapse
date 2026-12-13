@@ -33,6 +33,7 @@ from services.streaming.sentiment_absa import (
     row_sample_weight,
 )
 from services.streaming.sentiment_retrain import (
+    _mark_consumed_watermark_chunked,
     count_unconsumed_active_samples,
     run_retrain_pipeline,
 )
@@ -269,6 +270,20 @@ class ActiveLearningRetrainTests(unittest.TestCase):
             sentiment_runtime._CACHED_BUNDLE.clear()
             sentiment_runtime._CACHED_BUNDLE.update(self._saved_cache)
         self._tmp.cleanup()
+
+    def test_consumption_skips_stale_or_removed_labels(self) -> None:
+        first, stale, removed = _seed_db_absa_rows(self.dash_db, n_gold=3, n_silver=0, prefix="REV")
+        samples = export_active_learning_from_db(self.dash_db, exclude_paths=())
+        with sqlite3.connect(self.dash_db) as conn:
+            conn.execute(
+                "UPDATE comment_sentiment_analyses SET updated_at = 'changed' WHERE message_id = ?", (stale,)
+            )
+            conn.execute("UPDATE messages SET moderation_status = 'removed' WHERE message_id = ?", (removed,))
+        self.assertEqual(_mark_consumed_watermark_chunked(self.dash_db, samples, "run-1"), 1)
+        self.assertEqual(_mark_consumed_watermark_chunked(self.dash_db, samples, "run-2"), 0)
+        with sqlite3.connect(self.dash_db) as conn:
+            actual = dict(conn.execute("SELECT message_id, consumed_by_run_id FROM comment_sentiment_analyses"))
+        self.assertEqual(actual, {first: "run-1", stale: None, removed: None})
 
     def test_dual_snapshot_preserved_across_escalation_and_human_edit(self) -> None:
         text_v1 = "Không thể khen được diễn xuất này"

@@ -195,7 +195,12 @@ async def upsert_comment_sentiment_analysis(
             END,
             consumed_by_run_id = CASE
                 WHEN excluded.content_version > comment_sentiment_analyses.content_version THEN NULL
-                WHEN excluded.human_verified = 1 AND comment_sentiment_analyses.human_verified = 0 THEN NULL
+                WHEN excluded.human_verified = 1 AND (
+                    comment_sentiment_analyses.human_verified = 0
+                    OR excluded.status != comment_sentiment_analyses.status
+                    OR excluded.intents_json != comment_sentiment_analyses.intents_json
+                    OR excluded.opinions_json != comment_sentiment_analyses.opinions_json
+                ) THEN NULL
                 ELSE comment_sentiment_analyses.consumed_by_run_id
             END,
             updated_at = excluded.updated_at

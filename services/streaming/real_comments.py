@@ -518,7 +518,7 @@ def export_active_learning_from_db(
         return []
     blocked = _load_existing_text_keys(exclude_paths)
     records: list[dict[str, Any]] = []
-    seen: set[str] = set(blocked)
+    seen: set[tuple[str, str]] = set()
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         cols = {r[1] for r in db.execute("PRAGMA table_info(comment_sentiment_analyses)").fetchall()}
@@ -553,7 +553,7 @@ def export_active_learning_from_db(
                    {hv_expr} AS human_verified, {init_rt_expr} AS initial_routing,
                    {rscore_expr} AS router_score, {disagree_expr} AS disagreement,
                    {consumed_expr} AS consumed_by_run_id, {conv_expr} AS conversation_id,
-                   s.updated_at, m.raw_text
+                   s.updated_at, {'s.content_version' if 'content_version' in cols else '1'} AS content_version, m.raw_text
             FROM comment_sentiment_analyses s
             JOIN messages m ON m.message_id = s.message_id
             WHERE s.source NOT IN ('film_support', 'human_support_reply')
@@ -584,7 +584,8 @@ def export_active_learning_from_db(
             if only_disagreements_for_silver and not disagreement:
                 continue
         tk = text_key(text)
-        if tk in seen:
+        context_key = (tk, text_key(parent_text))
+        if tk in blocked or context_key in seen:
             continue
         try:
             ann = canonical(
@@ -597,7 +598,7 @@ def export_active_learning_from_db(
             )
         except ValueError:
             continue
-        seen.add(tk)
+        seen.add(context_key)
         digest = _short_hash(f"{r['message_id']}:{text}")
         quality_tier = "gold" if hv else "silver"
         label_origin = "human_verified" if hv else "gemini_silver"
@@ -612,6 +613,8 @@ def export_active_learning_from_db(
             "initial_routing": initial_routing or routing,
             "router_score": float(r["router_score"]) if r["router_score"] is not None else None,
             "disagreement": disagreement,
+            "content_version": int(r["content_version"] or 1),
+            "label_updated_at": r["updated_at"],
             "consumed_by_run_id": r["consumed_by_run_id"],
             "film_id": r["film_id"],
             "text": text,
