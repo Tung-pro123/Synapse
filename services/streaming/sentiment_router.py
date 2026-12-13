@@ -286,7 +286,7 @@ def query_teacher_llm(
         user_payload,
         timeout=float(timeout),
         temperature=0.0,
-        max_output_tokens=320,
+        max_output_tokens=TEACHER_OUTPUT_TOKENS,
     )
     latency_ms = (time.perf_counter() - t0) * 1000.0
     usage = getattr(client, "last_usage", None) or {}
@@ -315,6 +315,55 @@ def query_teacher_llm(
     )
 
 
+TEACHER_CACHE_SCHEMA = "absa-teacher-v2"
+TEACHER_OUTPUT_TOKENS = 320
+
+
+class TeacherBudgetExhausted(RuntimeError):
+    """The unfinished batch can resume from its cache."""
+
+
+def _teacher_cache_key(row: dict[str, Any], provider: str, model: str) -> str:
+    fingerprint = [TEACHER_CACHE_SCHEMA, TEACHER_PROMPT, provider, model, row["text"], row.get("parent_text") or ""]
+    return hashlib.sha256(json.dumps(fingerprint, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _estimate_request_tokens(row: dict[str, Any]) -> int:
+    # UTF-8 bytes plus a reserve for the generation and message envelope.
+    return sum(len(part.encode("utf-8")) for part in (TEACHER_PROMPT, row["text"], row.get("parent_text") or "")) + TEACHER_OUTPUT_TOKENS + 128
+
+
+def _load_verified_teacher_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
+    cache = {}
+    for entry in read_rows(cache_path) if cache_path.exists() else []:
+        key = entry.get("cache_key")
+        if entry.get("cache_schema") != TEACHER_CACHE_SCHEMA or not isinstance(key, str) or entry.get("valid") is not True:
+            continue
+        try:
+            canonical(
+                {"status": "uncertain" if entry["uncertain"] else "labeled",
+                 "intents": entry["intents"], "opinions": entry["opinions"]},
+                entry["text"],
+            )
+            if key == _teacher_cache_key(entry, entry["cache_provider"], entry["cache_model"]):
+                cache[key] = entry
+        except (KeyError, ValueError, TypeError):
+            continue
+    return cache
+
+
+def plan_teacher_cache(
+    records: list[dict[str, Any]], cache_path: Path, *, provider: str, model: str,
+) -> dict[str, int]:
+    cached = _load_verified_teacher_cache(cache_path)
+    keyed = {_teacher_cache_key(row, provider, model): row for row in records}
+    missing = [row for key, row in keyed.items() if key not in cached]
+    return {
+        "rows": len(records), "unique_inputs": len(keyed), "cache_hits": len(keyed) - len(missing),
+        "cache_misses": len(missing), "estimated_token_reserve": sum(map(_estimate_request_tokens, missing)),
+    }
+
+
 def collect_teacher_cache(
     records: list[dict[str, Any]],
     cache_path: Path,
@@ -323,76 +372,60 @@ def collect_teacher_cache(
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str | None = None,
     timeout: int = 45,
-    flush_every: int = 20,
     sleep_ms: int = 0,
-    retry_failed: bool = True,
+    max_calls: int = 100,
+    max_token_reserve: int = 500_000,
+    max_retries: int = 1,
     llm_client: RotatingLLMClient | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Incrementally run teacher LLM over records with resume-safe JSONL cache keyed by id."""
-    cached: dict[str, dict[str, Any]] = {}
-    if cache_path.exists():
-        for row in read_rows(cache_path):
-            if row.get("id"):
-                cached[str(row["id"])] = row
-
-    todo = [
-        r for r in records
-        if str(r["id"]) not in cached or (retry_failed and not cached[str(r["id"])].get("valid"))
-    ]
-    if not todo:
-        return cached
-
+    """Evaluate unique teacher inputs under a bounded, resumable request budget."""
     prov, resolved_model = resolve_teacher_config(provider, model, base_url)
+    cached = _load_verified_teacher_cache(cache_path)
     shared_client = llm_client
-    if shared_client is None and prov not in {"ollama", "local"}:
-        shared_client = RotatingLLMClient(
-            provider=prov,
-            model=resolved_model,
-            base_url=base_url if base_url != DEFAULT_OLLAMA_URL else None,
-            timeout=float(timeout),
-            # Benchmark must evaluate the requested cloud teacher without silent local Ollama substitution.
-            fallback_base_url="",
-        )
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    for idx, row in enumerate(todo, 1):
-        res = query_teacher_llm(
-            row,
-            provider=prov,
-            model=resolved_model,
-            base_url=base_url,
-            timeout=timeout,
-            llm_client=shared_client,
-        )
-        for wait_s in (12, 25, 40):
-            err_msg = str(res.get("error") or "")
-            transient = any(
-                marker in err_msg
-                for marker in ("429", "500", "502", "503", "URLError", "getaddrinfo", "Timeout", "timed out", "teacher_failed")
-            )
-            if res.get("valid") or not transient:
-                break
-            time.sleep(wait_s)
-            if shared_client is not None:
-                with shared_client._lock:
-                    shared_client._cooldown_until.clear()
-            res = query_teacher_llm(
-                row,
-                provider=prov,
-                model=resolved_model,
-                base_url=base_url,
-                timeout=timeout,
-                llm_client=shared_client,
-            )
-        res["text"] = row.get("text", "")
-        res["parent_text"] = row.get("parent_text") or ""
-        cached[str(row["id"])] = res
-        if idx % flush_every == 0 or idx == len(todo):
-            write_rows(cache_path, list(cached.values()))
-            print(f"Teacher progress ({prov}:{resolved_model}): {idx}/{len(todo)} processed (cached={len(cached)})", flush=True)
-        if sleep_ms > 0 and idx < len(todo):
-            time.sleep(sleep_ms / 1000.0)
-    return cached
+    used_calls = used_reserve = 0
+    out = {}
+    for row in records:
+        key = _teacher_cache_key(row, prov, resolved_model)
+        if key not in cached:
+            for attempt in range(max_retries + 1):
+                estimate = _estimate_request_tokens(row)
+                if used_calls >= max_calls or used_reserve + estimate > max_token_reserve:
+                    raise TeacherBudgetExhausted(
+                        f"Teacher budget reached after {used_calls} calls and {used_reserve} reserved tokens. Resume using the same cache."
+                    )
+                if shared_client is None and prov not in {"ollama", "local"}:
+                    shared_client = RotatingLLMClient(
+                        provider=prov, model=resolved_model, timeout=float(timeout),
+                        base_url=base_url if base_url != DEFAULT_OLLAMA_URL else None,
+                        fallback_base_url="", max_attempts=1,
+                    )
+                if used_calls and not attempt and sleep_ms > 0:
+                    time.sleep(sleep_ms / 1000)
+                used_calls += 1
+                used_reserve += estimate
+                result = query_teacher_llm(
+                    row, provider=prov, model=resolved_model, base_url=base_url,
+                    timeout=timeout, llm_client=shared_client,
+                )
+                if result.get("valid") and result.get("model") == resolved_model:
+                    cached[key] = {
+                        **result, "text": row["text"], "parent_text": row.get("parent_text") or "",
+                        "cache_key": key, "cache_schema": TEACHER_CACHE_SCHEMA,
+                        "cache_provider": prov, "cache_model": resolved_model,
+                    }
+                    write_rows(cache_path, cached.values())
+                    break
+                transient = any(code in str(result.get("error", "")) for code in ("429", "500", "502", "503", "Timeout", "timed out"))
+                if not transient or attempt >= max_retries:
+                    raise ValueError("Teacher returned no valid result. Prepared predictions are preserved in cache.")
+                wait = max(1.0, sleep_ms / 1000, float(getattr(shared_client, "last_retry_after", 0.0)))
+                if wait > 60:
+                    raise TeacherBudgetExhausted("Teacher requested a longer cooldown. Resume after the provider cooldown.")
+                time.sleep(wait)
+            else:
+                raise ValueError("Teacher retry limit must be non-negative")
+        out[str(row["id"])] = {**cached[key], "id": str(row["id"])}
+    return out
 
 
 def _stratified_eval_subset(
@@ -974,6 +1007,10 @@ def run_step4_benchmark(
     seed: int = 42,
     sleep_ms: int = 0,
     llm_client: RotatingLLMClient | None = None,
+    max_calls: int = 100,
+    max_token_reserve: int = 500_000,
+    plan_only: bool = False,
+    prepare_cache_only: bool = False,
 ) -> dict[str, Any]:
     """Run full Step 4 Selective Classification vs RouteLLM comparison & save router artifact."""
     resolved_provider, resolved_model = resolve_teacher_config(teacher_provider, teacher_model, ollama_url)
@@ -990,6 +1027,16 @@ def run_step4_benchmark(
         {"id": f"contrast:{i}", "source": "contrast", "text": r["text"], "parent_text": ""}
         for i, r in enumerate(contrast_rows_raw)
     ]
+    teacher_rows = [*fit_sub, *val_sub, *test_sub, *contrast_sub]
+    if plan_only:
+        return plan_teacher_cache(teacher_rows, cache_path, provider=resolved_provider, model=resolved_model)
+    if prepare_cache_only:
+        collect_teacher_cache(
+            teacher_rows, cache_path, provider=resolved_provider, model=resolved_model,
+            base_url=ollama_url, sleep_ms=sleep_ms, max_calls=max_calls,
+            max_token_reserve=max_token_reserve, llm_client=llm_client,
+        )
+        return plan_teacher_cache(teacher_rows, cache_path, provider=resolved_provider, model=resolved_model)
     fb_rows: list[dict[str, Any]] = []
     if feedback_pairs_path is not None and Path(feedback_pairs_path).is_file():
         feedback = [
@@ -1032,13 +1079,15 @@ def run_step4_benchmark(
         flush=True,
     )
     teacher_map = collect_teacher_cache(
-        [*fit_sub, *val_sub, *test_sub, *contrast_sub],
+        teacher_rows,
         cache_path,
         provider=resolved_provider,
         base_url=ollama_url,
         model=resolved_model,
         sleep_ms=sleep_ms,
         llm_client=llm_client,
+        max_calls=max_calls,
+        max_token_reserve=max_token_reserve,
     )
     teacher_fit = [teacher_map[str(r["id"])] for r in fit_sub]
     teacher_val = [teacher_map[str(r["id"])] for r in val_sub]
@@ -1116,6 +1165,11 @@ def main() -> None:
     parser.add_argument("--max-vimovie", type=int, default=240)
     parser.add_argument("--sleep-ms", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan-only", action="store_true")
+    mode.add_argument("--prepare-cache-only", action="store_true")
+    parser.add_argument("--max-teacher-calls", type=int, default=100)
+    parser.add_argument("--max-teacher-token-reserve", type=int, default=500_000)
     args = parser.parse_args()
 
     report = run_step4_benchmark(
@@ -1132,7 +1186,14 @@ def main() -> None:
         max_vimovie_per_split=args.max_vimovie,
         sleep_ms=args.sleep_ms,
         seed=args.seed,
+        max_calls=args.max_teacher_calls,
+        max_token_reserve=args.max_teacher_token_reserve,
+        plan_only=args.plan_only,
+        prepare_cache_only=args.prepare_cache_only,
     )
+    if args.plan_only or args.prepare_cache_only:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
     print(json.dumps({
         "teacher_provider": report["teacher_provider"],
         "teacher_model": report["teacher_model"],

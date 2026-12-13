@@ -48,6 +48,7 @@ class RotatingLLMClient:
         timeout: float | None = None,
         fallback_base_url: str | None = None,
         fallback_model: str | None = None,
+        max_attempts: int = 4,
     ) -> None:
         self._lock = threading.Lock()
         self.provider = (provider or os.getenv("LLM_PROVIDER") or "auto").strip().lower()
@@ -60,6 +61,8 @@ class RotatingLLMClient:
             raw_fb_url = raw_fb_url[:-3].rstrip("/")
         self.fallback_base_url = raw_fb_url
         self.fallback_model = (fallback_model or os.getenv("LLM_LOCAL_FALLBACK_MODEL") or "qwen2.5:7b").strip()
+        self.max_attempts = max(1, max_attempts)
+        self.last_retry_after = 0.0
         self._key_index = 0
         self._cooldown_until: dict[str, float] = {}
         self.last_error: str | None = None
@@ -250,8 +253,9 @@ class RotatingLLMClient:
             return None
 
         effective_timeout = float(timeout if timeout is not None else self.timeout)
-        max_attempts = min(len(self.api_keys), 4) if self.api_keys else 1
+        max_attempts = min(len(self.api_keys), self.max_attempts) if self.api_keys else 1
         self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        self.last_retry_after = 0.0
         for _ in range(max_attempts):
             api_key, ready = self._acquire_ready_key()
             if not ready:
@@ -283,6 +287,12 @@ class RotatingLLMClient:
                     cooldown = 3.0
                 else:
                     cooldown = 10.0
+                if err.headers:
+                    try:
+                        cooldown = max(cooldown, float(err.headers.get("Retry-After", 0)))
+                    except (TypeError, ValueError):
+                        pass
+                self.last_retry_after = cooldown
                 self._mark_cooldown(api_key, cooldown)
                 if err.code in _ROTATABLE_HTTP_CODES and len(self.api_keys) > 1:
                     continue
