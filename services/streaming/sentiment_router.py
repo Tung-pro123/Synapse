@@ -387,6 +387,7 @@ def collect_teacher_cache(
     for row in records:
         key = _teacher_cache_key(row, prov, resolved_model)
         if key not in cached:
+            attempt_token_usage = 0
             for attempt in range(max_retries + 1):
                 estimate = _estimate_request_tokens(row)
                 if used_calls >= max_calls or used_reserve + estimate > max_token_reserve:
@@ -407,11 +408,13 @@ def collect_teacher_cache(
                     row, provider=prov, model=resolved_model, base_url=base_url,
                     timeout=timeout, llm_client=shared_client,
                 )
+                attempt_token_usage += int(result.get("prompt_tokens") or 0) + int(result.get("completion_tokens") or 0)
                 if result.get("valid") and result.get("model") == resolved_model:
                     cached[key] = {
                         **result, "text": row["text"], "parent_text": row.get("parent_text") or "",
                         "cache_key": key, "cache_schema": TEACHER_CACHE_SCHEMA,
                         "cache_provider": prov, "cache_model": resolved_model,
+                        "attempt_token_usage": attempt_token_usage, "request_attempts": attempt + 1,
                     }
                     write_rows(cache_path, cached.values())
                     break
@@ -824,11 +827,16 @@ def _fuse_hybrid_predictions(
     hybrid: list[dict[str, Any]] = []
     wins = fixed_praise = regressions = invalid_teacher = 0
     total_tokens = 0
+    total_retry_tokens = 0
     total_teacher_ms = 0.0
+    added_latency = []
 
     for row, lp, tp, esc in zip(rows, local_preds, teacher_preds, escalate_mask):
+        added_latency.append(float(tp.get("latency_ms") or 0.0) if esc else 0.0)
         if esc:
-            total_tokens += int(tp.get("prompt_tokens") or 0) + int(tp.get("completion_tokens") or 0)
+            teacher_tokens = int(tp.get("prompt_tokens") or 0) + int(tp.get("completion_tokens") or 0)
+            total_tokens += teacher_tokens
+            total_retry_tokens += int(tp.get("attempt_token_usage", teacher_tokens))
             total_teacher_ms += float(tp.get("latency_ms") or 0.0)
             if tp.get("valid", True):
                 le = record_error_vector(row, lp)
@@ -851,7 +859,10 @@ def _fuse_hybrid_predictions(
     metrics = score_predictions(rows, hybrid)
     false_praise_app = sum(record_error_vector(r, p)["false_praise_err"] for r, p in zip(rows, hybrid))
     avg_loss = sum(record_error_vector(r, p)["composite_loss"] for r, p in zip(rows, hybrid)) / n
+    added_latency.sort()
     stats = {
+        "teacher_latency_p50_ms": added_latency[max(0, math.ceil(len(added_latency) * 0.5) - 1)] if added_latency else 0,
+        "teacher_latency_p95_ms": added_latency[max(0, math.ceil(len(added_latency) * 0.95) - 1)] if added_latency else 0,
         "budget_pct": round(100.0 * escalated_cnt / n, 2),
         "escalated_count": escalated_cnt,
         "total_count": len(rows),
@@ -869,9 +880,33 @@ def _fuse_hybrid_predictions(
         "intent_opinion_f1": metrics["intents"].get("opinion", {}).get("f1", 0.0),
         "intent_question_f1": metrics["intents"].get("question", {}).get("f1", 0.0),
         "avg_added_teacher_ms_per_comment": round(total_teacher_ms / n, 2),
+        "tokens_per_1000_with_reported_retries": int(round(total_retry_tokens * (1000.0 / n))),
         "tokens_per_1000_comments": int(round(total_tokens * (1000.0 / n))),
     }
     return hybrid, stats
+
+
+ROUTING_METHODS = {"selective_classification": "selective", "selective_extended": "extended", "routellm": "routellm"}
+
+
+def routing_confidence(pred: dict[str, Any], mode: str) -> float:
+    confidence = float(pred.get("min_film_aspect_confidence", 0.0))
+    if mode == "extended":
+        playback = pred.get("aspects", {}).get("playback", {}).get("confidence", 0.0)
+        intent = max(pred.get("intent_probs", {}).values(), default=0.0)
+        confidence = min(confidence, float(playback), float(intent))
+    return confidence
+
+
+def should_route_to_teacher(
+    pred: dict[str, Any], *, mode: str, threshold: float, router_score: float | None = None,
+    enabled: bool = True,
+) -> bool:
+    if not enabled or mode == "off":
+        return False
+    if mode == "routellm" and router_score is not None:
+        return router_score >= threshold
+    return bool(pred.get("uncertain")) or routing_confidence(pred, mode) < threshold
 
 
 def evaluate_routing_strategies(
@@ -881,35 +916,38 @@ def evaluate_routing_strategies(
     router: RouteLLMClassifier,
     *,
     budgets: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.5, 1.0),
+    calibrated: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compare Selective Classification vs RouteLLM across equal LLM call budgets."""
-    n = len(rows)
-    sel_scores = [-float(p.get("min_film_aspect_confidence", 0.0)) for p in local_preds]
+    """Fit threshold boundaries on calibration, or apply frozen boundaries to a diagnostic set."""
+    if not (len(rows) == len(local_preds) == len(teacher_preds)):
+        raise ValueError("Mismatched routing benchmark lengths")
     route_scores = router.score_batch(rows, local_preds)
-
-    def _top_k_mask(scores: list[float], frac: float) -> tuple[list[bool], float]:
-        if frac <= 0.0:
-            return [False] * n, 1.0
-        if frac >= 1.0:
-            return [True] * n, 0.0
-        k = max(1, int(round(frac * n)))
-        ranked = sorted(range(n), key=lambda idx: scores[idx], reverse=True)
-        chosen = set(ranked[:k])
-        cutoff = scores[ranked[k - 1]]
-        return [idx in chosen for idx in range(n)], round(float(cutoff), 4)
-
-    comparison: list[dict[str, Any]] = []
-    for frac in budgets:
-        mask_sel, cutoff_sel = _top_k_mask(sel_scores, frac)
-        mask_rt, cutoff_rt = _top_k_mask(route_scores, frac)
-        _, stats_sel = _fuse_hybrid_predictions(rows, local_preds, teacher_preds, mask_sel)
-        _, stats_rt = _fuse_hybrid_predictions(rows, local_preds, teacher_preds, mask_rt)
-        comparison.append({
-            "target_budget": frac,
-            "selective_classification": {"tau_threshold": round(-cutoff_sel, 4), **stats_sel},
-            "routellm": {"prob_threshold": cutoff_rt, **stats_rt},
-        })
-    return {"n_records": n, "budget_curve": comparison}
+    comparison = []
+    for index, fraction in enumerate(budgets):
+        result: dict[str, Any] = {"target_budget": fraction}
+        for name, mode in ROUTING_METHODS.items():
+            key = "prob_threshold" if mode == "routellm" else "tau_threshold"
+            enabled = fraction > 0
+            if calibrated is not None:
+                threshold = calibrated[index][name][key]
+                enabled = calibrated[index][name]["enabled"]
+            elif mode == "routellm":
+                limit = int(fraction * len(rows))
+                ranked = sorted(route_scores, reverse=True)
+                threshold = math.nextafter(ranked[limit], math.inf) if limit < len(ranked) else 0.0
+            else:
+                mandatory = sum(bool(p.get("uncertain")) for p in local_preds)
+                limit = max(0, int(fraction * len(rows)) - mandatory)
+                ranked = sorted(routing_confidence(p, mode) for p in local_preds if not p.get("uncertain"))
+                threshold = ranked[limit] if limit < len(ranked) else math.nextafter(1.0, math.inf)
+            mask = [
+                should_route_to_teacher(p, mode=mode, threshold=threshold, router_score=score, enabled=enabled)
+                for p, score in zip(local_preds, route_scores)
+            ]
+            _, stats = _fuse_hybrid_predictions(rows, local_preds, teacher_preds, mask)
+            result[name] = {key: threshold, "enabled": enabled, **stats}
+        comparison.append(result)
+    return {"n_records": len(rows), "budget_curve": comparison}
 
 
 def evaluate_hybrid_contrasts(
@@ -919,6 +957,7 @@ def evaluate_hybrid_contrasts(
     router: RouteLLMClassifier,
     *,
     budgets: tuple[float, ...] = (0.0, 0.15, 0.25, 0.35, 1.0),
+    calibrated: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compare Selective vs RouteLLM on the 30 Contrast Sets groups."""
     raw_rows = read_rows(contrast_path)
@@ -927,7 +966,6 @@ def evaluate_hybrid_contrasts(
         for i, r in enumerate(raw_rows)
     ]
     n = len(raw_rows)
-    sel_scores = [-float(p.get("min_film_aspect_confidence", 0.0)) for p in local_preds]
     route_scores = router.score_batch(contrast_records, local_preds)
 
     def _score_contrast(preds: list[dict[str, Any]]) -> dict[str, Any]:
@@ -950,20 +988,21 @@ def evaluate_hybrid_contrasts(
         }
 
     out = []
-    for frac in budgets:
-        k = 0 if frac <= 0.0 else (n if frac >= 1.0 else max(1, int(round(frac * n))))
-        for method_name, scores in (("selective", sel_scores), ("routellm", route_scores)):
-            chosen = set(sorted(range(n), key=lambda i: scores[i], reverse=True)[:k])
-            fused = [
-                (teacher_preds[i] if (i in chosen and teacher_preds[i].get("valid", True)) else local_preds[i])
-                for i in range(n)
+    if calibrated is None:
+        calibrated = evaluate_routing_strategies(contrast_records, local_preds, teacher_preds, router, budgets=budgets)["budget_curve"]
+    for setting in calibrated:
+        item = {"budget": setting["target_budget"]}
+        for key, mode in ROUTING_METHODS.items():
+            policy = setting[key]
+            threshold = policy["prob_threshold" if mode == "routellm" else "tau_threshold"]
+            mask = [
+                should_route_to_teacher(pred, mode=mode, threshold=threshold, router_score=score, enabled=policy["enabled"])
+                for pred, score in zip(local_preds, route_scores)
             ]
-            if method_name == "selective":
-                sel_res = {"escalated": k, **_score_contrast(fused)}
-            else:
-                rt_res = {"escalated": k, **_score_contrast(fused)}
-        out.append({"budget": frac, "selective": sel_res, "routellm": rt_res})
-    return {"cases": n, "groups": 30, "budget_curve": out}
+            fused = [tp if routed and tp.get("valid", True) else lp for lp, tp, routed in zip(local_preds, teacher_preds, mask)]
+            item["selective" if mode == "selective" else key] = {"escalated": sum(mask), **_score_contrast(fused)}
+        out.append(item)
+    return {"cases": n, "groups": len({row["group"] for row in raw_rows}), "budget_curve": out}
 
 
 def _load_visobert_checkpoint(model_dir: Path, device: str | None = None):
@@ -1101,29 +1140,42 @@ def run_step4_benchmark(
         feedback_rows=fb_rows,
         feedback_local_preds=local_fb,
     )
-    val_curve = evaluate_routing_strategies(val_sub, local_val, teacher_val, router)
-    test_curve = evaluate_routing_strategies(test_sub, local_test, teacher_test, router)
-    contrast_curve = evaluate_hybrid_contrasts(contrasts_path, local_con, teacher_con, router)
-
-    # Select on calibration only. Test and contrast curves are diagnostics.
-    t20 = next(x for x in val_curve["budget_curve"] if abs(x["target_budget"] - 0.2) < 1e-6)
-    sel_20 = t20["selective_classification"]
-    rt_20 = t20["routellm"]
-    gain_loss = round(sel_20["mean_composite_loss"] - rt_20["mean_composite_loss"], 4)
-    recommendation = (
-        "adopt_routellm"
-        if (rt_20["film6_macro_f1"] > sel_20["film6_macro_f1"] or gain_loss >= 0.01)
-        else "use_selective_threshold"
+    budgets = (0.0, 0.1, 0.2, 0.3)
+    val_curve = evaluate_routing_strategies(val_sub, local_val, teacher_val, router, budgets=budgets)
+    calibrated = val_curve["budget_curve"]
+    test_curve = evaluate_routing_strategies(
+        test_sub, local_test, teacher_test, router, budgets=budgets, calibrated=calibrated
     )
+    contrast_curve = evaluate_hybrid_contrasts(contrasts_path, local_con, teacher_con, router, calibrated=calibrated)
 
+    baseline = calibrated[0]["selective_classification"]
+    admissible = [
+        (name, trial[name])
+        for trial in calibrated[1:] for name in ROUTING_METHODS
+        if trial[name]["budget_pct"] <= 100 * trial["target_budget"]
+        and trial[name]["escalated_count"] > 0
+        and trial[name]["film6_macro_f1"] >= baseline["film6_macro_f1"] - 0.005
+        and trial[name]["playback_macro_f1"] >= baseline["playback_macro_f1"]
+        and trial[name]["false_praise_errors"] <= baseline["false_praise_errors"]
+        and trial[name]["mean_composite_loss"] < baseline["mean_composite_loss"]
+    ]
+    selected_name, selected = min(admissible, key=lambda pair: (
+        pair[1]["mean_composite_loss"], pair[1]["tokens_per_1000_with_reported_retries"]
+    )) if admissible else ("local", baseline)
+    selected_mode = ROUTING_METHODS.get(selected_name, "off")
+    threshold = selected["prob_threshold"] if selected_mode == "routellm" else selected["tau_threshold"]
+    gold_samples = [row for row in val_sub if row.get("quality_tier") == "gold"]
+    ready = bool(admissible) and len(val_sub) >= 50 and len(gold_samples) >= 20
+    recommendation = selected_mode if ready else "insufficient_calibration"
     router_payload = {
-        "router_version": "routellm_logreg_v1",
+        "router_version": "routellm_logreg_v2",
         "backbone_model_dir": str(model_dir),
         "teacher_provider": resolved_provider,
         "teacher_model": resolved_model,
         "recommendation": recommendation,
-        "selective_default_tau": t20["selective_classification"]["tau_threshold"],
-        "routellm_default_prob": t20["routellm"]["prob_threshold"],
+        "selected_mode": selected_mode,
+        "selected_threshold": threshold,
+        "calibration_ready": ready,
         "classifier": router.to_dict(),
     }
     router_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1137,6 +1189,9 @@ def run_step4_benchmark(
         "teacher_valid_rate": round(teacher_valid_cnt / max(1, len(val_sub) + len(test_sub) + len(contrast_sub)), 4),
         "router_train_meta": train_meta,
         "recommendation": recommendation,
+        "calibration_ready": ready,
+        "selected_policy": {"mode": selected_mode, "threshold": threshold},
+        "calibration_gold_count": len(gold_samples),
         "router_fit_rows": len(fit_sub),
         "calibration_label_sources": dict(Counter(str(row.get("label_origin")) for row in val_sub)),
         "historical_test_label_sources": dict(Counter(str(row.get("label_origin")) for row in test_sub)),

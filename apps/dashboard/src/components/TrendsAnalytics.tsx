@@ -982,7 +982,11 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                           <p className="font-medium text-foreground break-words">“{item.text}”</p>
                         </div>
                         <span className="shrink-0 rounded bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-                          {item.routing} · {(item.confidence * 100).toFixed(0)}%
+                          {item.routing} · {item.human_verified
+                            ? 'Đã duyệt'
+                            : item.routing.startsWith('escalated_')
+                              ? 'Nhãn từ mô hình hỗ trợ'
+                              : `${(item.confidence * 100).toFixed(0)}% điểm local`}
                           {typeof item.latency_ms === 'number' && item.latency_ms > 0 ? ` · ${item.latency_ms}ms` : ''}
                         </span>
                       </div>
@@ -1086,7 +1090,11 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-foreground line-clamp-2">“{item.text}”</span>
                         <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                          {item.routing} · {(item.confidence * 100).toFixed(0)}%
+                          {item.routing} · {item.human_verified
+                            ? 'Đã duyệt'
+                            : item.routing.startsWith('escalated_')
+                              ? 'Nhãn từ mô hình hỗ trợ'
+                              : `${(item.confidence * 100).toFixed(0)}% điểm local`}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">

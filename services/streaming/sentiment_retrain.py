@@ -361,7 +361,7 @@ def evaluate_escalated_regression_set(
     if not regression_rows:
         return {"n_regression": 0, "exact_match_rate": 1.0, "escalation_rate": 0.0}
     from .sentiment_absa import _predictions_from_raw_logits, collect_raw_logits
-    from .sentiment_router import _load_visobert_checkpoint
+    from .sentiment_router import _load_visobert_checkpoint, should_route_to_teacher
 
     model, tok, ckpt, dev = _load_visobert_checkpoint(model_dir)
     raw_a, raw_i, raw_u, _ = collect_raw_logits(model, tok, regression_rows, device=dev)
@@ -376,7 +376,7 @@ def evaluate_escalated_regression_set(
     exact = 0
     would_escalate = 0
     for row, pred in zip(regression_rows, preds):
-        if float(pred.get("min_film_aspect_confidence", 0.0)) < tau or bool(pred.get("uncertain")):
+        if should_route_to_teacher(pred, mode="selective", threshold=tau):
             would_escalate += 1
         ann = row.get("annotation") or {}
         if ann.get("status") == "uncertain":
@@ -792,6 +792,15 @@ def run_retrain_pipeline(
                     sleep_ms=teacher_sleep_ms,
                     seed=seed,
                 )
+
+            if router_fn is None and router_report.get("calibration_ready") is not True:
+                reason = "CANDIDATE_ROUTING_NOT_VALIDATED"
+                _record_retrain_run(
+                    db_path, run_id=run_id, started_at=started_at, finished_at=_utc_now_iso(),
+                    status="rejected", unconsumed_gold=n_gold, unconsumed_silver=n_silver,
+                    reason=reason, metrics={"gate": gate_result, "router": router_report},
+                )
+                return {"status": "rejected", "reason": reason, "run_id": run_id}
 
             from .sentiment_runtime import candidate_artifact_hashes
 

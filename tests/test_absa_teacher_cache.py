@@ -8,6 +8,7 @@ from services.streaming.sentiment_router import (
     collect_teacher_cache,
     normalize_teacher_prediction,
     plan_teacher_cache,
+    should_route_to_teacher,
 )
 
 
@@ -49,3 +50,14 @@ class AbsaTeacherCacheTests(unittest.TestCase):
                     collect_teacher_cache(rows, cache, provider="ollama", model="test", max_calls=2)
                 self.assertEqual(teacher.call_count, 2)
             self.assertEqual(plan_teacher_cache(rows, cache, provider="ollama", model="test")["cache_hits"], 1)
+
+    def test_live_routing_boundaries(self):
+        pred = {
+            "min_film_aspect_confidence": 0.65, "uncertain": False,
+            "aspects": {"playback": {"confidence": 0.54}}, "intent_probs": {"opinion": 0.78},
+        }
+        self.assertFalse(should_route_to_teacher(pred, mode="selective", threshold=0.65))
+        self.assertTrue(should_route_to_teacher(pred, mode="extended", threshold=0.65))
+        self.assertTrue(should_route_to_teacher(pred, mode="routellm", threshold=0.65, router_score=0.65))
+        self.assertTrue(should_route_to_teacher(dict(pred, uncertain=True), mode="selective", threshold=0))
+        self.assertFalse(should_route_to_teacher(pred, mode="extended", threshold=0.65, enabled=False))

@@ -34,6 +34,7 @@ from .sentiment_router import (
     DEFAULT_TEACHER_MODEL,
     RouteLLMClassifier,
     query_teacher_llm,
+    should_route_to_teacher,
 )
 
 DEFAULT_MODEL_DIR = Path("tmp/sentiment-models/visobert-absa-v2")
@@ -783,26 +784,26 @@ def analyze_comment_absa(
     r_thresh = routellm_threshold if routellm_threshold is not None else default_prob
 
     router_score = router.score_batch([row], [local_pred])[0] if router is not None else None
-    should_escalate = False
-    routing_label = "local_visobert"
-
     effective_mode = mode
+    threshold = r_thresh if mode == "routellm" else tau
     if effective_mode == "auto":
-        if router_meta.get("recommendation") == "use_selective_threshold":
+        if router_meta.get("calibration_ready"):
+            effective_mode = router_meta["selected_mode"]
+            threshold = float(router_meta["selected_threshold"])
+        elif router_meta.get("recommendation") == "use_selective_threshold" or router is None:
             effective_mode = "selective"
-        elif router is not None:
-            effective_mode = "routellm"
+            threshold = tau
         else:
-            effective_mode = "selective"
-
-    if use_llm and effective_mode != "off":
-        if effective_mode == "routellm" and router_score is not None:
-            if router_score >= r_thresh:
-                should_escalate = True
-                routing_label = "escalated_routellm"
-        elif float(local_pred.get("min_film_aspect_confidence", 0.0)) < tau or bool(local_pred.get("uncertain")):
-            should_escalate = True
-            routing_label = "escalated_selective"
+            effective_mode = "routellm"
+            threshold = r_thresh
+    if effective_mode == "routellm" and router_score is None:
+        effective_mode, threshold = "selective", tau
+    should_escalate = should_route_to_teacher(
+        local_pred, mode=effective_mode, threshold=threshold, router_score=router_score, enabled=bool(use_llm)
+    )
+    routing_label = "local_visobert"
+    if should_escalate:
+        routing_label = "escalated_routellm" if effective_mode == "routellm" else "escalated_selective"
 
     if should_escalate:
         resolved_teacher_provider = (
