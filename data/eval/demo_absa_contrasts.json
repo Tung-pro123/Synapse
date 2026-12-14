@@ -1,0 +1,18 @@
+{
+  "kind": "authored_development",
+  "cases": [
+    {"id":"irony-a","text":"Đỉnh thật, mở lên là chạy mượt ngay.","expected":{"intents":["opinion"],"labels":["playback:positive"]}},
+    {"id":"irony-b","text":"Đỉnh thật, mở lên là treo máy ngay 🙃","expected":{"intents":["opinion"],"labels":["playback:negative"]}},
+    {"id":"negation-a","text":"Diễn viên chính nói chuyện tự nhiên ghê.","expected":{"intents":["opinion"],"labels":["acting:positive"]}},
+    {"id":"negation-b","text":"Diễn viên chính nói chuyện chẳng tự nhiên chút nào.","expected":{"intents":["opinion"],"labels":["acting:negative"]}},
+    {"id":"question-a","text":"Nhạc phim nghe hay ghê!","expected":{"intents":["opinion"],"labels":["music:positive"]}},
+    {"id":"question-b","text":"Nhạc phim nghe có hay không vậy?","expected":{"intents":["question"],"labels":[]}},
+    {"id":"schedule-a","text":"Mê nhạc nền quá, tối nay mấy giờ lên tập mới?","expected":{"intents":["opinion","schedule_question"],"labels":["music:positive"]}},
+    {"id":"schedule-b","text":"Tối nay mấy giờ lên tập mới?","expected":{"intents":["schedule_question"],"labels":[]}},
+    {"id":"playback-a","text":"Diễn xuất cuốn nhưng video bật lên chỉ có màn đen.","expected":{"intents":["opinion"],"labels":["acting:positive","playback:negative"]}},
+    {"id":"playback-b","text":"Diễn xuất cuốn nhưng nhạc phim nghe chói tai.","expected":{"intents":["opinion"],"labels":["acting:positive","music:negative"]}},
+    {"id":"aspects-a","text":"Cảnh quay đẹp còn cốt truyện thì nhạt.","expected":{"intents":["opinion"],"labels":["visual:positive","plot:negative"]}},
+    {"id":"aspects-b","text":"Cảnh quay tối quá còn cốt truyện thì cuốn.","expected":{"intents":["opinion"],"labels":["visual:negative","plot:positive"]}},
+    {"id":"known-demo","text":"Phim hay, nhưng app cứ đứng hình. Tập 1 phim Frost & Glow chiếu lúc mấy giờ?","expected":{"intents":["opinion","schedule_question"],"labels":["overall:positive","playback:negative"]}}
+  ]
+}
