@@ -978,14 +978,15 @@ async def ingest_event(
             if marker.rowcount == 0:
                 return None
 
-        await db.execute(
-            """
-            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(message_id) DO UPDATE SET
-                raw_text = excluded.raw_text,
-                channel = excluded.channel,
-                metadata_json = excluded.metadata_json
+        conflict_action = (
+            "DO NOTHING" if event.channel == "film_community" and event.metadata.get("community_request_hash")
+            else "DO UPDATE SET raw_text=excluded.raw_text, channel=excluded.channel, metadata_json=excluded.metadata_json"
+        )
+        inserted = await db.execute(
+            f"""
+            INSERT INTO messages (message_id, conversation_id, user_id, channel, raw_text, metadata_json, created_at, is_spoiler)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) {conflict_action}
             """,
             (
                 event.message_id,
@@ -995,8 +996,11 @@ async def ingest_event(
                 event.text,
                 json.dumps(event.metadata, ensure_ascii=False),
                 event.timestamp,
+                int(conflict_action == "DO NOTHING" and bool(event.metadata.get("community_spoiler"))),
             ),
         )
+        if conflict_action == "DO NOTHING" and inserted.rowcount == 0:
+            raise HTTPException(409, "Community request already recorded")
 
         await db.execute(
             """
@@ -2069,7 +2073,7 @@ async def film_comments(
                    COALESCE(r.needs_private_support, 0) AS needs_private_support
             FROM messages m
             JOIN users u ON m.user_id = 'WEB_' || u.id
-            LEFT JOIN comment_public_replies r ON r.message_id = m.message_id
+            LEFT JOIN comment_public_replies r ON r.message_id = m.message_id AND r.content_version = m.content_version
             WHERE m.channel = 'film_community'
               AND m.conversation_id = 'community:' || ? || ':' || u.id
               AND COALESCE(m.moderation_status, 'visible') != 'removed'
@@ -2349,7 +2353,68 @@ async def film_support(film_id: str, request: Request) -> list[dict[str, Any]]:
 
 @app.post("/api/films/{film_id}/comments")
 async def send_film_comment(film_id: str, body: FilmComment, request: Request) -> dict[str, Any]:
-    return await save_film_turn(film_id, body, request, public=True)
+    user = request.state.user
+    key = f"community:{film_id}:{user['id']}:{body.request_id}"
+    message_id = "WEB_" + hashlib.sha256(key.encode()).hexdigest()[:32]
+    fingerprint = hashlib.sha256(json.dumps(
+        [body.text.strip(), body.parent_id, body.is_spoiler], ensure_ascii=False,
+    ).encode()).hexdigest()
+    locks = getattr(request.app.state, "community_request_locks", None)
+    if locks is None:
+        from weakref import WeakValueDictionary
+        locks = request.app.state.community_request_locks = WeakValueDictionary()
+    lock = locks.get(message_id)
+    if lock is None:
+        lock = locks[message_id] = asyncio.Lock()
+    async with lock:
+        previous = await existing_community_request(message_id, fingerprint, body, user["username"])
+        if previous is not None:
+            return previous
+        try:
+            return await save_film_turn(film_id, body, request, public=True, request_hash=fingerprint)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+            previous = await existing_community_request(message_id, fingerprint, body, user["username"])
+            if previous is None:
+                raise
+            return previous
+
+
+async def existing_community_request(
+    message_id: str, fingerprint: str, body: FilmComment, author: str,
+) -> dict[str, Any] | None:
+    async with get_db() as db:
+        row = await (await db.execute(
+            """
+            SELECT m.raw_text, m.content_version, m.is_spoiler, m.moderation_status, m.metadata_json,
+                   r.status, r.reply_text, r.needs_private_support
+            FROM messages m
+            LEFT JOIN comment_public_replies r ON r.message_id=m.message_id AND r.content_version=m.content_version
+            WHERE m.message_id=? AND m.channel='film_community'
+            """, (message_id,),
+        )).fetchone()
+    if row is None:
+        return None
+    if row["moderation_status"] == "removed":
+        raise HTTPException(410, "Comment removed")
+    metadata = json.loads(row["metadata_json"] or "{}")
+    original = metadata.get("community_request_hash")
+    if original and not hmac.compare_digest(original, fingerprint):
+        raise HTTPException(409, "Request ID already used for a different comment")
+    if not original and row["content_version"] == 1 and (
+        row["raw_text"] != body.text.strip() or metadata.get("community_parent_id") != body.parent_id
+        or bool(row["is_spoiler"]) != body.is_spoiler
+    ):
+        raise HTTPException(409, "Request ID already used for a different comment")
+    can_show = row["moderation_status"] == "visible" and not row["is_spoiler"]
+    return {
+        "id": message_id, "author": author, "text": row["raw_text"],
+        "content_version": row["content_version"], "is_spoiler": bool(row["is_spoiler"]),
+        "reply_text": row["reply_text"] if can_show and row["status"] in {"published", "handoff"} else None,
+        "public_ai_status": (row["status"] or "skipped") if can_show else "skipped",
+        "needs_private_support": can_show and bool(row["needs_private_support"]),
+    }
 
 
 @app.post("/api/films/{film_id}/support")
@@ -2357,7 +2422,9 @@ async def send_film_support(film_id: str, body: FilmComment, request: Request) -
     return await save_film_turn(film_id, body, request, public=False)
 
 
-async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, public: bool) -> dict[str, Any]:
+async def save_film_turn(
+    film_id: str, body: FilmComment, request: Request, *, public: bool, request_hash: str | None = None,
+) -> dict[str, Any]:
     async with get_db() as db:
         film = await (await db.execute("SELECT 1 FROM kb_films WHERE film_id = ?", (film_id,))).fetchone()
         if body.parent_id is not None:
@@ -2374,7 +2441,10 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
         result = await run_demo_query(DemoQueryRequest(
             question=body.text, film_id=film_id, question_time=utc_now_iso(),
             conversation_id=conversation, platform="film_community" if public else "film_support",
-        ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id)
+        ), request_id=body.request_id, viewer_id=f"WEB_{request.state.user['id']}", community_parent_id=body.parent_id,
+            community_request_hash=request_hash, community_spoiler=body.is_spoiler)
+    except HTTPException:
+        raise
     except Exception:
         LOG.warning("Engine failure during save_film_turn, falling back to direct comment persistence", exc_info=True)
         conv_key = f"{conversation}:{body.request_id}"
@@ -2397,7 +2467,8 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
                 guardrail_passed=True,
                 latency_ms=0,
                 escalation_reason=None if public else "engine_unavailable",
-                metadata={"film_id": film_id.upper(), "community_parent_id": body.parent_id, "created_at": now_iso},
+                metadata={"film_id": film_id.upper(), "community_parent_id": body.parent_id, "created_at": now_iso,
+                          "community_request_hash": request_hash, "community_spoiler": body.is_spoiler},
             ),
             infer_delivery=False,
         )
@@ -2406,9 +2477,9 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
 
     if public:
         msg_id = result["message_id"]
-        if body.is_spoiler:
+        if body.is_spoiler and not request_hash:
             async with get_db() as db:
-                await db.execute("UPDATE messages SET is_spoiler = 1 WHERE message_id = ?", (msg_id,))
+                await db.execute("UPDATE messages SET is_spoiler = 1 WHERE message_id = ? AND content_version = 1", (msg_id,))
                 await db.commit()
 
         async with get_db() as db:
@@ -2418,6 +2489,8 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
             c_ver = int(msg_row["content_version"] or 1) if msg_row else 1
             m_created = str(msg_row["created_at"] or utc_now_iso()) if msg_row else utc_now_iso()
 
+        if c_ver != 1 and request_hash:
+            return await existing_community_request(msg_id, request_hash, body, user["username"])
         reply_decision = await _evaluate_and_save_public_reply(
             message_id=msg_id,
             film_id=film_id,
@@ -2481,9 +2554,13 @@ async def save_film_turn(film_id: str, body: FilmComment, request: Request, *, p
                     await db.commit()
             if should_schedule:
                 _wake_absa_worker()
+        if request_hash:
+            return await existing_community_request(msg_id, request_hash, body, user["username"])
         return {
             "id": msg_id,
             "author": user["username"],
+            "text": body.text.strip(),
+            "content_version": c_ver,
             "is_spoiler": bool(body.is_spoiler),
             "reply_text": reply_decision["reply_text"] if reply_decision["status"] in {"published", "handoff"} else None,
             "public_ai_status": reply_decision["status"],
@@ -4360,6 +4437,8 @@ async def query_lumaplay_time_machine(body: DemoQueryRequest) -> dict[str, Any]:
 async def run_demo_query(
     body: DemoQueryRequest, request_id: UUID | None = None, *, viewer_id: str | None = None,
     community_parent_id: str | None = None,
+    community_request_hash: str | None = None,
+    community_spoiler: bool = False,
 ) -> dict[str, Any]:
     await _sync_excel_and_reload_engines()
     q_text = body.question.strip()
@@ -4461,6 +4540,8 @@ async def run_demo_query(
             "film_id": resolved_film,
             "parent_message_id": parent_msg_id,
             "community_parent_id": community_parent_id,
+            "community_request_hash": community_request_hash,
+            "community_spoiler": community_spoiler,
             "context_applied": context_applied,
             "context_resolution": resolved_ctx.get("context_resolution"),
             "generation_mode": result.get("trace", {}).get("generation_mode"),

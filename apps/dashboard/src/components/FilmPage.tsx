@@ -865,15 +865,19 @@ function FilmDiscussion({
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const writeVersion = useRef(0);
+  const olderIds = useRef(new Set<string>());
 
   async function loadOlderComments() {
     if (!oldestRowid || mode !== 'comments') return;
+    const version = writeVersion.current;
     try {
       const response = await apiFetch(
         `${API_BASE_URL}/api/films/${encodeURIComponent(selected)}/comments?before_rowid=${oldestRowid}&limit=50`,
       );
       if (!response.ok) return;
       const older: Omit<Turn, 'film'>[] = await response.json();
+      if (writeVersion.current !== version) return;
+      for (const row of older) olderIds.current.add(row.id);
       setHasMore(response.headers.get('X-Has-More') === 'true');
       const nextOldest = Number(response.headers.get('X-Oldest-Rowid') || 0);
       if (nextOldest > 0) setOldestRowid(nextOldest);
@@ -984,13 +988,18 @@ function FilmDiscussion({
           if (!controller.signal.aborted && writeVersion.current === version) {
             setHistoryError('');
             if (mode === 'comments') {
-              setHasMore(response.headers.get('X-Has-More') === 'true');
+              if (olderIds.current.size === 0) setHasMore(response.headers.get('X-Has-More') === 'true');
               const oldest = Number(response.headers.get('X-Oldest-Rowid') || 0);
-              if (oldest > 0) setOldestRowid(oldest);
+              if (oldest > 0 && olderIds.current.size === 0) setOldestRowid(oldest);
             }
             setHistory((previous) => ({
               ...previous,
-              [selected]: rows.map((row) => ({ ...row, film: selected })),
+              [selected]: [
+                ...(previous[selected] ?? []).filter((row) =>
+                  olderIds.current.has(row.id) && row.row_seq != null
+                  && rows[0]?.row_seq != null && row.row_seq < rows[0].row_seq),
+                ...rows.map((row) => ({ ...row, film: selected })),
+              ],
             }));
           }
         })
@@ -1035,6 +1044,8 @@ function FilmDiscussion({
       const saved: Turn = {
         ...turn,
         id: data.id,
+        text: data.text ?? turn.text,
+        content_version: data.content_version,
         author: data.author,
         author_id: viewerId,
         reply: data.reply_text ?? null,
@@ -1042,10 +1053,17 @@ function FilmDiscussion({
         needs_private_support: data.needs_private_support,
         is_spoiler: data.is_spoiler ?? turn.is_spoiler,
       };
-      setHistory((prev) => ({
-        ...prev,
-        [turn.film]: [...(prev[turn.film] ?? []).filter((item) => item.id !== saved.id), saved],
-      }));
+      setHistory((prev) => {
+        const rows = prev[turn.film] ?? [];
+        const current = rows.find((item) => item.id === saved.id);
+        if (current && (current.content_version ?? 0) > (saved.content_version ?? 0)) return prev;
+        return {
+          ...prev,
+          [turn.film]: current
+            ? rows.map((item) => item.id === saved.id ? { ...current, ...saved } : item)
+            : [...rows, saved],
+        };
+      });
       setTurns((prev) => prev.filter((item) => item.id !== turn.id));
     } catch {
       setTurns((prev) => prev.map((item) => (item.id === turn.id ? { ...item, failed: true } : item)));
