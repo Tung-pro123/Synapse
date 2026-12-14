@@ -27,6 +27,24 @@ DASHBOARD_COMMENT_SQL = """
     FROM messages m JOIN ai_results a ON m.message_id = a.message_id
     LEFT JOIN kb_films f ON f.film_id = upper(json_extract(m.metadata_json, '$.film_id'))
     WHERE a.intent != 'human_support_reply' AND m.channel != 'film_support'
+      AND COALESCE(m.moderation_status, 'visible') != 'removed'
+"""
+PUBLIC_ABSA_FROM = """
+    FROM comment_sentiment_analyses s
+    JOIN messages m ON m.message_id = s.message_id AND m.content_version = s.content_version
+    LEFT JOIN absa_jobs j ON j.message_id = s.message_id AND j.content_version = s.content_version
+"""
+PUBLIC_ABSA_WHERE = """
+    s.source NOT IN ('film_support', 'human_support_reply')
+    AND m.channel != 'film_support'
+    AND COALESCE(m.moderation_status, 'visible') != 'removed'
+    AND s.status IN ('pending', 'labeled', 'uncertain')
+"""
+PUBLIC_ABSA_SELECT = """
+    SELECT s.message_id, s.source, s.film_id, s.content_version, s.analysis_version,
+           CASE WHEN s.status = 'pending' AND j.status = 'failed' THEN 'failed' ELSE s.status END AS status,
+           s.routing, s.intents_json AS intents, s.opinions_json AS opinions, s.has_film_praise,
+           s.has_overall_praise, s.has_playback_issue, s.created_at, s.updated_at
 """
 METRICS = {
     "positive": "bình luận tích cực",
@@ -288,62 +306,44 @@ _ABSA_ASPECT_VI = {
 
 def _dashboard_absa_summary(dashboard_db: Path, film_id: str, query: TrendQuery) -> dict | None:
     """Aggregate public ABSA analyses for one film matching Dashboard /api/analytics/trends."""
-    import json
+    from services.streaming.sentiment_runtime import aggregate_absa_rows
 
     with closing(sqlite3.connect(f"{dashboard_db.resolve().as_uri()}?mode=ro", uri=True, timeout=3)) as db:
         db.row_factory = sqlite3.Row
-        has_tbl = db.execute(
+        has_table = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_sentiment_analyses'"
         ).fetchone()
-        if not has_tbl:
+        if not has_table:
             return None
         rows = db.execute(
-            """
-            SELECT status, opinions_json, has_film_praise, has_overall_praise, has_playback_issue, created_at
-            FROM comment_sentiment_analyses
-            WHERE upper(coalesce(film_id, '')) = ? AND source != 'film_support' AND status != 'skipped'
-            """,
+            f"{PUBLIC_ABSA_SELECT} {PUBLIC_ABSA_FROM} WHERE {PUBLIC_ABSA_WHERE} AND upper(s.film_id) = ?",
             (film_id,),
         ).fetchall()
 
-    total = 0
-    film_praise = 0
-    overall_praise = 0
-    playback_issues = 0
-    uncertain = 0
-    film_pos_aspects: Counter[str] = Counter()
-    film_neg_aspects: Counter[str] = Counter()
-
+    eligible = []
     for row in rows:
         when = parse_iso_datetime(row["created_at"])
         if when is None or not query.start <= when.timestamp() <= query.cutoff:
             continue
-        total += 1
-        if row["status"] == "uncertain":
-            uncertain += 1
-            continue
-        film_praise += int(row["has_film_praise"] or 0)
-        overall_praise += int(row["has_overall_praise"] or 0)
-        playback_issues += int(row["has_playback_issue"] or 0)
-        for op in json.loads(row["opinions_json"] or "[]"):
-            asp = op.get("aspect")
-            sent = op.get("sentiment")
-            if asp in _ABSA_ASPECT_VI and asp != "playback":
-                if sent == "positive":
-                    film_pos_aspects[asp] += 1
-                elif sent == "negative":
-                    film_neg_aspects[asp] += 1
-
-    if total == 0:
+        analysis = dict(row)
+        updated = parse_iso_datetime(row["updated_at"])
+        if updated is None or updated.timestamp() > query.cutoff:
+            analysis["status"] = "pending"
+        eligible.append(analysis)
+    if not eligible:
         return None
+    summary = aggregate_absa_rows(eligible)
+    aspects = summary["aspect_counts"]
     return {
-        "total": total,
-        "film_praise": film_praise,
-        "overall_praise": overall_praise,
-        "playback_issues": playback_issues,
-        "uncertain": uncertain,
-        "pos_aspects": film_pos_aspects,
-        "neg_aspects": film_neg_aspects,
+        "total": summary["processed_comments"],
+        "pending": summary["pending_comments"],
+        "failed": summary["failed_comments"],
+        "film_praise": summary["film_praise_comments"],
+        "overall_praise": summary["overall_praise_comments"],
+        "playback_issues": summary["playback_issue_comments"],
+        "uncertain": summary["uncertain_comments"],
+        "pos_aspects": Counter({asp: counts["positive"] for asp, counts in aspects.items()
+                                if asp in _ABSA_ASPECT_VI and counts["positive"]}),
     }
 
 
@@ -402,12 +402,17 @@ def film_feedback_source(
             ]
             pos_detail = f" ({', '.join(pos_parts)})" if pos_parts else ""
             absa_note = (
-                f" Phân tích ABSA trên {absa_stat['total']} bình luận công khai: "
+                f" Phân tích theo khía cạnh trên {absa_stat['total']} bình luận công khai: "
                 f"{absa_stat['film_praise']} lượt khen phim{pos_detail}, "
                 f"{absa_stat['overall_praise']} khen tổng thể, "
                 f"{absa_stat['playback_issues']} phản ánh lỗi phát."
             )
             response += absa_note
+
+        if absa_stat and absa_stat["pending"]:
+            response += f" Còn {absa_stat['pending']} bình luận đang chờ phân tích khía cạnh."
+        if absa_stat and absa_stat["failed"]:
+            response += f" Có {absa_stat['failed']} bình luận chưa phân tích được."
 
     scope = "dashboard" if dashboard_db is not None else "archive"
     cutoff_tok = _encode_cutoff_token(query.cutoff)

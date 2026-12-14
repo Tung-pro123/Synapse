@@ -112,6 +112,8 @@ interface AbsaEvidenceItem {
 interface AbsaSummary {
   analysis_version?: string;
   denominator_public_comments: number;
+  pending_comments?: number;
+  failed_comments?: number;
   film_praise_comments: number;
   overall_praise_comments: number;
   playback_issue_comments: number;
@@ -233,10 +235,12 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       const reviewParams = new URLSearchParams(params);
       reviewParams.set('limit', '4');
       reviewParams.set('offset', String(queuePage * 4));
+      const commentParams = new URLSearchParams(params);
+      commentParams.set('limit', '40');
       const [trendsRes, rqRes, commentsRes] = await Promise.allSettled([
         apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
         apiFetch(`${API_BASE_URL}/api/analytics/absa/review-queue?${reviewParams.toString()}`, { signal: controller.signal, cache: 'no-store' }),
-        apiFetch(`${API_BASE_URL}/api/analytics/absa/comments?limit=40`, { signal: controller.signal, cache: 'no-store' }),
+        apiFetch(`${API_BASE_URL}/api/analytics/absa/comments?${commentParams}`, { signal: controller.signal, cache: 'no-store' }),
       ]);
       if (trendsRes.status !== 'fulfilled' || !trendsRes.value.ok) {
         throw new Error('Trends fetch failed');
@@ -843,12 +847,15 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       </div>
 
       {/* ABSA Aspect & Playback Breakdown (when public comments analyzed) */}
-      {data?.absa_summary && data.absa_summary.denominator_public_comments > 0 && (
+      {data?.absa_summary && (data.absa_summary.denominator_public_comments
+        + (data.absa_summary.pending_comments ?? 0) + (data.absa_summary.failed_comments ?? 0)) > 0 && (
         <Card className="shadow-none">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Phân tích cảm xúc (ABSA)</CardTitle>
             <CardDescription className="text-xs">
-              {data.absa_summary.denominator_public_comments.toLocaleString('vi-VN')} bình luận
+              {data.absa_summary.denominator_public_comments.toLocaleString('vi-VN')} bình luận đã phân tích
+              {!!data.absa_summary.pending_comments && ` · ${data.absa_summary.pending_comments} đang chờ`}
+              {!!data.absa_summary.failed_comments && ` · ${data.absa_summary.failed_comments} chưa phân tích được`}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -907,7 +914,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
             <div className="border-t border-border pt-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs">
-                  <strong className="text-foreground">Nhãn từng bình luận</strong>
+                  <strong className="text-foreground">Nhãn của tối đa 40 bình luận gần nhất</strong>
                   <span className="text-muted-foreground"> ({absaComments.length})</span>
                 </div>
                 <input

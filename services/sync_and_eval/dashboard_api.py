@@ -33,7 +33,8 @@ from services.ai_engine.llm_client import RotatingLLMClient, load_local_env
 from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime
 from services.ai_engine.feedback import film_feedback_question, film_review_sentiment
 from services.ai_engine.trends import (
-    DASHBOARD_COMMENT_SQL, dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
+    DASHBOARD_COMMENT_SQL, PUBLIC_ABSA_FROM, PUBLIC_ABSA_SELECT, PUBLIC_ABSA_WHERE,
+    dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
 )
 from services.streaming.real_comments import export_active_learning_from_db
 from services.streaming.sentiment_pilot import canonical as canonical_absa
@@ -2498,13 +2499,9 @@ async def get_film_absa_summary(film_id: str) -> dict[str, Any]:
     async with get_db() as db:
         rows = await (
             await db.execute(
-                """
-                SELECT message_id, source, film_id, content_version, analysis_version,
-                       status, routing, intents_json AS intents, opinions_json AS opinions,
-                       has_film_praise, has_overall_praise, has_playback_issue, created_at
-                FROM comment_sentiment_analyses
-                WHERE upper(coalesce(film_id, '')) = ? AND source != 'film_support' AND status != 'skipped'
-                ORDER BY created_at DESC, message_id
+                f"""{PUBLIC_ABSA_SELECT} {PUBLIC_ABSA_FROM}
+                WHERE {PUBLIC_ABSA_WHERE} AND upper(s.film_id) = ?
+                ORDER BY s.created_at DESC, s.message_id
                 """,
                 (fid,),
             )
@@ -2664,6 +2661,8 @@ async def get_absa_review_queue(
 async def get_absa_labeled_comments(
     film_id: str | None = None,
     q: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     limit: int = Query(default=40, ge=1, le=200),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -2690,11 +2689,14 @@ async def get_absa_labeled_comments(
                   AND s.content_version = m.content_version
                   AND COALESCE(m.moderation_status, 'visible') != 'removed'
                   AND (? IS NULL OR upper(coalesce(s.film_id, '')) = ?)
+                  AND m.channel != 'film_support'
+                  AND (? IS NULL OR julianday(s.created_at) >= julianday(?))
+                  AND (? IS NULL OR julianday(s.created_at) <= julianday(?))
                   AND (? IS NULL OR m.raw_text LIKE ? OR coalesce(f.title, '') LIKE ?)
                 ORDER BY s.updated_at DESC, s.created_at DESC
                 LIMIT ?
                 """,
-                (target_film, target_film, needle, needle, needle, limit),
+                (target_film, target_film, start_date, start_date, end_date, end_date, needle, needle, needle, limit),
             )
         ).fetchall()
     items = [
@@ -3578,13 +3580,9 @@ async def get_film_sentiment_trends(
     async with get_db() as db:
         absa_rows = await (
             await db.execute(
-                """
-                SELECT message_id, source, film_id, content_version, analysis_version,
-                       status, routing, intents_json AS intents, opinions_json AS opinions,
-                       has_film_praise, has_overall_praise, has_playback_issue, created_at
-                FROM comment_sentiment_analyses
-                WHERE source != 'film_support' AND status != 'skipped'
-                ORDER BY created_at DESC, message_id
+                f"""{PUBLIC_ABSA_SELECT} {PUBLIC_ABSA_FROM}
+                WHERE {PUBLIC_ABSA_WHERE}
+                ORDER BY s.created_at DESC, s.message_id
                 """
             )
         ).fetchall()

@@ -885,6 +885,8 @@ def aggregate_absa_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     overall_praise_comments = 0
     playback_issue_comments = 0
     uncertain_comments = 0
+    pending_comments = 0
+    failed_comments = 0
     aspect_counts: dict[str, dict[str, int]] = {
         asp: {"positive": 0, "negative": 0, "neutral": 0} for asp in ASPECTS
     }
@@ -893,7 +895,13 @@ def aggregate_absa_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     for row in rows:
         status = row.get("status") or "labeled"
-        if status == "skipped":
+        if status == "pending":
+            pending_comments += 1
+            continue
+        if status == "failed":
+            failed_comments += 1
+            continue
+        if status not in {"labeled", "uncertain"}:
             continue
         total_public += 1
         if status == "uncertain":
@@ -906,16 +914,18 @@ def aggregate_absa_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(intents, str):
             intents = json.loads(intents or "[]")
 
-        for it in intents or []:
+        for it in set(intents or []):
             intent_counts[str(it)] += 1
         seen_film_praise = False
         seen_overall_praise = False
         seen_playback_neg = False
+        counted_aspects = set()
         for op in opinions or []:
             asp = op.get("aspect")
             sent = op.get("sentiment")
-            if asp in aspect_counts and sent in POLARITIES:
+            if asp in aspect_counts and sent in POLARITIES and (asp, sent) not in counted_aspects:
                 aspect_counts[asp][sent] += 1
+                counted_aspects.add((asp, sent))
             if asp in FILM_ASPECTS and sent == "positive":
                 seen_film_praise = True
             if asp == "overall" and sent == "positive":
@@ -936,6 +946,9 @@ def aggregate_absa_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "denominator_public_comments": total_public,
+        "processed_comments": total_public,
+        "pending_comments": pending_comments,
+        "failed_comments": failed_comments,
         "film_praise_comments": film_praise_comments,
         "overall_praise_comments": overall_praise_comments,
         "playback_issue_comments": playback_issue_comments,
