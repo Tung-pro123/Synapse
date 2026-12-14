@@ -142,6 +142,13 @@ interface AbsaReviewQueueItem {
   reviewed_by?: string | null;
   updated_at: string;
   content_version: number;
+  public_reply_trace?: {
+    reason: string;
+    model: string;
+    sources: string[];
+    content_version: number;
+    updated_at: string;
+  } | null;
 }
 
 type ReviewDraft = {
@@ -1063,6 +1070,13 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                           )}
                         </div>
 
+                        {item.public_reply_trace?.content_version === item.content_version && (
+                          <details className="text-xs text-muted-foreground">
+                            <summary>Dấu vết phản hồi</summary>
+                            <p>{item.public_reply_trace.reason} · {item.public_reply_trace.model}</p>
+                            <p>{item.public_reply_trace.sources.join(', ') || 'Chưa có nguồn'} · {item.public_reply_trace.updated_at}</p>
+                          </details>
+                        )}
                         {['labeled', 'uncertain'].includes(item.status) && (
                           <Button variant="outline" size="sm" onClick={() => openReview(item)}>Duyệt nhãn</Button>
                         )}

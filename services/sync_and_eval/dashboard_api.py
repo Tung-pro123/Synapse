@@ -30,8 +30,9 @@ from pydantic import BaseModel, Field
 
 from services.ai_engine import LumaResponseEngine
 from services.ai_engine.llm_client import RotatingLLMClient, load_local_env
-from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime
+from services.ai_engine.text_utils import VN_TZ, mask_pii, parse_iso_datetime, strip_accents
 from services.ai_engine.feedback import film_feedback_question, film_review_sentiment
+from services.ai_engine.community_policy import community_response_route
 from services.ai_engine.trends import (
     DASHBOARD_COMMENT_SQL, PUBLIC_ABSA_FROM, PUBLIC_ABSA_SELECT, PUBLIC_ABSA_WHERE,
     dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
@@ -84,6 +85,10 @@ def _absa_shadow_allows(film_id: str | None) -> bool:
         return True
     allowed = {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
     return bool(film_id and film_id.strip().upper() in allowed)
+
+
+def _community_worker_replies(film_id: str) -> bool:
+    return os.getenv("SYNAPSE_COMMUNITY_ABSA_REPLY") == "1" and _absa_shadow_allows(film_id)
 
 
 async def upsert_comment_sentiment_analysis(
@@ -397,6 +402,7 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
             source=str(job_row["source"]),
             allow_llm=allow_llm_arg,
         )
+        public_result = await analyze_queued_public_reply(target, job_row, res)
         done_iso = utc_now_iso()
         async with get_db(target) as db:
             await upsert_comment_sentiment_analysis(
@@ -425,6 +431,8 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
                 teacher_pred=res.get("teacher_prediction"),
                 disagreement=bool(res.get("disagreement")),
             )
+            if public_result is not None:
+                await save_queued_public_reply(db, job_row, res, public_result, done_iso)
             await db.execute(
                 "UPDATE absa_jobs SET status = 'done', last_error = NULL, updated_at = ? WHERE job_id = ?",
                 (done_iso, job_row["job_id"]),
@@ -453,6 +461,12 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
                 "UPDATE absa_jobs SET status = ?, available_at = ?, last_error = ?, updated_at = ? WHERE job_id = ?",
                 (next_status, next_avail, f"{type(exc).__name__}: {exc}"[:240], err_iso, job_row["job_id"]),
             )
+            if next_status == "failed":
+                await db.execute(
+                    "UPDATE comment_public_replies SET status='skipped', updated_at=? "
+                    "WHERE message_id=? AND content_version=? AND status='pending'",
+                    (err_iso, job_row["message_id"], job_row["content_version"]),
+                )
             await db.commit()
     return True
 
@@ -2145,6 +2159,133 @@ async def _evaluate_and_save_public_reply(
     return decision
 
 
+async def queue_community_reply(
+    db, *, message_id: str, film_id: str, version: int, text: str,
+    parent_id: str | None, parent_text: str, created_at: str,
+) -> None:
+    now = utc_now_iso()
+    await db.execute(
+        """
+        INSERT INTO comment_public_replies(message_id, film_id, content_version, status, updated_at)
+        VALUES (?, ?, ?, 'pending', ?)
+        ON CONFLICT(message_id) DO UPDATE SET content_version=excluded.content_version, status='pending',
+            reply_text='', rag_sources_json='[]', needs_private_support=0, updated_at=excluded.updated_at
+        WHERE excluded.content_version > comment_public_replies.content_version
+        """, (message_id, film_id, version, now),
+    )
+    await upsert_comment_sentiment_analysis(
+        db, message_id=message_id, source="film_community", film_id=film_id, content_version=version,
+        analysis_version="pending", parent_id=parent_id, parent_text=parent_text, status="pending",
+        routing="queued", intents=[], opinions=[], has_film_praise=False, has_overall_praise=False,
+        has_playback_issue=False, confidence=0, latency_ms=0, created_at=created_at, updated_at=now,
+    )
+    await enqueue_absa_job(
+        db, message_id=message_id, source="film_community", film_id=film_id, text=text,
+        parent_id=parent_id, parent_text=parent_text, content_version=version, created_at=created_at,
+    )
+
+
+async def analyze_queued_public_reply(
+    db_path: Path, job: dict[str, Any], analysis: dict[str, Any],
+) -> dict[str, Any] | None:
+    if job["source"] != "film_community":
+        return None
+    async with get_db(db_path) as db:
+        row = await (await db.execute(
+            """
+            SELECT m.conversation_id, m.user_id, m.is_spoiler, m.moderation_status,
+                   COALESCE(m.updated_at, m.created_at) AS question_time,
+                   p.raw_text AS parent_text, p.created_at AS parent_time
+            FROM messages m JOIN comment_public_replies r
+              ON r.message_id=m.message_id AND r.content_version=m.content_version AND r.status='pending'
+            LEFT JOIN messages p ON p.message_id=? AND p.moderation_status='visible' AND p.is_spoiler=0
+            WHERE m.message_id=? AND m.content_version=? AND m.moderation_status='visible'
+            """, (job["parent_id"], job["message_id"], job["content_version"]),
+        )).fetchone()
+    if row is None:
+        return None
+    route = community_response_route(job["text"], analysis, is_spoiler=bool(row["is_spoiler"]))
+    decision = {"status": "skipped", "reply_text": "", "rag_sources": [], "needs_private_support": False}
+    if route == "handoff":
+        decision.update(status="handoff", reply_text="Bạn vui lòng mở Hỗ trợ riêng để nhân viên kiểm tra nhé.",
+                        needs_private_support=True)
+    if route != "lookup":
+        return {**decision, "reason": route}
+
+    film = job["film_id"]
+    text = str(job["text"])
+    plain = strip_accents(text)
+    parent = row["parent_text"]
+    if (re.search(r"\btap (do|nay|sau|tiep theo)\b", plain)
+            and not re.search(r"\btap\s+\d+", plain)
+            and not re.search(r"\btap\s+\d+", strip_accents(parent or ""))):
+        return {**decision, "status": "published", "reply_text": "Bạn đang hỏi về tập mấy vậy?",
+                "reason": "clarify_episode"}
+    history = [{
+        "message_id": job["parent_id"], "created_at": row["parent_time"], "film_id": film, "content": parent,
+    }] if parent else None
+    now = row["question_time"]
+    revision_id = f"{job['message_id']}:{job['content_version']}"
+    envelope = {
+        "type": "event", "event_id": revision_id, "run_id": "community",
+        "business_event_id": revision_id, "event_time": now,
+        "payload": {
+            "message_id": revision_id, "conversation_id": revision_id, "social_user_id": row["user_id"],
+            "platform": "film_community", "film_id": film,
+            "parent_message_id": job["parent_id"] if parent else None, "conversation_history": history,
+            "content": text, "created_at": now, "pipeline_stage": "ANALYZED_ONLY",
+        },
+    }
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_get_fallback_engine().process_envelope, envelope), timeout=12,
+        )
+    except Exception:
+        LOG.exception("Community lookup failed for comment %s", job["message_id"])
+        return {**decision, "reason": "lookup_failed"}
+    decision = _decide_public_film_reply(text=text, result=result, is_spoiler=False)
+    if decision["status"] == "published" and result["action"] == "reply" and not decision["rag_sources"]:
+        if result.get("intent") != "clarification":
+            return {"status": "skipped", "reply_text": "", "rag_sources": [],
+                    "needs_private_support": False, "reason": "no_verified_source"}
+    return {**decision, "reason": result.get("escalation_reason") or route}
+
+
+async def save_queued_public_reply(db, job, analysis, decision, updated_at: str) -> None:
+    message_id, version = job["message_id"], job["content_version"]
+    cursor = await db.execute(
+        """
+        UPDATE comment_public_replies SET status=?, reply_text=?, rag_sources_json=?,
+            needs_private_support=?, updated_at=?
+        WHERE message_id=? AND content_version=? AND status='pending'
+          AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id=?
+                      AND m.content_version=? AND m.moderation_status='visible')
+        """, (decision["status"], decision["reply_text"], json.dumps(decision["rag_sources"]),
+              int(decision["needs_private_support"]), updated_at, message_id, version, message_id, version),
+    )
+    if cursor.rowcount != 1:
+        return
+    trace = {"reason": decision["reason"], "model": analysis["model_version"],
+             "routing": analysis["routing"], "intents": analysis["intents"],
+             "sources": decision["rag_sources"], "content_version": version, "updated_at": updated_at}
+    await db.execute(
+        "UPDATE messages SET metadata_json=json_set(metadata_json,'$.public_reply_trace',json(?)) WHERE message_id=?",
+        (json.dumps(trace, ensure_ascii=False), message_id),
+    )
+    await db.execute(
+        """
+        INSERT INTO ai_results(message_id,action,intent,sentiment,confidence,reply_text,rag_sources,
+                               guardrail_passed,latency_ms,created_at)
+        VALUES (?,?,?,'neutral',0,?,?,?, ?,?)
+        ON CONFLICT(message_id) DO UPDATE SET action=excluded.action,intent=excluded.intent,
+            reply_text=excluded.reply_text,rag_sources=excluded.rag_sources,
+            guardrail_passed=excluded.guardrail_passed,latency_ms=excluded.latency_ms,created_at=excluded.created_at
+        """, (message_id, {"published": "reply", "handoff": "escalate"}.get(decision["status"], "ignore"),
+              next(iter(analysis["intents"]), "other"), decision["reply_text"], json.dumps(decision["rag_sources"]),
+              int(decision["status"] == "published"), int(analysis["latency_ms"]), updated_at),
+    )
+
+
 @app.patch("/api/films/{film_id}/comments/{comment_id}")
 async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit, request: Request) -> dict[str, Any]:
     cleaned = body.text.strip()
@@ -2153,6 +2294,7 @@ async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit
     user = request.state.user
     now_iso = utc_now_iso()
     async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         row = await (await db.execute("""
             SELECT m.message_id, m.user_id, m.content_version, m.created_at, m.conversation_id,
                    COALESCE(m.is_spoiler, 0) AS is_spoiler,
@@ -2177,6 +2319,16 @@ async def edit_film_comment(film_id: str, comment_id: str, body: FilmCommentEdit
             "UPDATE messages SET raw_text = ?, is_spoiler = ?, content_version = ?, updated_at = ? WHERE message_id = ?",
             (cleaned, int(new_spoiler), new_version, now_iso, comment_id),
         )
+        if _community_worker_replies(film_id):
+            await queue_community_reply(
+                db, message_id=comment_id, film_id=film_id, version=new_version, text=cleaned,
+                parent_id=parent_id, parent_text=parent_text, created_at=row["created_at"] or now_iso,
+            )
+            await db.commit()
+            _wake_absa_worker()
+            return {"id": comment_id, "text": cleaned, "is_spoiler": new_spoiler,
+                    "content_version": new_version, "reply_text": None,
+                    "public_ai_status": "pending", "needs_private_support": False}
         if _absa_shadow_allows(film_id):
             await upsert_comment_sentiment_analysis(
                 db,
@@ -2437,6 +2589,8 @@ async def save_film_turn(
         raise HTTPException(422, detail="Comment must contain text")
     user = request.state.user
     conversation = f"community:{film_id}:{user['id']}" if public else f"web:{user['id']}:{film_id}"
+    if public and _community_worker_replies(film_id):
+        return await create_queued_community_comment(film_id, body, user, conversation, request_hash)
     try:
         result = await run_demo_query(DemoQueryRequest(
             question=body.text, film_id=film_id, question_time=utc_now_iso(),
@@ -2569,6 +2723,38 @@ async def save_film_turn(
     return {"id": result["message_id"], "reply_text": _sanitize_viewer_reply(result["reply_text"] or "") or "Đã ghi nhận bình luận."}
 
 
+async def create_queued_community_comment(film_id, body, user, conversation, request_hash):
+    key = f"{conversation}:{body.request_id}"
+    message_id = "WEB_" + hashlib.sha256(key.encode()).hexdigest()[:32]
+    now = utc_now_iso()
+    metadata = {"film_id": film_id, "community_request_hash": request_hash,
+                "community_parent_id": body.parent_id, "created_at": now}
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        parent_text = ""
+        if body.parent_id:
+            await require_public_comment(db, film_id, body.parent_id)
+            row = await (await db.execute("SELECT raw_text FROM messages WHERE message_id=? AND is_spoiler=0 "
+                                          "AND moderation_status='visible'", (body.parent_id,))).fetchone()
+            parent_text = str(row["raw_text"] or "") if row else ""
+        cursor = await db.execute(
+            """
+            INSERT INTO messages(message_id,conversation_id,user_id,channel,raw_text,metadata_json,created_at,is_spoiler)
+            VALUES (?,?,?,'film_community',?,?,?,?) ON CONFLICT(message_id) DO NOTHING
+            """, (message_id, conversation, f"WEB_{user['id']}", body.text.strip(),
+                  json.dumps(metadata), now, int(body.is_spoiler)),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(409, "Community request already recorded")
+        await queue_community_reply(
+            db, message_id=message_id, film_id=film_id, version=1, text=body.text.strip(),
+            parent_id=body.parent_id, parent_text=parent_text, created_at=now,
+        )
+        await db.commit()
+    _wake_absa_worker()
+    return await existing_community_request(message_id, request_hash, body, user["username"])
+
+
 @app.get("/api/films/{film_id}/absa")
 async def get_film_absa_summary(film_id: str) -> dict[str, Any]:
     """Return aggregated public ABSA sentiment breakdown for a single film."""
@@ -2697,7 +2883,8 @@ async def get_absa_review_queue(
                 SELECT s.message_id, s.source, s.film_id, s.content_version, s.analysis_version,
                        s.status, s.routing, s.intents_json, s.opinions_json, s.confidence,
                        s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
-                       s.created_at, s.updated_at, m.raw_text AS text
+                       s.created_at, s.updated_at, m.raw_text AS text,
+                       json_extract(m.metadata_json, '$.public_reply_trace') AS public_reply_trace
                 {matching}
                 ORDER BY s.human_verified ASC, (s.status != 'uncertain') ASC,
                          s.confidence ASC, s.updated_at DESC, s.message_id ASC
@@ -2716,6 +2903,7 @@ async def get_absa_review_queue(
             "source": r["source"],
             "film_id": r["film_id"],
             "text": r["text"],
+            "public_reply_trace": json.loads(r["public_reply_trace"] or "null"),
             "parent_text": r["parent_text"] or "",
             "content_version": int(r["content_version"] or 1),
             "analysis_version": r["analysis_version"],

@@ -13,7 +13,7 @@ import subprocess
 from uuid import uuid4
 
 
-def configure_demo(directory: Path, *, use_model: bool) -> None:
+def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = False) -> None:
     model_directory = Path("tmp/sentiment-models/visobert-absa-v2").resolve()
     os.environ.update(
         SYNAPSE_ISOLATED_DEMO="1",
@@ -28,6 +28,7 @@ def configure_demo(directory: Path, *, use_model: bool) -> None:
         SYNAPSE_ABSA_ENABLED="1" if use_model else "0",
         SYNAPSE_ABSA_MODEL_DIR=str(model_directory),
         SYNAPSE_ABSA_DEVICE="cpu",
+        SYNAPSE_COMMUNITY_ABSA_REPLY="1" if absa_reply else "0",
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
         OMP_NUM_THREADS="2",
@@ -94,6 +95,10 @@ def run_smoke(directory: Path, accounts: list[tuple[str, str]], use_model: bool)
             records[result["id"]] = {"text": text, "reply_status": result["public_ai_status"],
                                      "reply": result["reply_text"]}
         client.post("/api/analytics/absa/flush", headers=operator).raise_for_status()
+        shared = client.get(endpoint + "/comments", headers=other).raise_for_status().json()
+        for row in shared:
+            if row["id"] in records:
+                records[row["id"]].update(reply_status=row["public_ai_status"], reply=row["reply"])
         analyses = client.get("/api/analytics/absa/comments?film_id=FILM001", headers=operator)
         for row in analyses.raise_for_status().json()["items"]:
             records[row["message_id"]].update({key: row[key] for key in (
@@ -107,7 +112,6 @@ def run_smoke(directory: Path, accounts: list[tuple[str, str]], use_model: bool)
             raise ValueError("ViSoBERT failed to load. See smoke.json for fallback results")
         if "24/09/2026" not in (next(iter(records.values()))["reply"] or ""):
             raise ValueError("Unexpected schedule in demo response")
-        shared = client.get(endpoint + "/comments", headers=other).raise_for_status().json()
         if not set(records).issubset({row["id"] for row in shared}):
             raise ValueError("The other viewer cannot see the public comments")
         support = client.post(endpoint + "/support", headers=viewer, json={
@@ -145,6 +149,7 @@ def main() -> None:
     mode.add_argument("--prepare-only", action="store_true")
     mode.add_argument("--smoke", action="store_true")
     parser.add_argument("--mode", choices=("fixture", "visobert"), default="fixture")
+    parser.add_argument("--absa-reply", action="store_true", help="Use background ABSA to route public replies")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.run_id):
         parser.error("Invalid run ID")
@@ -167,7 +172,7 @@ def main() -> None:
     directory = (args.root / args.run_id).resolve()
     try:
         directory.mkdir(parents=True)
-        configure_demo(directory, use_model=use_model)
+        configure_demo(directory, use_model=use_model, absa_reply=args.absa_reply)
         accounts = asyncio.run(prepare_demo(directory))
         if args.smoke:
             run_smoke(directory, accounts, use_model)

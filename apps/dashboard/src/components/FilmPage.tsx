@@ -1139,6 +1139,9 @@ function FilmDiscussion({
                 <p className="break-words text-[15px] text-slate-100">{t.text}</p>
               )}
 
+              {!isSpoilerHidden && t.public_ai_status === 'pending' && (
+                <div className="cinema-answer" role="status">Synapse đang phân tích…</div>
+              )}
               {!isSpoilerHidden && t.reply && (
                 <div className="cinema-answer">
                   <strong>Synapse AI</strong>
