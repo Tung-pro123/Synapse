@@ -517,6 +517,8 @@ def _get_fallback_engine() -> LumaResponseEngine:
 async def _sync_excel_and_reload_engines(force: bool = False) -> dict[str, int] | None:
     """Sync modified Excel workbooks into SQLite/JSON and notify live AI engines to reload."""
     global _fallback_engine
+    if os.getenv("SYNAPSE_ISOLATED_DEMO") == "1":
+        return None
     counts = await sync_if_excel_changed(force=force, db_path=DB_PATH)
     if counts is not None:
         _fallback_engine = None
@@ -870,7 +872,7 @@ wss_manager = WssStreamManager(
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Initialize SQLite schema, official KB tables, durable ABSA worker, and Track 2 importer."""
-    if "unittest" not in sys.modules and "pytest" not in sys.modules:
+    if os.getenv("SYNAPSE_ISOLATED_DEMO") != "1" and "unittest" not in sys.modules and "pytest" not in sys.modules:
         load_local_env()
     await init_db()
     try:
@@ -1178,6 +1180,8 @@ async def request_collector(
     base_url: str | None = None,
 ) -> dict[str, Any]:
     """Proxy control or inference requests to the Track 2 collector or dedicated LLM engine."""
+    if os.getenv("SYNAPSE_ISOLATED_DEMO") == "1":
+        raise HTTPException(503, "Collector disabled in isolated demo")
     base = (base_url or os.getenv("SYNAPSE_TRACK_URL", "http://127.0.0.1:8768")).rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=75 if path == "respond" else 4) as client:

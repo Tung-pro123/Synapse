@@ -93,12 +93,14 @@ def read_xlsm_sheets(xlsm_path: Path, target_sheets: set[str]) -> dict[str, list
     return result
 
 
-async def load_all(db_path: Path | None = None, export_json: bool = True) -> dict[str, int]:
+async def load_all(
+    db_path: Path | None = None, export_json: bool = True, *, export_dir: Path = KB_EXPORT_DIR,
+) -> dict[str, int]:
     """Load official Users and Films .xlsm sheets into SQLite and optionally export JSON files."""
     target_db = db_path or Path(os.getenv("SYNAPSE_DASHBOARD_DB") or Path(__file__).resolve().parent / "synapse.db")
     await init_db(target_db)
     if export_json:
-        KB_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        export_dir.mkdir(parents=True, exist_ok=True)
 
     users_xlsm = OFFICIAL_DIR / "Social_Responder_01_Users.xlsm"
     films_xlsm = OFFICIAL_DIR / "Social_Responder_02_Films.xlsm"
@@ -299,7 +301,7 @@ async def load_all(db_path: Path | None = None, export_json: bool = True) -> dic
     # Export clean JSON files to data/knowledge_base/ for AI Engine (including anonymized Social_Profiles only)
     if export_json:
         for sheet_name, rows in {**film_sheets, **user_sheets}.items():
-            out_file = KB_EXPORT_DIR / f"{sheet_name.lower()}.json"
+            out_file = export_dir / f"{sheet_name.lower()}.json"
             out_file.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return counts
