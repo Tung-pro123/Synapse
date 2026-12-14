@@ -402,7 +402,7 @@ def film_feedback_source(
             ]
             pos_detail = f" ({', '.join(pos_parts)})" if pos_parts else ""
             absa_note = (
-                f" Phân tích theo khía cạnh trên {absa_stat['total']} bình luận công khai: "
+                f" Phân tích ABSA trên {absa_stat['total']} bình luận công khai: "
                 f"{absa_stat['film_praise']} lượt khen phim{pos_detail}, "
                 f"{absa_stat['overall_praise']} khen tổng thể, "
                 f"{absa_stat['playback_issues']} phản ánh lỗi phát."
