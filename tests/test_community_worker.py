@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -16,6 +17,14 @@ class CommunityWorkerTests(unittest.TestCase):
         release = Event()
         started = Event()
         original = api.analyze_comment_absa
+        load_engine = api._get_fallback_engine
+
+        def initialize_engine():
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return load_engine()
+            raise AssertionError("Initializing the knowledge base blocked the server event loop")
 
         def held_analysis(*args, **kwargs):
             started.set()
@@ -37,6 +46,7 @@ class CommunityWorkerTests(unittest.TestCase):
                 patch.object(api, "DB_PATH", path), patch.object(db, "DB_PATH", path),
                 patch.object(api, "_ensure_official_kb_loaded", load_catalog),
                 patch.object(api, "analyze_comment_absa", held_analysis),
+                patch.object(api, "_get_fallback_engine", initialize_engine),
                 TestClient(api.app) as client,
             ):
                 viewer = {"Authorization": "Bearer " + register_viewer(client)["token"]}

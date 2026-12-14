@@ -2248,9 +2248,12 @@ async def analyze_queued_public_reply(
             "content": text, "created_at": now, "pipeline_stage": "ANALYZED_ONLY",
         },
     }
+    def lookup_response():
+        return _get_fallback_engine().process_envelope(envelope)
+
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(_get_fallback_engine().process_envelope, envelope), timeout=12,
+            asyncio.to_thread(lookup_response), timeout=20,
         )
     except Exception:
         LOG.exception("Community lookup failed for comment %s", job["message_id"])
@@ -2958,7 +2961,8 @@ async def get_absa_labeled_comments(
                        s.intents_json, s.opinions_json, s.has_film_praise, s.has_overall_praise,
                        s.has_playback_issue, s.confidence, s.latency_ms,
                        s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
-                       s.created_at, s.updated_at, m.raw_text AS text
+                       s.created_at, s.updated_at, m.raw_text AS text,
+                       json_extract(m.metadata_json, '$.public_reply_trace') AS public_reply_trace
                 FROM comment_sentiment_analyses s
                 JOIN messages m ON m.message_id = s.message_id
                 LEFT JOIN kb_films f ON upper(f.film_id) = upper(coalesce(s.film_id, ''))
@@ -2985,6 +2989,7 @@ async def get_absa_labeled_comments(
             "film_title": r["film_title"] or r["film_id"] or "",
             "text": r["text"],
             "parent_text": r["parent_text"] or "",
+            "public_reply_trace": json.loads(r["public_reply_trace"] or "null"),
             "content_version": int(r["content_version"] or 1),
             "analysis_version": r["analysis_version"],
             "status": r["status"],

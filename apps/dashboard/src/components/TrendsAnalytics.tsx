@@ -1031,6 +1031,7 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
                   .map((item) => (
                     <div
                       key={`insp-${item.message_id}`}
+                      data-comment-id={item.message_id}
                       className="rounded-lg border border-border bg-card p-3 text-xs space-y-2"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">

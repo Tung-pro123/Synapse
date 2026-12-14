@@ -167,8 +167,21 @@ def smoke_playback_alerts(client, viewer, other, operator) -> None:
         raise ValueError("Operator acknowledgement was not persisted")
 
 
-def serve_demo(backend_port: int, frontend_port: int, vite: Path) -> None:
+def run_demo_backend(backend_port: int) -> None:
     import uvicorn
+    from services.sync_and_eval.dashboard_api import _get_fallback_engine
+    from services.streaming.sentiment_runtime import analyze_comment_absa
+
+    _get_fallback_engine()
+    if os.environ.get("SYNAPSE_ABSA_ENABLED") == "1":
+        warmup = analyze_comment_absa("Chào mọi người", allow_llm=False)
+        if warmup["routing"] == "fallback_deterministic":
+            raise ValueError("ViSoBERT failed to load during demo startup")
+        print(f"Model: {warmup['model_version']}", flush=True)
+    uvicorn.run("services.sync_and_eval.dashboard_api:app", host="127.0.0.1", port=backend_port, workers=1)
+
+
+def serve_demo(backend_port: int, frontend_port: int, vite: Path) -> None:
 
     frontend_env = {**os.environ, "SYNAPSE_VITE_BACKEND": f"http://127.0.0.1:{backend_port}",
                     "VITE_API_BASE_URL": ""}
@@ -177,7 +190,7 @@ def serve_demo(backend_port: int, frontend_port: int, vite: Path) -> None:
         cwd="apps/dashboard", env=frontend_env,
     )
     try:
-        uvicorn.run("services.sync_and_eval.dashboard_api:app", host="127.0.0.1", port=backend_port, workers=1)
+        run_demo_backend(backend_port)
     finally:
         if frontend.poll() is None:
             frontend.terminate()

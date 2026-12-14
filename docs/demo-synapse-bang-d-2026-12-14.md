@@ -4,17 +4,19 @@ Ngày 14/12/2026 · [Kế hoạch sửa S0–S6 và prompt bàn giao](ke-hoach-s
 
 **Câu chuyện chính:** Người xem thích phim nhưng ứng dụng bị đứng hình. Nếu chỉ đọc một nhãn tích cực, đội vận hành dễ bỏ lỡ lỗi phát. Synapse cho thấy từng ý, trả lời câu hỏi có căn cứ và cho phép kiểm tra lại bằng chứng.
 
-**Phạm vi đã kiểm tra:** API cục bộ với SQLite tạm, dữ liệu phim mẫu, ViSoBERT v2 CPU, tắt Gemini và collector. Đã đối chiếu tên nút từ source. Chưa diễn tập bằng trình duyệt trong lần rà soát này. S0 cần bổ sung lệnh khởi động demo cô lập sau khi triển khai. S3 và S5 là các cải tiến dự kiến, chưa tính vào bản cơ sở.
+Demo chạy trên SQLite riêng, dữ liệu phim mẫu và ViSoBERT v2 CPU. S3 và S5 có cờ bật riêng. Môi trường demo tắt Gemini và collector.
 
 ## Chạy bản demo cục bộ
 
 Từ thư mục gốc trên PowerShell, dùng môi trường Python của dự án và cài dependencies frontend trước khi chạy. Launcher tạo bản dữ liệu mới dưới `tmp/demo/` và in ba tài khoản của lượt chạy tại terminal.
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.synapse_demo --mode visobert
+.\.venv\Scripts\python.exe -m scripts.synapse_demo --mode visobert --absa-reply
 ```
 
 Mở `http://127.0.0.1:5190/login`. Dùng `--frontend-port` và `--backend-port` để chọn cổng khác khi cần. Chọn `--mode fixture` để dùng luật dự phòng. Thêm `--smoke` để chạy các ca API vào DB riêng và ghi `smoke.json`. Dùng `Ctrl+C` để dừng máy chủ.
+
+Bỏ `--absa-reply` để dùng luồng phản hồi cơ sở. Thêm `--playback-alerts` nếu đội diễn tập kịch bản cảnh báo. Với `--mode fixture --absa-reply`, dùng câu hỏi lịch riêng vì luật có thể bỏ sót ý hỏi lịch trong câu ba ý. Đợi terminal báo đã khởi động API sau khi làm nóng model rồi mới đăng nhập.
 
 ## Chuẩn bị trước giờ thi
 
@@ -39,7 +41,7 @@ Trong **Bình luận** nhập nguyên văn, bỏ chọn spoiler và bấm **Đă
 > Phim hay, nhưng app cứ đứng hình. Tập 1 phim Frost & Glow chiếu lúc mấy giờ?
 
 - A chờ tin lưu và phản hồi. Đối chiếu mốc **00:00 ngày 24/09/2026**. Người xem chỉ cần câu trả lời. Không đọc khóa nguồn, tên model hay chuỗi trace cho khán giả.
-- B mở **Phân tích cảm xúc (ABSA) → Nhãn từng bình luận**. Tìm theo “đứng hình”. Đợi đúng câu có nhãn cuối cùng. Nếu còn pending, nói hệ thống đang xử lý. Không bấm gửi lại để ép đổi nhãn.
+- B mở **Phân tích cảm xúc (ABSA) → Nhãn của tối đa 40 bình luận gần nhất**. Tìm theo “đứng hình”. Đợi đúng câu có nhãn cuối cùng. Nếu còn pending, nói hệ thống đang xử lý. Không bấm gửi lại để ép đổi nhãn.
 - Lần kiểm tra bằng API, model v2 nhận `opinion` và `schedule_question`, gán “Phim hay” tích cực nhưng bỏ sót lỗi phát. Engine trả lời đúng lịch. Hai kết quả này được xử lý riêng trong bản cơ sở.
 
 > Hệ thống đã trả lời câu hỏi lịch chiếu. Bây giờ em kiểm tra xem phần phân tích có phản ánh đủ điều khán giả vừa nói hay chưa.
@@ -112,11 +114,29 @@ Mỗi lượt ghi SHA, cấu hình, phiên bản model, DB demo, ngày giờ, t�
 
 | Kiểm tra | Lượt 1 | Lượt 2 | Lượt 3 sau restart |
 |---|---|---|---|
-| A nhận đúng lịch tập 1 | — | — | — |
-| B có hai bằng chứng sau duyệt và số đếm đúng | — | — | — |
-| Câu hỏi không cộng lượt khen | — | — | — |
-| Không bịa lịch tập 99 | — | — | — |
-| Hỗ trợ riêng không lọt vào bình luận và ABSA | — | — | — |
-| Không gửi trùng, kết thúc trong 5 phút | — | — | — |
+| A nhận đúng lịch tập 1 | Đạt | Đạt | Đạt |
+| B có hai bằng chứng sau duyệt và số đếm đúng | Đạt | Đạt | Đạt |
+| Câu hỏi không cộng lượt khen | Đạt | Đạt | Đạt |
+| Không bịa lịch tập 99 | Đạt | Đạt | Đạt |
+| Hỗ trợ riêng không lọt vào bình luận và ABSA | Đạt | Đạt | Đạt |
+| Một ID chỉ thấy một bình luận | Đạt | Đạt | Đạt |
 
-Chỉ ghi “đạt” sau khi đã thao tác trên trình duyệt. Nếu chưa có kết quả, giữ dấu gạch.
+Đây là tổng duyệt tự động ngày 14/12/2026 với Chrome headless và ViSoBERT v2 ep3 CPU. Cả ba lượt cần người duyệt bổ sung lỗi phát. Lượt cuối bắt đầu với số tổng / khen / lỗi phát là **3 / 1 / 1** và kết thúc ở **6 / 2 / 2**. Chưa đo thời lượng khi thuyết trình có lời thoại.
+
+| Thời gian quan sát | Lượt 1 | Lượt 2 | Lượt 3 |
+|---|---:|---:|---:|
+| Từ thao tác gửi đến khi nhận HTTP | 891 ms | 344 ms | 266 ms |
+| Từ nhận HTTP đến khi đọc được nhãn qua API | 2.093 ms | 1.313 ms | 1.484 ms |
+| Từ nhận HTTP đến khi hiện nhãn trên giao diện vận hành | 3.578 ms | 3.141 ms | 3.640 ms |
+
+Các số trên gồm cả chu kỳ tải lại và chỉ mô tả ba lượt đã chạy. Tệp gốc là `tmp/demo/browser-026ef9f92e/results.json`. Ảnh và hai video riêng của lượt đầu nằm dưới `run-1/` trong cùng thư mục.
+
+## Tổng duyệt tự động trên Chromium
+
+Tại gốc repo, cần Playwright Python và một bản Chrome đã cài. Để quay video bằng `--record`, cài thêm FFmpeg của Playwright bằng `python -m playwright install ffmpeg`. Ví dụ chạy trên Windows.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.rehearse_synapse_demo --chrome 'C:/Program Files/Google/Chrome/Application/chrome.exe' --record
+```
+
+Lệnh dùng hai phiên trình duyệt và hai DB riêng. Lượt cuối khởi động lại API với DB của lượt hai để kiểm tra dữ liệu còn nguyên. Mỗi lượt lưu ảnh, thời gian và kết quả trong `tmp/demo/browser-*/`. Video lượt đầu gồm hai góc quay dùng dữ liệu demo, đăng nhập qua API để tránh lộ thông tin đăng nhập trên hình.

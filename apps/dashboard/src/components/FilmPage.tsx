@@ -1105,7 +1105,7 @@ function FilmDiscussion({
             !revealedSpoilers[t.id];
 
           return (
-            <article key={t.id} className="cinema-comment-card">
+            <article key={t.id} data-comment-id={t.id} className="cinema-comment-card">
               {t.parent_id && (
                 <blockquote className="mb-2 truncate text-xs">
                   Trả lời ·{' '}
