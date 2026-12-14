@@ -47,6 +47,7 @@ from services.streaming.sentiment_runtime import (
     summarize_absa_metrics,
 )
 from services.sync_and_eval.db import DB_PATH, get_db, init_db
+from services.sync_and_eval.playback_alerts import playback_alert_settings, refresh_playback_alert
 from services.sync_and_eval.evaluation import (
     list_testsets as eval_list_testsets,
     load_testset as eval_load_testset,
@@ -252,7 +253,15 @@ async def upsert_comment_sentiment_analysis(
             updated_at,
         ),
     )
+    if cur.rowcount > 0 and film_id and source == "film_community":
+        await update_playback_alert(db, film_id, updated_at)
     return cur.rowcount > 0
+
+
+async def update_playback_alert(db, film_id: str, now: str) -> None:
+    settings = playback_alert_settings()
+    if settings is not None:
+        await refresh_playback_alert(db, film_id, now, *settings)
 
 
 async def enqueue_absa_job(
@@ -1982,7 +1991,8 @@ async def resolve_moderation_report(comment_id: str, body: ResolveReportRequest,
     async with get_db() as db:
         msg = await (
             await db.execute(
-                "SELECT message_id, content_version FROM messages WHERE message_id = ?",
+                "SELECT message_id, content_version, json_extract(metadata_json, '$.film_id') AS film_id "
+                "FROM messages WHERE message_id = ?",
                 (comment_id,),
             )
         ).fetchone()
@@ -2038,6 +2048,8 @@ async def resolve_moderation_report(comment_id: str, body: ResolveReportRequest,
             """,
             (report_status, body.action, actor, now_iso, comment_id),
         )
+        if msg["film_id"] and body.action != "dismiss":
+            await update_playback_alert(db, str(msg["film_id"]), now_iso)
         await db.commit()
 
     payload = {
@@ -2464,6 +2476,7 @@ async def delete_film_comment(film_id: str, comment_id: str, request: Request) -
             """,
             (str(user.get("username") or ""), now_iso, comment_id),
         )
+        await update_playback_alert(db, film_id, now_iso)
         await db.commit()
     return {"id": comment_id, "status": "removed"}
 
@@ -3624,6 +3637,47 @@ def _trend_split(moments: list[datetime]) -> datetime | None:
         return recent_start
     ordered = sorted(moments)
     return ordered[len(ordered) // 2]
+
+
+@app.get("/api/analytics/playback-alerts")
+async def list_playback_alerts() -> dict[str, Any]:
+    settings = playback_alert_settings()
+    if settings is None:
+        return {"enabled": False, "items": []}
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        active = await (await db.execute("SELECT film_id FROM film_playback_alerts WHERE status='active'")).fetchall()
+        now = utc_now_iso()
+        for film in active:
+            await refresh_playback_alert(db, film["film_id"], now, *settings)
+        rows = await (await db.execute(
+            """
+            SELECT a.*, COALESCE(f.title, a.film_id) AS title FROM film_playback_alerts a
+            LEFT JOIN kb_films f ON f.film_id=a.film_id ORDER BY a.alert_id DESC LIMIT 12
+            """
+        )).fetchall()
+        await db.commit()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["evidence"] = json.loads(item.pop("evidence_json")) if item["status"] == "active" else []
+        items.append(item)
+    return {"enabled": True, "items": items}
+
+
+@app.post("/api/analytics/playback-alerts/{alert_id}/seen")
+async def mark_playback_alert_seen(alert_id: int) -> dict[str, Any]:
+    if playback_alert_settings() is None:
+        raise HTTPException(404, "Playback alerts disabled")
+    async with get_db() as db:
+        row = await db.execute(
+            "UPDATE film_playback_alerts SET seen_at=COALESCE(seen_at, ?) WHERE alert_id=?",
+            (utc_now_iso(), alert_id),
+        )
+        if row.rowcount == 0:
+            raise HTTPException(404, "Alert not found")
+        await db.commit()
+    return {"alert_id": alert_id, "seen": True}
 
 
 @app.get("/api/analytics/trends")

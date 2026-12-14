@@ -313,6 +313,19 @@ CREATE TABLE IF NOT EXISTS comment_public_replies (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS film_playback_alerts (
+    alert_id INTEGER PRIMARY KEY,
+    film_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('active','cleared')),
+    opened_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    cleared_at TEXT,
+    seen_at TEXT,
+    viewer_count INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_playback_one_active ON film_playback_alerts(film_id) WHERE status='active';
+
 CREATE TABLE IF NOT EXISTS viewer_watch_state (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     film_id TEXT NOT NULL,

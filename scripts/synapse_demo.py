@@ -13,7 +13,7 @@ import subprocess
 from uuid import uuid4
 
 
-def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = False) -> None:
+def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = False, playback_alerts: bool = False) -> None:
     model_directory = Path("tmp/sentiment-models/visobert-absa-v2").resolve()
     os.environ.update(
         SYNAPSE_ISOLATED_DEMO="1",
@@ -29,6 +29,7 @@ def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = False
         SYNAPSE_ABSA_MODEL_DIR=str(model_directory),
         SYNAPSE_ABSA_DEVICE="cpu",
         SYNAPSE_COMMUNITY_ABSA_REPLY="1" if absa_reply else "0",
+        SYNAPSE_PLAYBACK_ALERTS="1" if playback_alerts else "0",
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
         OMP_NUM_THREADS="2",
@@ -84,6 +85,7 @@ def run_smoke(directory: Path, accounts: list[tuple[str, str]], use_model: bool)
             "Phim này có hay không?",
             "Hay quá, tập sau khi nào ra?",
             "Hay ghê, đợi 40 phút vẫn chưa vào được 🙃",
+            "Tập 1 phim Frost & Glow chiếu lúc mấy giờ?",
             "Tập 99 phim Frost & Glow khi nào chiếu?",
             "Mình bị trừ tiền hai lần gói PLUS, làm sao hoàn tiền?",
         )
@@ -110,7 +112,8 @@ def run_smoke(directory: Path, accounts: list[tuple[str, str]], use_model: bool)
             raise ValueError("Missing demo analysis")
         if use_model and any(row["routing"] == "fallback_deterministic" for row in records.values()):
             raise ValueError("ViSoBERT failed to load. See smoke.json for fallback results")
-        if "24/09/2026" not in (next(iter(records.values()))["reply"] or ""):
+        schedule = next(row for row in records.values() if row["text"] == "Tập 1 phim Frost & Glow chiếu lúc mấy giờ?")
+        if "24/09/2026" not in (schedule["reply"] or ""):
             raise ValueError("Unexpected schedule in demo response")
         if not set(records).issubset({row["id"] for row in shared}):
             raise ValueError("The other viewer cannot see the public comments")
@@ -120,6 +123,48 @@ def run_smoke(directory: Path, accounts: list[tuple[str, str]], use_model: bool)
         shared = client.get(endpoint + "/comments", headers=other).raise_for_status().json()
         if support["id"] in {row["id"] for row in shared}:
             raise ValueError("Support message appeared in public comments")
+        if os.environ["SYNAPSE_PLAYBACK_ALERTS"] == "1":
+            smoke_playback_alerts(client, viewer, other, operator)
+
+
+def smoke_playback_alerts(client, viewer, other, operator) -> None:
+    def register():
+        name = "viewer_" + uuid4().hex[:10]
+        result = client.post("/api/auth/register", json={
+            "username": name, "email": f"{name}@synapse.test", "password": "Demo1!" + secrets.token_hex(8),
+        }).raise_for_status().json()
+        return {"Authorization": "Bearer " + result["token"]}
+
+    def playback_report(headers):
+        client.post("/api/films/FILM002/comments", headers=headers, json={
+            "text": "App cứ đứng hình", "request_id": str(uuid4()),
+        }).raise_for_status()
+        client.post("/api/analytics/absa/flush", headers=operator).raise_for_status()
+
+    def active_alerts():
+        rows = client.get("/api/analytics/playback-alerts", headers=operator).raise_for_status().json()["items"]
+        return [row for row in rows if row["status"] == "active" and row["film_id"] == "FILM002"]
+
+    third, fourth = register(), register()
+    for account in (viewer, viewer, other):
+        playback_report(account)
+    if active_alerts():
+        raise ValueError("Repeated reports from one viewer inflated the alert threshold")
+    playback_report(third)
+    triggered = active_alerts()
+    if len(triggered) != 1 or triggered[0]["viewer_count"] != 3:
+        raise ValueError("Three viewers did not generate one playback alert")
+    alert_id = triggered[0]["alert_id"]
+    playback_report(fourth)
+    updated = active_alerts()
+    if [(row["alert_id"], row["viewer_count"]) for row in updated] != [(alert_id, 4)]:
+        raise ValueError("Fourth report did not update the existing playback alert")
+    seen = f"/api/analytics/playback-alerts/{alert_id}/seen"
+    if client.post(seen, headers=viewer).status_code != 403:
+        raise ValueError("A viewer could acknowledge an operator alert")
+    client.post(seen, headers=operator).raise_for_status()
+    if not active_alerts()[0]["seen_at"]:
+        raise ValueError("Operator acknowledgement was not persisted")
 
 
 def serve_demo(backend_port: int, frontend_port: int, vite: Path) -> None:
@@ -150,6 +195,7 @@ def main() -> None:
     mode.add_argument("--smoke", action="store_true")
     parser.add_argument("--mode", choices=("fixture", "visobert"), default="fixture")
     parser.add_argument("--absa-reply", action="store_true", help="Use background ABSA to route public replies")
+    parser.add_argument("--playback-alerts", action="store_true", help="Show clustered playback reports to operators")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.run_id):
         parser.error("Invalid run ID")
@@ -172,7 +218,7 @@ def main() -> None:
     directory = (args.root / args.run_id).resolve()
     try:
         directory.mkdir(parents=True)
-        configure_demo(directory, use_model=use_model, absa_reply=args.absa_reply)
+        configure_demo(directory, use_model=use_model, absa_reply=args.absa_reply, playback_alerts=args.playback_alerts)
         accounts = asyncio.run(prepare_demo(directory))
         if args.smoke:
             run_smoke(directory, accounts, use_model)

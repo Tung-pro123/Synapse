@@ -207,8 +207,19 @@ const ABSA_ASPECT_LABELS: { key: string; label: string }[] = [
 ];
 const REFRESH_INTERVAL_MS = 2000;
 
+interface PlaybackAlert {
+  alert_id: number;
+  title: string;
+  status: 'active' | 'cleared';
+  seen_at: string | null;
+  viewer_count: number;
+  evidence: { message_id: string; event_time: string; excerpt: string }[];
+}
+
 export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsProps) {
   const [data, setData] = useState<TrendsResponse | null>(null);
+  const [playbackAlerts, setPlaybackAlerts] = useState<PlaybackAlert[]>([]);
+  const [alertError, setAlertError] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -244,11 +255,16 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
       reviewParams.set('offset', String(queuePage * 4));
       const commentParams = new URLSearchParams(params);
       commentParams.set('limit', '40');
-      const [trendsRes, rqRes, commentsRes] = await Promise.allSettled([
+      const [trendsRes, rqRes, commentsRes, alertsRes] = await Promise.allSettled([
         apiFetch(`${API_BASE_URL}/api/analytics/trends${qs ? `?${qs}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
         apiFetch(`${API_BASE_URL}/api/analytics/absa/review-queue?${reviewParams.toString()}`, { signal: controller.signal, cache: 'no-store' }),
         apiFetch(`${API_BASE_URL}/api/analytics/absa/comments?${commentParams}`, { signal: controller.signal, cache: 'no-store' }),
+        apiFetch(`${API_BASE_URL}/api/analytics/playback-alerts`, { signal: controller.signal, cache: 'no-store' }),
       ]);
+      if (alertsRes.status === 'fulfilled' && alertsRes.value.ok && !controller.signal.aborted) {
+        const alerts = await alertsRes.value.json();
+        setPlaybackAlerts(alerts.items ?? []);
+      }
       if (trendsRes.status !== 'fulfilled' || !trendsRes.value.ok) {
         throw new Error('Trends fetch failed');
       }
@@ -852,6 +868,43 @@ export default function TrendsAnalytics({ inbox, dateRange }: TrendsAnalyticsPro
           </CardContent>
         </Card>
       </div>
+
+      {playbackAlerts.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Phản ánh lỗi phát cần kiểm tra</CardTitle>
+            <CardDescription>Tín hiệu từ bình luận công khai, cần xác minh bằng dữ liệu trình phát.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {playbackAlerts.map((alert) => (
+              <div key={alert.alert_id} className="rounded-lg border p-3 text-sm">
+                <p className="font-medium">{alert.title} · {alert.viewer_count} người phản ánh</p>
+                <p>{alert.status === 'cleared' ? 'Đã kết thúc cửa sổ theo dõi'
+                  : alert.seen_at ? 'Đã xem' : 'Chờ kiểm tra'}</p>
+                {alert.evidence.map((item) => (
+                  <p key={item.message_id} className="text-muted-foreground">
+                    {new Date(item.event_time).toLocaleTimeString('vi-VN')} · {item.excerpt || item.message_id}
+                  </p>
+                ))}
+                {alert.status === 'active' && !alert.seen_at && (
+                  <Button size="sm" variant="outline" onClick={async () => {
+                    setAlertError('');
+                    try {
+                      const response = await apiFetch(`${API_BASE_URL}/api/analytics/playback-alerts/${alert.alert_id}/seen`,
+                        { method: 'POST' });
+                      if (!response.ok) throw new Error();
+                      await fetchTrends();
+                    } catch {
+                      setAlertError('Chưa lưu được trạng thái đã xem.');
+                    }
+                  }}>Đánh dấu đã xem</Button>
+                )}
+              </div>
+            ))}
+            {alertError && <p role="alert">{alertError}</p>}
+          </CardContent>
+        </Card>
+      )}
 
       {/* ABSA Aspect & Playback Breakdown (when public comments analyzed) */}
       {data?.absa_summary && (data.absa_summary.denominator_public_comments
