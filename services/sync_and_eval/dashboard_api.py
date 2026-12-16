@@ -2944,6 +2944,8 @@ async def get_absa_labeled_comments(
     q: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
+    status: Literal["pending", "labeled", "uncertain", "failed"] | None = None,
+    newest_first: bool = False,
     limit: int = Query(default=40, ge=1, le=200),
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -2952,12 +2954,16 @@ async def get_absa_labeled_comments(
         raise HTTPException(403, detail="Operator permission required")
     target_film = film_id.strip().upper() if film_id else None
     needle = f"%{q.strip()}%" if (q and q.strip()) else None
+    sort_order = "created_at DESC, message_id DESC" if newest_first else "updated_at DESC, created_at DESC, message_id DESC"
     async with get_db() as db:
         rows = await (
             await db.execute(
-                """
+                f"""
+                WITH eligible AS (
                 SELECT s.message_id, s.source, s.film_id, COALESCE(f.title, '') AS film_title,
-                       s.content_version, s.analysis_version, s.status, s.routing,
+                       s.content_version, s.analysis_version,
+                       CASE WHEN s.status='pending' AND j.status='failed' THEN 'failed' ELSE s.status END AS status,
+                       s.routing,
                        s.intents_json, s.opinions_json, s.has_film_praise, s.has_overall_praise,
                        s.has_playback_issue, s.confidence, s.latency_ms,
                        s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
@@ -2965,6 +2971,7 @@ async def get_absa_labeled_comments(
                        json_extract(m.metadata_json, '$.public_reply_trace') AS public_reply_trace
                 FROM comment_sentiment_analyses s
                 JOIN messages m ON m.message_id = s.message_id
+                LEFT JOIN absa_jobs j ON j.message_id=s.message_id AND j.content_version=s.content_version
                 LEFT JOIN kb_films f ON upper(f.film_id) = upper(coalesce(s.film_id, ''))
                 WHERE s.source NOT IN ('film_support', 'human_support_reply')
                   AND s.status != 'skipped'
@@ -2974,11 +2981,15 @@ async def get_absa_labeled_comments(
                   AND m.channel != 'film_support'
                   AND (? IS NULL OR julianday(s.created_at) >= julianday(?))
                   AND (? IS NULL OR julianday(s.created_at) <= julianday(?))
-                  AND (? IS NULL OR m.raw_text LIKE ? OR coalesce(f.title, '') LIKE ?)
-                ORDER BY s.updated_at DESC, s.created_at DESC
+                  AND (? IS NULL OR m.raw_text LIKE ? OR coalesce(f.title, '') LIKE ?
+                       OR s.film_id LIKE ? OR s.message_id LIKE ?)
+                )
+                SELECT * FROM eligible WHERE (? IS NULL OR status = ?)
+                ORDER BY {sort_order}
                 LIMIT ?
                 """,
-                (target_film, target_film, start_date, start_date, end_date, end_date, needle, needle, needle, limit),
+                (target_film, target_film, start_date, start_date, end_date, end_date,
+                 needle, needle, needle, needle, needle, status, status, limit),
             )
         ).fetchall()
     items = [

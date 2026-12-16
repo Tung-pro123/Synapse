@@ -51,6 +51,22 @@ class AbsaStatisticsTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await connection.commit()
                 earlier = _dashboard_absa_summary(path, "FILM001", TrendQuery("total", "all", 0, stop, 10))
+                async with db.get_db(path) as connection:
+                    await api.enqueue_absa_job(
+                        connection, message_id="pending", source="film_community", film_id="FILM001",
+                        text="pending", parent_id=None, parent_text="", content_version=1, created_at=when,
+                    )
+                    await connection.execute("UPDATE absa_jobs SET status='failed' WHERE message_id='pending'")
+                    await connection.commit()
+                failed = await api.get_absa_labeled_comments(
+                    q="FILM001", status="failed", newest_first=True, limit=40, user={"role": "operator"}
+                )
+                self.assertEqual([(row["message_id"], row["status"]) for row in failed["items"]],
+                                 [("pending", "failed")])
+                pending = await api.get_absa_labeled_comments(
+                    status="pending", limit=40, user={"role": "operator"}
+                )
+                self.assertEqual(pending["items"], [])
             for summary in (film, dashboard):
                 self.assertEqual(summary["denominator_public_comments"], 2)
                 self.assertEqual(summary["pending_comments"], 1)

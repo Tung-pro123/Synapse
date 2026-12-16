@@ -5,10 +5,11 @@ import {
   MessageSquare,
   ScrollText,
   Sparkles,
+  Tags,
   TrendingUp,
 } from 'lucide-react';
 
-export type NavTab = 'live' | 'trends' | 'conversations' | 'escalate' | 'logs' | 'demo' | 'profile' | 'err404' | 'err500';
+export type NavTab = 'live' | 'trends' | 'comment-labels' | 'conversations' | 'escalate' | 'logs' | 'demo' | 'profile' | 'err404' | 'err500';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -82,6 +83,12 @@ export default function Sidebar({
           <button type="button" onClick={() => onSelectTab('trends')} className={navBtnClass('trends')} title="Xu hướng Phim">
             <span className="flex items-center gap-2.5">
               <TrendingUp size={16} /> {!collapsed && 'Xu hướng Phim'}
+            </span>
+          </button>
+
+          <button type="button" onClick={() => onSelectTab('comment-labels')} className={navBtnClass('comment-labels')} title="Nhãn bình luận" aria-current={activeTab === 'comment-labels' ? 'page' : undefined}>
+            <span className="flex items-center gap-2.5">
+              <Tags size={16} /> {!collapsed && 'Nhãn bình luận'}
             </span>
           </button>
 

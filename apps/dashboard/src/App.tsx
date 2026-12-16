@@ -21,11 +21,13 @@ const EscalationQueue = lazy(() => import('./components/EscalationQueue'));
 const LiveMetrics = lazy(() => import('./components/LiveMetrics'));
 const ProfileSettings = lazy(() => import('./components/ProfileSettings'));
 const TrendsAnalytics = lazy(() => import('./components/TrendsAnalytics'));
+const CommentLabels = lazy(() => import('./components/CommentLabels'));
 const WssIdempotencyLogs = lazy(() => import('./components/WssIdempotencyLogs'));
 
 const TAB_TITLES: Record<NavTab, string> = {
   live: 'Giám sát trực tiếp',
   trends: 'Xu hướng Phim & Cảm xúc',
+  'comment-labels': 'Nhãn bình luận',
   conversations: 'Hội thoại khán giả',
   escalate: 'Hàng đợi hỗ trợ',
   logs: 'Nhật ký luồng & Dữ liệu',
@@ -46,6 +48,7 @@ function getInitialTab(): NavTab {
   const path = window.location.pathname;
   if (path === '/' || path === '/dashboard' || path === '/login' || path === '/register') return 'live';
   if (path === '/trends') return 'trends';
+  if (path === '/comment-labels') return 'comment-labels';
   if (path === '/conversations') return 'conversations';
   if (path === '/escalations') return 'escalate';
   if (path === '/logs') return 'logs';
@@ -430,6 +433,7 @@ function SynapseApp() {
             {activeTab === 'trends' && (
               <TrendsAnalytics inbox={inbox} dateRange={dateRange} />
             )}
+            {activeTab === 'comment-labels' && <CommentLabels />}
             {activeTab === 'conversations' && (
               <ConversationsView inbox={inbox} />
             )}
