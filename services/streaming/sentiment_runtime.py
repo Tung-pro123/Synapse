@@ -338,7 +338,10 @@ def _build_bundle_from_disk(
 
     tok = AutoTokenizer.from_pretrained(tok_dir)
     from_cfg = bool(ckpt.get("from_config_only", False))
-    model = Cls(backbone=ckpt["backbone"], from_config_only=from_cfg).to(dev)
+    version = ckpt.get("architecture_version", 2)
+    if version not in (2, 3):
+        raise ValueError(f"Unsupported ABSA architecture {version}")
+    model = Cls(backbone=ckpt["backbone"], from_config_only=from_cfg, irony_head=version == 3).to(dev)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
 
@@ -362,6 +365,7 @@ def _build_bundle_from_disk(
         "run_id": run_id,
         "router": router,
         "router_meta": router_meta,
+        "irony_head": version == 3,
     }
     if warmup:
         warm_row = [{"id": "warmup:0", "source": "runtime", "text": "Phim hay quá", "parent_text": ""}]
@@ -525,21 +529,37 @@ def activate_prepared_candidate(run_id: str) -> dict[str, Any]:
     return {"reloaded": True, "run_id": run_id, "model_dir": str(model_dir), "router_path": str(router_path)}
 
 
+_SOFT_BREAK = re.compile(r"(?<=\bnha)\s+|(?<=\bnhé)\s+|(?<=\bghê)\s+|(?<=\bđấy)\s+", re.I)
+_CLAUSE_POLARITY_MIN = 0.55  # provisional guard, independent of whole-comment confidence
+
+
 def _select_clause_evidence_with_model(
     text: str,
     active_opinions: list[tuple[str, str, float]],
     bundle: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Attribute each predicted aspect sentiment to its most supportive verbatim clause."""
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Reuse clause predictions for evidence and opposite opinions on the same aspect."""
     if not active_opinions:
-        return []
-    clauses = _split_clauses_with_spans(text)
+        return [], []
+    clauses = []
+    for start, end, snippet in _split_clauses_with_spans(text):
+        # Keep dependent negation in context ("xem hết mà không buồn ngủ").
+        if clauses and text[clauses[-1][1]:start].strip().casefold() == "mà" and re.match(
+            r"(?:không|chẳng|chả|ko)\b", snippet, re.I
+        ):
+            start = clauses.pop()[0]
+        # Chat often omits punctuation after a sentence-final particle.
+        for boundary in _SOFT_BREAK.finditer(text, start, end):
+            if len(text[boundary.end():end].split()) >= 3:
+                clauses.append((start, boundary.start(), text[start:boundary.start()]))
+                start = boundary.end()
+        clauses.append((start, end, text[start:end]))
     if len(clauses) == 1:
         s, e, snip = clauses[0]
         return [
             {"aspect": asp, "sentiment": sent, "confidence": round(conf, 4), "start": s, "end": e, "evidence": snip}
             for asp, sent, conf in active_opinions
-        ]
+        ], []
 
     clause_rows = [
         {"id": f"cl:{i}", "source": "runtime", "text": snip, "parent_text": ""}
@@ -553,7 +573,16 @@ def _select_clause_evidence_with_model(
     )
 
     out: list[dict[str, Any]] = []
+    conflicts = []
     for asp, sent, full_conf in active_opinions:
+        polarities = {
+            polarity
+            for pred in cl_preds
+            for polarity in ("positive", "negative")
+            if pred["aspects"][asp]["probs"].get(polarity, 0) >= _CLAUSE_POLARITY_MIN
+        }
+        if len(polarities) == 2:
+            conflicts.append(asp)
         best_idx = 0
         best_score = -1.0
         lex_kws = _ASPECT_LEXICON.get(asp, ())
@@ -573,7 +602,7 @@ def _select_clause_evidence_with_model(
             "end": e,
             "evidence": snip,
         })
-    return out
+    return out, conflicts
 
 
 def summarize_absa_metrics(
@@ -651,17 +680,23 @@ def _materialize_local_output(
             for asp in ASPECTS
             if local_pred["aspects"][asp]["label"] in POLARITIES
         ]
-        opinions_raw = _select_clause_evidence_with_model(raw_text, active, bundle)
+        opinions_raw, conflicts = _select_clause_evidence_with_model(raw_text, active, bundle)
+        if conflicts:
+            return {
+                "model_version": bundle["model_version"], "status": "uncertain",
+                "intents": [], "opinions": [], "confidence": 0.0,
+                "raw_head": {**raw_head, "clause_conflicts": conflicts},
+            }
         conf_by_span = {(o["aspect"], o["sentiment"], o["start"], o["end"]): o["confidence"] for o in opinions_raw}
         intents_in = list(local_pred.get("intents") or [])
         if "schedule_question" in intents_in and "question" in intents_in:
             intents_in = [i for i in intents_in if i != "question"]
-        if "other" in intents_in and len(set(intents_in)) > 1:
-            intents_in = [i for i in intents_in if i != "other"]
         if opinions_raw and "opinion" not in intents_in:
             intents_in.append("opinion")
         if not opinions_raw and "opinion" in intents_in:
             intents_in = [i for i in intents_in if i != "opinion"]
+        if "other" in intents_in and len(set(intents_in)) > 1:
+            intents_in = [i for i in intents_in if i != "other"]
         if not intents_in:
             intents_in = ["other"]
         canon = canonical({"status": "labeled", "intents": intents_in, "opinions": opinions_raw}, raw_text)
@@ -768,13 +803,16 @@ def analyze_comment_absa(
             **summary,
         }
 
-    raw_a, raw_i, raw_u, _ = collect_raw_logits(
-        bundle["model"], bundle["tokenizer"], [row], batch_size=1, device=bundle["device"]
-    )
+    options = {"include_irony": True} if bundle.get("irony_head") else {}
+    logits = collect_raw_logits(bundle["model"], bundle["tokenizer"], [row], batch_size=1,
+                                device=bundle["device"], **options)
+    raw_a, raw_i, raw_u = logits[:3]
     local_pred = _predictions_from_raw_logits(
         [row], raw_a, raw_i, raw_u, logit_bias=bundle.get("logit_bias"), temperature=bundle.get("temperature", 1.0)
     )[0]
     local_raw_head = _extract_raw_head(local_pred)
+    if options:
+        local_raw_head["irony_probability"] = round(float(logits[4][0].sigmoid()), 6)
 
     router: RouteLLMClassifier | None = bundle.get("router")
     router_meta = bundle.get("router_meta") or {}
@@ -803,6 +841,22 @@ def analyze_comment_absa(
     should_escalate = should_route_to_teacher(
         local_pred, mode=effective_mode, threshold=threshold, router_score=router_score, enabled=bool(use_llm)
     )
+    from .irony_policy import irony_requires_review
+
+    irony_tau = os.getenv("SYNAPSE_ABSA_IRONY_ROUTE_THRESHOLD")
+    try:
+        irony_risk = irony_requires_review(local_raw_head.get("irony_probability"),
+                                          float(irony_tau) if irony_tau else None)
+    except ValueError:
+        irony_risk = False
+    if irony_risk and use_llm and effective_mode != "off":
+        should_escalate = True
+    mat = None
+    if not should_escalate:
+        mat = _materialize_local_output(raw_text, local_pred, bundle)
+        local_raw_head.update(mat["raw_head"])
+        if local_raw_head.get("clause_conflicts") and use_llm and effective_mode != "off":
+            should_escalate = True
     routing_label = "local_visobert"
     if should_escalate:
         routing_label = "escalated_routellm" if effective_mode == "routellm" else "escalated_selective"
@@ -859,7 +913,10 @@ def analyze_comment_absa(
             }
         routing_label = "local_after_llm_fallback"
 
-    mat = _materialize_local_output(raw_text, local_pred, bundle)
+    if mat is None:
+        mat = _materialize_local_output(raw_text, local_pred, bundle)
+    if irony_risk and effective_mode != "off":
+        mat = dict(mat, status="uncertain", intents=[], opinions=[], confidence=0.0)
     summary = summarize_absa_metrics(mat["status"], mat["intents"], mat["opinions"])
     return {
         "schema_version": "absa_v2",
@@ -871,7 +928,7 @@ def analyze_comment_absa(
         "opinions": mat["opinions"],
         "confidence": mat["confidence"],
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "local_prediction": mat["raw_head"],
+        "local_prediction": {**mat["raw_head"], **local_raw_head},
         "teacher_prediction": None,
         "disagreement": False,
         **summary,

@@ -391,10 +391,14 @@ def split_corpus(
     def _partition_bucket(groups: list[list[dict[str, Any]]], bucket_ratios: tuple[float, float, float]) -> dict[str, list[list[dict[str, Any]]]]:
         pinned: dict[str, list[list[dict[str, Any]]]] = {n: [] for n in SPLIT_NAMES}
         unpinned: list[list[dict[str, Any]]] = []
-        if not preserved_id_to_split:
-            return _allocate_bucket_groups(groups, bucket_ratios, rng)
         for grp in groups:
             touched = {preserved_id_to_split[str(r["id"])] for r in grp if str(r["id"]) in preserved_id_to_split}
+            locked = {r["locked_split"] for r in grp if "locked_split" in r}
+            if locked:
+                if len(locked | touched) != 1 or not locked <= set(SPLIT_NAMES):
+                    raise ValueError(f"Conflicting locked partition for {grp[0]['id']}")
+                pinned[next(iter(locked))].append(grp)
+                continue
             if not touched:
                 unpinned.append(grp)
             elif "test" in touched:
@@ -600,7 +604,14 @@ def build_incremental_splits(
                 accepted_records.append(row)
                 upgraded_in_place_ids.append(rid)
             elif new_is_gold and old_is_silver and isinstance(row.get("annotation"), dict):
+                if (row.get("text") != old_row.get("text")
+                        or row.get("content_version") != old_row.get("content_version")):
+                    skipped_duplicate_ids.append(rid)
+                    continue
                 old_row["annotation"] = row["annotation"]
+                for field in ("ironic", "reviewed", "review_votes", "label_updated_at"):
+                    if field in row:
+                        old_row[field] = row[field]
                 old_row["label_origin"] = "human_verified"
                 old_row["quality_tier"] = "gold"
                 old_row["sample_weight"] = 1.0

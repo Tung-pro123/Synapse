@@ -1,9 +1,9 @@
 import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
-import { Database, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Database, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { formatDatasetTable } from '@/lib/formatters';
 import { API_BASE_URL, type TrackStatus, type WSMessage } from '../types';
@@ -169,30 +169,20 @@ export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsPro
     <div className="space-y-4">
       <Card className="border-border shadow-sm">
         <CardHeader className="pb-2 flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
-            <CardTitle className="text-sm font-semibold flex items-center gap-2">
-              <Database size={15} /> Dữ liệu LumaPlay đã nạp từ Ban Tổ Chức
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Các bảng phục vụ tra cứu theo thời điểm và thông tin mạng xã hội ẩn danh
-            </CardDescription>
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-              <ShieldCheck size={14} /> Bảo vệ riêng tư: Tách biệt tài khoản hệ thống
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={handleReloadExcel}
-              disabled={reloadingExcel}
-              className="h-8 text-xs gap-1.5"
-            >
-              <RefreshCw size={13} className={reloadingExcel ? 'animate-spin' : ''} />
-              {reloadingExcel ? 'Đang đồng bộ...' : 'Đồng bộ lại Excel'}
-            </Button>
-          </div>
+          <CardTitle className="text-sm font-semibold flex items-center gap-2">
+            <Database size={15} /> Dữ liệu LumaPlay
+          </CardTitle>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={handleReloadExcel}
+            disabled={reloadingExcel}
+            className="h-8 text-xs gap-1.5"
+          >
+            <RefreshCw size={13} className={reloadingExcel ? 'animate-spin' : ''} />
+            {reloadingExcel ? 'Đang đồng bộ...' : 'Đồng bộ Excel'}
+          </Button>
         </CardHeader>
         {trackStatus?.transport?.mode === 'kafka' && (
           <div className="mx-6 mb-1 px-3 py-2 rounded-lg border border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -218,11 +208,8 @@ export default function WssIdempotencyLogs({ inbox = [] }: WssIdempotencyLogsPro
       <Card className="border-border shadow-sm">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm font-semibold">
-            Kiểm tra tính toàn vẹn dữ liệu (Data Validation)
+            Toàn vẹn dữ liệu
           </CardTitle>
-          <CardDescription className="text-xs">
-            Tự động rà soát dữ liệu thiếu, trùng lặp, khoảng hiệu lực và liên kết Phim - Tập - Lịch
-          </CardDescription>
         </CardHeader>
         <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
           {validationChecks.map((chk) => (

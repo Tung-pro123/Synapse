@@ -34,6 +34,8 @@
     <label><input type="checkbox" name="intent" value="schedule_question">Hỏi lịch chiếu</label>
     <label><input type="checkbox" name="intent" value="other">Khác</label>
     <label><input type="checkbox" id="uncertain">Chưa đủ căn cứ để gán nhãn</label>
+    <label>Mỉa mai <select id="ironic"><option value="">Chưa đủ ngữ cảnh</option><option value="true">Có</option><option value="false">Không</option></select></label>
+    <label>Lý do <input id="reviewReason" type="text"></label>
   </fieldset>
   <fieldset><legend>Ý kiến và bằng chứng</legend>
     <select id="aspect" aria-label="Khía cạnh">
@@ -74,6 +76,9 @@
     el('context').textContent = item.parent_text ? 'Bình luận cha · ' + item.parent_text : '';
     el('text').value = item.text;
     el('uncertain').checked = old?.status === 'uncertain';
+    const review = saved.get(item.id);
+    el('ironic').value = review?.ironic == null ? '' : String(review.ironic);
+    el('reviewReason').value = review?.reason || '';
     intents.forEach(x => x.checked = old?.intents.includes(x.value) || false);
     spans = [...(old?.opinions || [])]; drawSpans(); dirty = false;
     el('prev').disabled = index === 0;
@@ -90,6 +95,7 @@
   };
   intents.forEach(x => x.onchange = () => { dirty = true });
   el('uncertain').onchange = () => { dirty = true };
+  el('ironic').onchange = el('reviewReason').oninput = () => { dirty = true };
   el('draftFile').onchange = async event => {
     if (!event.target.files.length) return;
     try {
@@ -140,7 +146,10 @@
       || (selected.includes('other') && selected.length > 1) || (selected.includes('question') && selected.includes('schedule_question'))))
       return note('Kiểm tra lại ý định và bằng chứng. Dùng “Khác” riêng. Với lịch chiếu, chọn ô hỏi lịch.');
     const item = rows[index];
-    saved.set(item.id, {id:item.id, item, reviewer, assisted:exposed.has(item.id), annotation:{status:uncertain?'uncertain':'labeled', intents:selected, opinions:[...spans]}});
+    const ironic = el('ironic').value;
+    saved.set(item.id, {id:item.id, item, reviewer, assisted:exposed.has(item.id),
+      ironic:ironic === '' ? null : ironic === 'true', reason:el('reviewReason').value.trim(),
+      annotation:{status:uncertain?'uncertain':'labeled', intents:selected, opinions:[...spans]}});
     el('reviewer').disabled = true;
     if (index + 1 < rows.length) index++;
     note('Đã ghi trong phiên này. Tải bản duyệt để giữ khi đóng trang.'); draw();

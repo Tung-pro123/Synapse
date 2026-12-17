@@ -164,16 +164,16 @@ const EXPERIENCE_TABS: {
 
 const VIEWER_FAQ = [
   {
-    q: 'Tôi có thể xem thử phim và đọc bình luận cộng đồng miễn phí không?',
-    a: 'Bạn chỉ cần tạo tài khoản trong vài giây là có thể duyệt toàn bộ thư viện phim, theo dõi lịch chiếu và tham gia bình luận dưới từng tác phẩm.',
+    q: 'Tôi có thể xem phim và bình luận miễn phí không?',
+    a: 'Tạo tài khoản là có thể duyệt kho phim, xem lịch chiếu và tham gia bình luận.',
   },
   {
-    q: 'Làm sao để tránh vô tình đọc phải bình luận tiết lộ cái kết?',
-    a: 'Các bình luận bàn sâu về tình tiết cuối hoặc chưa xem hết tập mới đều có cảnh báo che nội dung rõ ràng để bạn chủ động chọn mở.',
+    q: 'Làm sao để tránh đọc nhầm bình luận lộ kết phim?',
+    a: 'Các bình luận có tình tiết quan trọng đều được che sẵn, bạn chủ động bấm mở khi muốn xem.',
   },
   {
-    q: 'Nếu đang xem bị giật hình hoặc sai phụ đề thì báo ở đâu?',
-    a: 'Bạn có thể gửi góp ý trực tiếp ngay bên dưới trang phim hoặc nhắn trong khung hỗ trợ nhanh để đội ngũ kỹ thuật kiểm tra ngay.',
+    q: 'Gặp lỗi phát hoặc phụ đề thì báo ở đâu?',
+    a: 'Bấm biểu tượng Hỗ trợ ở góc dưới màn hình phim để nhắn trực tiếp cho CSKH.',
   },
 ];
 
@@ -423,9 +423,6 @@ export default function LandingPage({ onNavigateAuth }: LandingPageProps) {
                 <h2 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-950">
                   Mỗi tối một thể loại, sẵn sàng cho mọi tâm trạng.
                 </h2>
-                <p className="text-base text-slate-600">
-                  Từ phim tâm lý lắng đọng, hành động nhịp nhanh đến hoạt hình cuối tuần — chọn ngay tác phẩm phù hợp với buổi tối của bạn.
-                </p>
               </div>
 
               <Button
@@ -690,9 +687,6 @@ export default function LandingPage({ onNavigateAuth }: LandingPageProps) {
                 <h2 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
                   Chọn một bộ phim hay và thư giãn ngay bây giờ.
                 </h2>
-                <p className="text-base text-slate-300">
-                  Đăng nhập bằng tài khoản của bạn hoặc tạo tài khoản mới chỉ trong vài giây để bắt đầu khám phá kho phim SynapseCinema.
-                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -724,9 +718,6 @@ export default function LandingPage({ onNavigateAuth }: LandingPageProps) {
           <div className="flex items-center gap-2 font-display font-bold text-slate-800">
             <Clapperboard size={15} className="text-[#D97706]" />
             <span>SynapseCinema</span>
-            <span className="font-sans font-normal text-slate-400">
-              · Rạp phim trực tuyến &amp; Cộng đồng điện ảnh
-            </span>
           </div>
           <div className="flex items-center gap-6 font-medium">
             <a href="#tuyen-tap" className="hover:text-slate-900">

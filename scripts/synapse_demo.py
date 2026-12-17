@@ -13,7 +13,7 @@ import subprocess
 from uuid import uuid4
 
 
-def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = False, playback_alerts: bool = False) -> None:
+def configure_demo(directory: Path, *, use_model: bool, absa_reply: bool = True, playback_alerts: bool = False) -> None:
     model_directory = Path("tmp/sentiment-models/visobert-absa-v2").resolve()
     os.environ.update(
         SYNAPSE_ISOLATED_DEMO="1",
@@ -207,7 +207,12 @@ def main() -> None:
     mode.add_argument("--prepare-only", action="store_true")
     mode.add_argument("--smoke", action="store_true")
     parser.add_argument("--mode", choices=("fixture", "visobert"), default="fixture")
-    parser.add_argument("--absa-reply", action="store_true", help="Use background ABSA to route public replies")
+    reply_mode = parser.add_mutually_exclusive_group()
+    reply_mode.add_argument("--absa-reply", dest="absa_reply", action="store_true",
+                            help="Use background ABSA to route public replies (default)")
+    reply_mode.add_argument("--sync-reply", dest="absa_reply", action="store_false",
+                            help="Use the legacy synchronous public reply flow")
+    parser.set_defaults(absa_reply=True)
     parser.add_argument("--playback-alerts", action="store_true", help="Show clustered playback reports to operators")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.run_id):

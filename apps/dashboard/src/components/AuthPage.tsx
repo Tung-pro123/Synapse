@@ -142,10 +142,6 @@ export default function AuthPage({
               Thưởng thức phim hay và trò chuyện cùng những người cùng gu.
             </h2>
 
-            <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
-              Từ phim tâm lý sâu lắng, hành động kịch tính đến hoạt hình cuối tuần — theo dõi lịch tập mới và chia sẻ cảm nhận thật thoải mái.
-            </p>
-
             <div className="mt-5 grid grid-cols-3 gap-2.5 border-t border-white/10 pt-4 text-xs">
               <div className="rounded-xl bg-[#141B2D] px-3 py-2.5 border border-white/10">
                 <div className="flex items-center gap-1.5 font-bold text-[#FBBF24]">
@@ -239,15 +235,10 @@ export default function AuthPage({
             </div>
 
             <div key={mode} className="syn-pop-in space-y-5">
-              <div className="space-y-1.5">
+              <div className="space-y-1">
                 <h1 className="font-display text-2xl sm:text-[26px] font-extrabold tracking-tight text-slate-950">
-                  {mode === 'login' ? 'Chào mừng trở lại rạp phim' : 'Tạo tài khoản xem phim'}
+                  {mode === 'login' ? 'Đăng nhập' : 'Tạo tài khoản'}
                 </h1>
-                <p className="text-sm leading-relaxed text-slate-500">
-                  {mode === 'login'
-                    ? 'Đăng nhập bằng email hoặc tên tài khoản để tiếp tục xem phim và bình luận cùng mọi người.'
-                    : 'Đăng ký miễn phí trong 30 giây để lưu danh sách phim và theo dõi các tập sắp chiếu.'}
-                </p>
               </div>
 
               {error && (
@@ -411,7 +402,7 @@ export default function AuthPage({
                     'Đang vào rạp...'
                   ) : (
                     <span className="inline-flex items-center gap-2">
-                      {mode === 'login' ? 'Đăng nhập để xem phim' : 'Tạo tài khoản miễn phí'}
+                      {mode === 'login' ? 'Đăng nhập' : 'Tạo tài khoản'}
                       <ArrowRight size={16} className="text-[#F59E0B]" />
                     </span>
                   )}
@@ -423,7 +414,7 @@ export default function AuthPage({
 
         <div className="pt-4 flex items-center justify-center gap-2 text-xs text-slate-400">
           <ShieldCheck size={14} className="text-slate-400" />
-          <span>SynapseCinema · Xem phim tuyển chọn &amp; Cộng đồng điện ảnh</span>
+          <span>SynapseCinema</span>
         </div>
       </main>
 
@@ -438,9 +429,9 @@ export default function AuthPage({
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-slate-950 flex items-center gap-2">
                 {infoModal === 'forgot' && <KeyRound size={18} className="text-[#D97706]" />}
-                {infoModal === 'terms' && 'Điều khoản sử dụng SynapseCinema'}
-                {infoModal === 'privacy' && 'Chính sách bảo mật & Quyền riêng tư'}
-                {infoModal === 'forgot' && 'Khôi phục mật khẩu tài khoản'}
+                {infoModal === 'terms' && 'Điều khoản sử dụng'}
+                {infoModal === 'privacy' && 'Chính sách bảo mật'}
+                {infoModal === 'forgot' && 'Quên mật khẩu'}
               </h3>
               <button
                 type="button"
@@ -454,24 +445,21 @@ export default function AuthPage({
 
             {infoModal === 'terms' && (
               <div className="space-y-2.5 text-sm leading-relaxed text-slate-600">
-                <p>1. Bình luận công khai dưới các tác phẩm cần tôn trọng người xem khác; vui lòng tích chọn cảnh báo <strong>Spoiler</strong> khi bàn luận về đoạn kết hoặc tình tiết bất ngờ.</p>
-                <p>2. Không đăng nội dung spam, liên kết lừa đảo hoặc thông tin nhạy cảm cá nhân lên khung chat công khai.</p>
-                <p>3. Mọi thắc mắc giao dịch hoặc khiếu nại gói xem được xử lý riêng tư qua kênh <strong>Chat riêng với hỗ trợ</strong>.</p>
+                <p>1. Tôn trọng người xem khác và gắn cảnh báo <strong>Spoiler</strong> khi bàn về tình tiết quan trọng.</p>
+                <p>2. Không đăng spam, liên kết lừa đảo hoặc thông tin cá nhân lên bình luận.</p>
               </div>
             )}
 
             {infoModal === 'privacy' && (
               <div className="space-y-2.5 text-sm leading-relaxed text-slate-600">
-                <p>1. Mật khẩu được băm an toàn bằng PBKDF2-HMAC-SHA256 kèm salt ngẫu nhiên; phiên đăng nhập giới hạn thời gian và có thể thu hồi từ trang Tài khoản.</p>
-                <p>2. Dữ liệu chat hỗ trợ riêng tư hoàn toàn tách biệt khỏi luồng bình luận công khai và không chia sẻ sang người dùng khác.</p>
-                <p>3. Danh sách phim yêu thích và tiến độ đang xem chỉ phục vụ đồng bộ trải nghiệm cá nhân của chính bạn.</p>
+                <p>1. Thông tin tài khoản và mật khẩu được mã hóa và bảo vệ an toàn.</p>
+                <p>2. Danh sách phim đã lưu và lịch sử xem chỉ dùng cho tài khoản của bạn.</p>
               </div>
             )}
 
             {infoModal === 'forgot' && (
               <div className="space-y-2.5 text-sm leading-relaxed text-slate-600">
-                <p>Tại môi trường local, tài khoản được lưu trong SQLite và chưa kích hoạt gửi email OTP đặt lại mật khẩu tự động.</p>
-                <p>Nếu bạn quên mật khẩu cũ, bạn có thể đổi sang <strong>Tạo tài khoản</strong> mới trong 30 giây, hoặc nhờ Quản trị viên đặt lại quyền truy cập; sau khi đăng nhập bạn cũng có thể tự đổi mật khẩu ngay trong mục <strong>Tài khoản</strong>.</p>
+                <p>Liên hệ quản trị viên để đặt lại mật khẩu, hoặc tạo tài khoản mới. Sau khi đăng nhập, bạn có thể đổi mật khẩu trong mục <strong>Tài khoản</strong>.</p>
               </div>
             )}
 

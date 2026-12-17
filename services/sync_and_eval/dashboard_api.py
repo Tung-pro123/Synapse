@@ -38,6 +38,7 @@ from services.ai_engine.trends import (
     dashboard_comment_sentiment, ranking_intent, read_track_comments, resolve_trend_source,
 )
 from services.streaming.real_comments import export_active_learning_from_db
+from services.streaming.irony_policy import sampled as sample_absa_audit
 from services.streaming.sentiment_pilot import canonical as canonical_absa
 from services.streaming.sentiment_runtime import (
     aggregate_absa_rows,
@@ -89,7 +90,7 @@ def _absa_shadow_allows(film_id: str | None) -> bool:
 
 
 def _community_worker_replies(film_id: str) -> bool:
-    return os.getenv("SYNAPSE_COMMUNITY_ABSA_REPLY") == "1" and _absa_shadow_allows(film_id)
+    return os.getenv("SYNAPSE_COMMUNITY_ABSA_REPLY", "1") == "1" and _absa_shadow_allows(film_id)
 
 
 async def upsert_comment_sentiment_analysis(
@@ -413,6 +414,16 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
         )
         public_result = await analyze_queued_public_reply(target, job_row, res)
         done_iso = utc_now_iso()
+        local_snapshot = res.get("local_prediction")
+        try:
+            audit_rate = float(os.getenv("SYNAPSE_ABSA_AUDIT_RATE", "0"))
+            audit_selected = sample_absa_audit(job_row["source"], job_row["message_id"],
+                                               int(job_row["content_version"]), rate=audit_rate)
+        except ValueError:
+            audit_selected = False
+        if audit_selected:
+            local_snapshot = dict(local_snapshot or {}, random_audit=True, audit_probability=audit_rate,
+                                  audit_revision=int(job_row["content_version"]))
         async with get_db(target) as db:
             await upsert_comment_sentiment_analysis(
                 db,
@@ -436,7 +447,7 @@ async def process_next_absa_job(db_path: Path | None = None, *, ignore_available
                 updated_at=done_iso,
                 initial_routing=str(res["routing"]),
                 router_score=res.get("router_score"),
-                local_pred=res.get("local_prediction"),
+                local_pred=local_snapshot,
                 teacher_pred=res.get("teacher_prediction"),
                 disagreement=bool(res.get("disagreement")),
             )
@@ -2885,6 +2896,7 @@ async def get_absa_review_queue(
               s.human_verified = 1 OR s.status = 'uncertain'
               OR s.routing IN ('escalated_selective', 'escalated_routellm', 'local_after_llm_fallback')
               OR s.confidence < 0.72
+              OR json_extract(s.local_pred_json, '$.random_audit') = 1
           )
           AND (? IS NULL OR julianday(s.created_at) >= julianday(?))
           AND (? IS NULL OR julianday(s.created_at) <= julianday(?))
@@ -2900,6 +2912,7 @@ async def get_absa_review_queue(
                        s.status, s.routing, s.intents_json, s.opinions_json, s.confidence,
                        s.human_verified, s.reviewed_by, s.reviewed_at, s.parent_text,
                        s.created_at, s.updated_at, m.raw_text AS text,
+                       json_extract(s.local_pred_json, '$.random_audit') AS random_audit,
                        json_extract(m.metadata_json, '$.public_reply_trace') AS public_reply_trace
                 {matching}
                 ORDER BY s.human_verified ASC, (s.status != 'uncertain') ASC,
@@ -2929,6 +2942,7 @@ async def get_absa_review_queue(
             "opinions": json.loads(r["opinions_json"] or "[]"),
             "confidence": float(r["confidence"] or 0.0),
             "human_verified": bool(r["human_verified"]),
+            "random_audit": bool(r["random_audit"]),
             "reviewed_by": r["reviewed_by"],
             "reviewed_at": r["reviewed_at"],
             "updated_at": r["updated_at"],

@@ -221,6 +221,7 @@ class SentimentEndToEndTests(unittest.TestCase):
                 "SYNAPSE_ABSA_ENABLED": "0",
                 "SYNAPSE_ABSA_TEACHER_ENABLED": "1",
                 "OLLAMA_BASE_URL": "http://127.0.0.1:19999",
+                "SYNAPSE_COMMUNITY_ABSA_REPLY": "0",
             },
         ):
             with TestClient(dashboard_api.app) as client:
@@ -362,6 +363,27 @@ class SentimentEndToEndTests(unittest.TestCase):
         and Path("tmp/sentiment-models/visobert-absa-v2/best_model.pt").is_file(),
         "Requires local torch/transformers and trained ViSoBERT v2 checkpoint",
     )
+    def test_runtime_conflicting_clauses_do_not_count_as_praise(self) -> None:
+        text = "Phim này tôi xem hay nha có thể ngủ hết phim"
+        with patch.dict(os.environ, {"SYNAPSE_ABSA_ENABLED": "1", "SYNAPSE_ABSA_DEVICE": "cpu"}), patch(
+            "services.streaming.sentiment_runtime.query_teacher_llm", return_value={"valid": False}
+        ) as teacher:
+            for comment in (text, text.replace("nha ", "nha, ")):
+                result = analyze_comment_absa(comment, allow_llm=False)
+                self.assertEqual(result["status"], "uncertain")
+                self.assertFalse(result["has_film_praise"])
+                self.assertEqual(result["opinions"], [])
+            praise = analyze_comment_absa("Phim này hay nha, tôi xem hết mà không buồn ngủ", allow_llm=False)
+            self.assertTrue(praise["has_film_praise"])
+            mixed = analyze_comment_absa("Phim hay nhưng app cứ đứng hình", allow_llm=False)
+            self.assertTrue(mixed["has_film_praise"])
+            self.assertTrue(mixed["has_playback_issue"])
+            analyze_comment_absa(text, allow_llm=True, routing_mode="off")
+            teacher.assert_not_called()
+            fallback = analyze_comment_absa(text, allow_llm=True, routing_mode="selective")
+            teacher.assert_called_once()
+            self.assertEqual(fallback["status"], "uncertain")
+
     def test_runtime_uses_trained_visobert_v2_with_verbatim_clause_evidence(self) -> None:
         with patch.dict(
             os.environ,

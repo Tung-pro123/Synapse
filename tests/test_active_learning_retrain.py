@@ -413,13 +413,14 @@ class ActiveLearningRetrainTests(unittest.TestCase):
 
                 # Viewer edits comment -> content_version 1 -> 2 resets snapshot & human_verified
                 text_v2 = "Diễn xuất tập sau rất hay"
-                patch_res = client.patch(
-                    f"/api/films/FILM002/comments/{msg_id}",
-                    headers=viewer_h,
-                    json={"text": text_v2},
-                )
-                self.assertEqual(patch_res.status_code, 200, patch_res.text)
-                client.post("/api/analytics/absa/flush", headers=op_h)
+                with patch.dict(os.environ, {"SYNAPSE_ABSA_AUDIT_RATE": "1"}):
+                    patch_res = client.patch(
+                        f"/api/films/FILM002/comments/{msg_id}",
+                        headers=viewer_h,
+                        json={"text": text_v2},
+                    )
+                    self.assertEqual(patch_res.status_code, 200, patch_res.text)
+                    client.post("/api/analytics/absa/flush", headers=op_h)
 
                 conn = sqlite3.connect(str(self.dash_db))
                 conn.row_factory = sqlite3.Row
@@ -430,6 +431,14 @@ class ActiveLearningRetrainTests(unittest.TestCase):
                 self.assertEqual(row3["initial_routing"], "local_visobert")
                 self.assertIsNone(row3["teacher_pred_json"])
                 self.assertAlmostEqual(json.loads(row3["local_pred_json"])["min_film_aspect_confidence"], 0.95, places=2)
+                path = "/api/analytics/absa/review-queue"
+                self.assertEqual(client.get(path, headers=viewer_h).status_code, 403)
+                with patch.dict(os.environ, {"SYNAPSE_ABSA_AUDIT_RATE": "1"}):
+                    queue = client.get(path, headers=op_h).json()["items"]
+                matches = [item for item in queue if item["message_id"] == msg_id]
+                self.assertEqual(len(matches), 1)
+                self.assertEqual(matches[0]["content_version"], 2)
+                self.assertTrue(matches[0]["random_audit"])
 
     def test_tiered_export_excludes_removed_and_assigns_gold_silver_weights(self) -> None:
         _seed_db_absa_rows(self.dash_db, n_gold=1, n_silver=1, prefix="T2")

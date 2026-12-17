@@ -399,10 +399,7 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
       <div className="w-full lg:w-[22rem] border-b lg:border-b-0 lg:border-r border-border flex flex-col bg-card shrink-0">
         <div className="p-3.5 space-y-2.5 border-b border-border">
           <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-semibold tracking-tight">Hội thoại ({threads.length})</h2>
-              <p className="text-[11px] text-muted-foreground">Tự động gom &amp; cập nhật theo mã hội thoại</p>
-            </div>
+            <h2 className="text-base font-semibold tracking-tight">Hội thoại ({threads.length})</h2>
             <Button
               type="button"
               size="icon-sm"
@@ -853,8 +850,8 @@ export default function ConversationsView({ inbox }: ConversationsViewProps) {
                 }}
                 placeholder={
                   sendMode === 'viewer'
-                    ? 'Nhập câu hỏi nối tiếp (vd: Thế tập đó chiếu kênh nào?)...'
-                    : 'Nhập phản hồi thủ công gửi cho khán giả...'
+                    ? 'Nhập tin nhắn...'
+                    : 'Nhập phản hồi...'
                 }
                 className="flex-1 h-9 text-sm"
               />

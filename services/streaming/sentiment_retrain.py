@@ -568,6 +568,7 @@ def run_retrain_pipeline(
     lr: float = 3e-5,
     gpu_yield_ms: int = 15,
     init_from_prev: bool = False,
+    irony_loss_weight: float = 0.0,
     out_version: str | None = None,
     reload_url: str | None = None,
     promote: bool = False,
@@ -582,6 +583,8 @@ def run_retrain_pipeline(
     reload_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute full offline batch Active Learning retrain cycle with lock, threshold, gate & hot-reload."""
+    if irony_loss_weight and promote:
+        raise ValueError("V3 irony candidates require independent evaluation before promotion")
     started_at = _utc_now_iso()
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_id = resume_run or out_version or f"v3_{ts_tag}_{uuid4().hex[:10]}"
@@ -697,6 +700,7 @@ def run_retrain_pipeline(
                     gpu_yield_ms=gpu_yield_ms,
                     cpu_threads=cpu_budget,
                     init_checkpoint=(active_prev_dir / "best_model.pt") if init_from_prev else None,
+                    **({"irony_loss_weight": irony_loss_weight} if irony_loss_weight else {}),
                     seed=seed,
                 )
             else:
@@ -713,6 +717,7 @@ def run_retrain_pipeline(
                     cpu_threads=cpu_budget,
                     vram_guard=True,
                     init_checkpoint=(active_prev_dir / "best_model.pt") if init_from_prev else None,
+                    irony_loss_weight=irony_loss_weight,
                     seed=seed,
                 )
 
@@ -878,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--promote", action="store_true")
     parser.add_argument("--resume-run", default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--irony-loss-weight", type=float, default=0.0)
     args = parser.parse_args(argv)
 
     result = run_retrain_pipeline(
@@ -900,6 +906,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         gpu_yield_ms=args.gpu_yield_ms,
         init_from_prev=args.init_from_prev,
+        irony_loss_weight=args.irony_loss_weight,
         out_version=args.out_version,
         reload_url=args.reload_url,
         promote=args.promote,

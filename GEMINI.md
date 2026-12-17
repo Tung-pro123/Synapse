@@ -44,6 +44,11 @@ Synapse is a **Time-Aware & Context-Aware Grounded RAG** platform for **LumaPlay
    - Maintain `docs/api-contract-track-2.md` response schema (`action`, `intent` with `"clarification"` on clarify, `sentiment`, `confidence`, `reply_text`, `rag_sources`, `guardrail_passed`, `escalation_reason`).
 4. **Repo Hygiene & Secrets:**
    - Never commit `.env`, API keys, `tmp/`, SQLite runtime files, or intermediate `docs/diagrams/*.json` artifacts.
+5. **UI Copywriting & Minimalism (Bắt buộc trên mọi trang giao diện):**
+   - Hạn chế tối đa chú thích, giải thích chi tiết bừa bãi hoặc văn phong tài liệu kỹ thuật trên giao diện — chỉ giữ đúng trọng tâm, ngắn gọn, tự nhiên như sản phẩm thật.
+   - Không giải thích những điều hiển nhiên người dùng đã tự hiểu (ví dụ: không viết `"Hỗ trợ & Giải đáp riêng"`, `"Riêng tư theo tài khoản"`, `"Mọi trao đổi trong khung này được giữ riêng tư với đội ngũ CSKH..."`, hay ghi chú cơ chế hệ thống/AI/database lên mặt giao diện khán giả).
+   - Tiêu đề ngắn (1–4 từ), bỏ các câu phụ đề thừa dưới heading/card nếu giao diện đã tự rõ nghĩa, placeholder súc tích (ví dụ `"Nhập tin nhắn..."`, `"Viết bình luận..."`).
+   - Không dùng màu gradient trên giao diện người xem (giữ bảng màu phẳng sắc nét).
 
 ---
 

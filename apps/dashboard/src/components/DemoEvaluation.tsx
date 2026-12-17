@@ -3,7 +3,7 @@ import { Fragment, useEffect, useState, type FormEvent } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Clock, Play, Plus, Send, Sparkles, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -304,11 +304,8 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
         <Card className="lg:col-span-7 border-border shadow-sm">
           <CardHeader>
             <CardTitle className="text-base font-semibold flex items-center gap-2">
-              <Sparkles size={16} /> Kiểm thử tra cứu theo thời điểm &amp; 3 kịch bản BTC
+              <Sparkles size={16} /> Kiểm thử theo mốc thời gian
             </CardTitle>
-            <CardDescription className="text-xs">
-              Truy vấn trực tiếp trên kho tri thức và lịch phát sóng LumaPlay còn hiệu lực tại thời điểm hỏi
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="p-3.5 rounded-lg bg-muted/40 border border-border space-y-2">
@@ -355,7 +352,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
                 <Input
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
-                  placeholder="Nhập câu hỏi kiểm thử (vd: Gói CINE giá bao nhiêu?)..."
+                  placeholder="Nhập câu hỏi..."
                   className="h-9 text-sm"
                 />
                 <Button type="submit" size="sm" className="h-9 px-4" disabled={loading}>
@@ -380,8 +377,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
 
         <Card className="lg:col-span-5 border-border shadow-sm">
           <CardHeader>
-            <CardTitle className="text-base font-semibold">Kết quả đầu ra gần nhất</CardTitle>
-            <CardDescription className="text-xs">Câu trả lời • Mã nguồn • Độ tin cậy • Hành động</CardDescription>
+            <CardTitle className="text-base font-semibold">Kết quả gần nhất</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
             {lastResult ? (
@@ -436,14 +432,7 @@ export default function DemoEvaluation({ onOpenConversations }: DemoEvaluationPr
       {/* Module 03: Automated Test Suite Runner & RAG Evaluation */}
       <Card className="border-border shadow-sm">
         <CardHeader className="pb-3 flex flex-wrap flex-row items-center justify-between gap-3">
-          <div>
-            <CardTitle className="text-base font-semibold">
-              Kiểm thử Tự động &amp; Đánh giá Mô hình (Automated Test Runner)
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Chọn tập test độc lập &amp; cấu hình mô hình • Mentor có thể sửa input / kỳ vọng và chạy lại ngay
-            </CardDescription>
-          </div>
+          <CardTitle className="text-base font-semibold">Kiểm thử tự động</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Chọn tập test"

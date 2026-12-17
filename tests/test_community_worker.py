@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -38,7 +39,7 @@ class CommunityWorkerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "worker.sqlite3"
             settings = {
-                "SYNAPSE_COMMUNITY_ABSA_REPLY": "1", "SYNAPSE_ABSA_ENABLED": "0",
+                "SYNAPSE_ABSA_ENABLED": "0",
                 "SYNAPSE_ABSA_TEACHER_ENABLED": "0", "SYNAPSE_ISOLATED_DEMO": "1", "SYNAPSE_TRACK_DB": "",
             }
             with (
@@ -47,9 +48,13 @@ class CommunityWorkerTests(unittest.TestCase):
                 patch.object(api, "_ensure_official_kb_loaded", load_catalog),
                 patch.object(api, "analyze_comment_absa", held_analysis),
                 patch.object(api, "_get_fallback_engine", initialize_engine),
+                patch.object(api, "run_demo_query", side_effect=AssertionError("Public POST waited for the response engine")) as sync_query,
                 TestClient(api.app) as client,
             ):
+                os.environ.pop("SYNAPSE_COMMUNITY_ABSA_REPLY", None)
+                os.environ.pop("SYNAPSE_ABSA_SHADOW_FILMS", None)
                 viewer = {"Authorization": "Bearer " + register_viewer(client)["token"]}
+                other_viewer = {"Authorization": "Bearer " + register_viewer(client)["token"]}
                 sign_in_operator(client)
                 endpoint = "/api/films/FILM001/comments"
                 text = "Tập 1 phim Frost & Glow chiếu lúc mấy giờ?"
@@ -57,10 +62,13 @@ class CommunityWorkerTests(unittest.TestCase):
                     result = client.post(endpoint, headers=viewer, json={
                         "text": text, "request_id": str(uuid4()),
                     }).raise_for_status().json()
+                    sync_query.assert_not_called()
                     self.assertTrue(started.wait(5))
                     self.assertEqual(result["public_ai_status"], "pending")
-                    pending = client.get(endpoint, headers=viewer).raise_for_status().json()[0]
-                    self.assertEqual((pending["text"], pending["reply"]), (text, None))
+                    pending = client.get(endpoint, headers=other_viewer).raise_for_status().json()[0]
+                    self.assertEqual((pending["id"], pending["text"], pending["reply"]), (result["id"], text, None))
+                    pending_labels = client.get("/api/analytics/absa/comments?status=pending").raise_for_status().json()
+                    self.assertEqual([row["message_id"] for row in pending_labels["items"]], [result["id"]])
                 finally:
                     release.set()
                 client.post("/api/analytics/absa/flush").raise_for_status()

@@ -2,7 +2,7 @@ import { apiFetch } from '../lib/api';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { formatAction, formatPlatformName, formatTopic } from '@/lib/formatters';
@@ -259,12 +259,7 @@ export default function AudienceStream({
   return (
     <Card className="border-border shadow-sm">
       <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-3 pb-3">
-        <div>
-          <CardTitle className="text-base font-semibold">Luồng tương tác khán giả</CardTitle>
-          <CardDescription className="text-xs">
-            Cập nhật trực tiếp kèm nguồn trích dẫn và độ tin cậy
-          </CardDescription>
-        </div>
+        <CardTitle className="text-base font-semibold">Luồng tương tác</CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex rounded-md border border-border bg-muted/40 p-0.5">
             {(

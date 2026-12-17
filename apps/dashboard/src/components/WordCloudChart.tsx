@@ -192,12 +192,12 @@ export default function WordCloudChart({ dateRange, inbox }: WordCloudChartProps
   return (
     <Card className="border-border shadow-sm">
       <CardHeader className="pb-3">
-        <CardTitle className="text-base font-semibold">Từ khán giả gửi nhiều nhất</CardTitle>
-        <CardDescription className="text-xs">
-          {data
-            ? `${messageCount.toLocaleString('vi-VN')} tin nhắn trong khoảng đang chọn · chữ lớn là từ xuất hiện nhiều hơn`
-            : 'Đang đếm từ trong tin nhắn đã nhận'}
-        </CardDescription>
+        <CardTitle className="text-base font-semibold">Từ khóa nổi bật</CardTitle>
+        {data && (
+          <CardDescription className="text-xs">
+            {messageCount.toLocaleString('vi-VN')} tin nhắn
+          </CardDescription>
+        )}
       </CardHeader>
       <CardContent>
         <div ref={hostRef} className="relative h-[440px] overflow-hidden rounded-xl bg-white">

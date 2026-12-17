@@ -1010,7 +1010,8 @@ def _load_visobert_checkpoint(model_dir: Path, device: str | None = None):
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(model_dir / "best_model.pt", map_location=dev, weights_only=True)
     tok = AutoTokenizer.from_pretrained(model_dir / "tokenizer")
-    model = Cls(backbone=ckpt["backbone"], from_config_only=False).to(dev)
+    model = Cls(backbone=ckpt["backbone"], from_config_only=ckpt.get("from_config_only", False),
+                irony_head=ckpt.get("architecture_version", 2) == 3).to(dev)
     model.load_state_dict(ckpt["model_state_dict"])
     return model, tok, ckpt, dev
 

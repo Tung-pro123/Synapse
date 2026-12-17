@@ -17,7 +17,7 @@ import {
 import { toast } from 'sonner';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
@@ -273,24 +273,16 @@ export default function ProfileSettings({
         <CardTitle className="flex items-center gap-2 text-base">
           <Lock size={18} /> {title}
         </CardTitle>
-        <CardDescription>
-          Đăng nhập hoặc tạo tài khoản chuẩn OWASP để chỉnh sửa và lưu thông tin này lên server.
-        </CardDescription>
       </CardHeader>
       <CardContent>
-        <Button onClick={onOpenAuth}>Đăng nhập / Đăng ký ngay</Button>
+        <Button onClick={onOpenAuth}>Đăng nhập</Button>
       </CardContent>
     </Card>
   );
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 py-2">
-      <div>
-        <h2 className="text-xl font-semibold tracking-tight">Cài đặt</h2>
-        <p className="text-sm text-muted-foreground">
-          Quản lý hồ sơ cá nhân, bảo mật tài khoản, giao diện và khóa AI.
-        </p>
-      </div>
+      <h2 className="text-xl font-semibold tracking-tight">Cài đặt</h2>
 
       <div className="flex flex-col md:flex-row gap-8 items-start">
         <nav className="w-full md:w-52 shrink-0 space-y-1">
@@ -318,56 +310,39 @@ export default function ProfileSettings({
               <Card className="border-border shadow-sm">
                 <CardHeader className="border-b border-border pb-4">
                   <CardTitle className="text-base">Hồ sơ</CardTitle>
-                  <CardDescription>Thông tin hiển thị của bạn trên bảng điều khiển.</CardDescription>
                 </CardHeader>
 
                 <CardContent className="divide-y divide-border p-0">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                    <div>
-                      <Label className="text-sm font-medium">Avatar</Label>
-                      <p className="text-xs text-muted-foreground mt-0.5">PNG, JPG or GIF, up to 2 MB.</p>
-                    </div>
+                    <Label className="text-sm font-medium">Ảnh đại diện</Label>
                     <div className="sm:col-span-2 flex items-center gap-3">
                       <div className="w-11 h-11 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 flex items-center justify-center font-semibold text-sm">
                         {user.username.slice(0, 2).toUpperCase()}
                       </div>
-                      <Button type="button" variant="outline" size="sm" onClick={() => toast.info('Avatar tự động dùng 2 ký tự đầu tên tài khoản.')}>
-                        Change
-                      </Button>
-                      <Button type="button" variant="ghost" size="sm" className="text-muted-foreground">
-                        Remove
+                      <Button type="button" variant="outline" size="sm" onClick={() => toast.info('Avatar dùng 2 ký tự đầu tên tài khoản.')}>
+                        Đổi
                       </Button>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                    <div>
-                      <Label className="text-sm font-medium">Username</Label>
-                      <p className="text-xs text-muted-foreground mt-0.5">Your public handle. It appears in audit logs.</p>
-                    </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
+                    <Label className="text-sm font-medium">Tên tài khoản</Label>
                     <div className="sm:col-span-2">
                       <div className="flex items-center h-9 rounded-md border border-input bg-muted/30 px-3 text-sm">
-                        <span className="text-muted-foreground mr-1">synapse.ai/</span>
-                        <span className="font-medium text-foreground">{user.username}</span>
+                        <span className="font-medium text-foreground">@{user.username}</span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                    <div>
-                      <Label htmlFor="profile-email" className="text-sm font-medium">Public email</Label>
-                      <p className="text-xs text-muted-foreground mt-0.5">Only verified addresses can be shown.</p>
-                    </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
+                    <Label htmlFor="profile-email" className="text-sm font-medium">Email</Label>
                     <div className="sm:col-span-2">
                       <Input id="profile-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-9" />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                    <div>
-                      <Label htmlFor="profile-bio" className="text-sm font-medium">Bio</Label>
-                      <p className="text-xs text-muted-foreground mt-0.5">A short introduction shown on your profile card.</p>
-                    </div>
+                    <Label htmlFor="profile-bio" className="text-sm font-medium">Giới thiệu</Label>
                     <div className="sm:col-span-2 space-y-1">
                       <Textarea
                         id="profile-bio"
@@ -380,10 +355,7 @@ export default function ProfileSettings({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                    <div>
-                      <Label className="text-sm font-medium">Links</Label>
-                      <p className="text-xs text-muted-foreground mt-0.5">Your website, blog or social profiles. Up to 5 links.</p>
-                    </div>
+                    <Label className="text-sm font-medium">Liên kết</Label>
                     <div className="sm:col-span-2 space-y-2">
                       {links.map((link, idx) => (
                         <div key={idx} className="flex items-center gap-2">
@@ -403,23 +375,20 @@ export default function ProfileSettings({
                       ))}
                       {links.length < 5 && (
                         <Button type="button" variant="outline" size="sm" onClick={() => setLinks([...links, ''])}>
-                          <Plus size={14} className="mr-1" /> Add link
+                          <Plus size={14} className="mr-1" /> Thêm liên kết
                         </Button>
                       )}
                     </div>
                   </div>
                 </CardContent>
 
-                <CardFooter className="justify-between bg-muted/20">
-                  <p className="text-xs text-muted-foreground">Tên đăng nhập chỉ có thể đổi mỗi 30 ngày.</p>
-                  <div className="flex items-center gap-2">
-                    <Button type="button" variant="ghost" size="sm" onClick={() => setBio(user.bio || '')}>
-                      Đặt lại
-                    </Button>
-                    <Button type="button" size="sm" onClick={handleSaveProfile} disabled={savingProfile}>
-                      {savingProfile ? 'Đang lưu...' : 'Lưu thay đổi'}
-                    </Button>
-                  </div>
+                <CardFooter className="justify-end gap-2 bg-muted/20">
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setBio(user.bio || '')}>
+                    Đặt lại
+                  </Button>
+                  <Button type="button" size="sm" onClick={handleSaveProfile} disabled={savingProfile}>
+                    {savingProfile ? 'Đang lưu...' : 'Lưu thay đổi'}
+                  </Button>
                 </CardFooter>
               </Card>
             ))}
@@ -432,14 +401,10 @@ export default function ProfileSettings({
                 <Card className="border-border shadow-sm">
                   <CardHeader className="border-b border-border pb-4">
                     <CardTitle className="text-base">Tài khoản</CardTitle>
-                    <CardDescription>Thông tin cá nhân dùng trong nhật ký duyệt hỗ trợ.</CardDescription>
                   </CardHeader>
                   <CardContent className="divide-y divide-border p-0">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                      <div>
-                        <Label className="text-sm font-medium">Họ và tên</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Hiển thị trên hồ sơ và hàng đợi hỗ trợ.</p>
-                      </div>
+                      <Label className="text-sm font-medium">Họ và tên</Label>
                       <div className="sm:col-span-2">
                         <Input
                           value={draftPrefs.fullName}
@@ -448,10 +413,7 @@ export default function ProfileSettings({
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                      <div>
-                        <Label className="text-sm font-medium">Ngày sinh</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Không hiển thị công khai.</p>
-                      </div>
+                      <Label className="text-sm font-medium">Ngày sinh</Label>
                       <div className="sm:col-span-2">
                         <Input
                           type="date"
@@ -461,10 +423,7 @@ export default function ProfileSettings({
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                      <div>
-                        <Label className="text-sm font-medium">Ngôn ngữ</Label>
-                        <p className="text-xs text-muted-foreground mt-0.5">Ngôn ngữ giao diện bảng điều khiển.</p>
-                      </div>
+                      <Label className="text-sm font-medium">Ngôn ngữ</Label>
                       <div className="sm:col-span-2">
                         <select
                           value={draftPrefs.language}
@@ -485,34 +444,24 @@ export default function ProfileSettings({
 
                 <Card className="border-border shadow-sm">
                   <CardHeader className="border-b border-border pb-4">
-                    <CardTitle className="text-base">Mật khẩu (Chuẩn OWASP ASVS)</CardTitle>
-                    <CardDescription>Sử dụng mật khẩu mạnh chưa từng dùng ở dịch vụ khác.</CardDescription>
+                    <CardTitle className="text-base">Đổi mật khẩu</CardTitle>
                   </CardHeader>
                   <form onSubmit={handleChangePassword}>
                     <CardContent className="divide-y divide-border p-0">
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                        <div>
-                          <Label htmlFor="cur-pw" className="text-sm font-medium">Mật khẩu hiện tại</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">Xác nhận danh tính trước khi đổi.</p>
-                        </div>
+                        <Label htmlFor="cur-pw" className="text-sm font-medium">Mật khẩu hiện tại</Label>
                         <div className="sm:col-span-2">
                           <Input id="cur-pw" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required />
                         </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                        <div>
-                          <Label htmlFor="new-pw" className="text-sm font-medium">Mật khẩu mới</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">Tối thiểu 8 ký tự, gồm chữ hoa, thường và số.</p>
-                        </div>
+                        <Label htmlFor="new-pw" className="text-sm font-medium">Mật khẩu mới</Label>
                         <div className="sm:col-span-2">
                           <Input id="new-pw" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} minLength={8} required />
                         </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                        <div>
-                          <Label htmlFor="cfm-pw" className="text-sm font-medium">Xác nhận mật khẩu</Label>
-                          <p className="text-xs text-muted-foreground mt-0.5">Nhập lại mật khẩu mới.</p>
-                        </div>
+                        <Label htmlFor="cfm-pw" className="text-sm font-medium">Xác nhận mật khẩu</Label>
                         <div className="sm:col-span-2">
                           <Input id="cfm-pw" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} minLength={8} required />
                         </div>
@@ -536,14 +485,10 @@ export default function ProfileSettings({
             <Card className="border-border shadow-sm">
               <CardHeader className="border-b border-border pb-4">
                 <CardTitle className="text-base">Giao diện</CardTitle>
-                <CardDescription>Tùy chỉnh màu sắc và phông chữ hiển thị trên toàn bảng điều khiển.</CardDescription>
               </CardHeader>
               <CardContent className="divide-y divide-border p-0">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-start">
-                  <div>
-                    <Label className="text-sm font-medium">Chủ đề</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Tự động theo hệ điều hành nếu chọn Hệ thống.</p>
-                  </div>
+                  <Label className="text-sm font-medium">Chủ đề</Label>
                   <div className="sm:col-span-2 grid grid-cols-3 gap-3">
                     {(['light', 'dark', 'system'] as const).map((t) => {
                       const active = draftPrefs.theme === t;
@@ -573,10 +518,7 @@ export default function ProfileSettings({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Phông chữ chính</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Áp dụng cho văn bản và bảng dữ liệu.</p>
-                  </div>
+                  <Label className="text-sm font-medium">Phông chữ chính</Label>
                   <div className="sm:col-span-2">
                     <select
                       value={draftPrefs.font}
@@ -591,10 +533,7 @@ export default function ProfileSettings({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-5 items-center">
-                  <div>
-                    <Label className="text-sm font-medium">Phông số liệu</Label>
-                    <p className="text-xs text-muted-foreground mt-0.5">Dùng cho các thẻ thống kê số lớn.</p>
-                  </div>
+                  <Label className="text-sm font-medium">Phông số liệu</Label>
                   <div className="sm:col-span-2">
                     <select
                       value={draftPrefs.displayFont}
@@ -607,12 +546,9 @@ export default function ProfileSettings({
                   </div>
                 </div>
               </CardContent>
-              <CardFooter className="justify-between bg-muted/20">
-                <span className="text-xs text-muted-foreground">Lưu trên trình duyệt hiện tại.</span>
-                <div className="flex items-center gap-2">
-                  <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Đặt lại</Button>
-                  <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Đã cập nhật giao diện')}>Lưu thay đổi</Button>
-                </div>
+              <CardFooter className="justify-end gap-2 bg-muted/20">
+                <Button type="button" variant="ghost" size="sm" onClick={resetPrefs}>Đặt lại</Button>
+                <Button type="button" size="sm" onClick={() => applyAndSavePrefs('Đã cập nhật giao diện')}>Lưu thay đổi</Button>
               </CardFooter>
             </Card>
           )}
@@ -623,10 +559,7 @@ export default function ProfileSettings({
             ) : (
               <Card className="border-border shadow-sm">
                 <CardHeader>
-                  <CardTitle className="text-base">Xoay API Key &amp; Kết nối AI Local</CardTitle>
-                  <CardDescription>
-                    Quản lý Key Pool (tránh rate-limit khi demo) hoặc chuyển sang Ollama Local 100% bảo mật
-                  </CardDescription>
+                  <CardTitle className="text-base">API Key &amp; AI Local</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-5">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

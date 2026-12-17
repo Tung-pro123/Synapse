@@ -39,6 +39,7 @@ class ViewerProductLoopsTests(unittest.TestCase):
                     "SYNAPSE_TRACK_URL": "",
                     "SYNAPSE_LLM_URL": "",
                     "SYNAPSE_ABSA_ENABLED": "0",
+                    "SYNAPSE_COMMUNITY_ABSA_REPLY": "0",
                     "SYNAPSE_ABSA_TEACHER_ENABLED": "0",
                 },
             ),
@@ -217,6 +218,13 @@ class ViewerProductLoopsTests(unittest.TestCase):
                     headers=h1,
                     json={"text": "Mình bị trừ tiền hai lần gói tháng này, hoàn giúp mình", "request_id": str(uuid4())},
                 ).raise_for_status().json()
+                # Verify per-comment ABSA inspector lists public comments only (never private support) & blocks viewers
+                self.assertEqual(client.get("/api/analytics/absa/comments", headers=h1).status_code, 403)
+                absa_list = client.get("/api/analytics/absa/comments?film_id=FILM002", headers=op_h).raise_for_status().json()
+                listed_ids = {item["message_id"] for item in absa_list["items"]}
+                self.assertNotIn(sup["id"], listed_ids)
+                self.assertNotIn(spoil_c["id"], listed_ids)
+                self.assertGreaterEqual(absa_list["count"], 1)
                 esc_list = client.get("/api/escalations?status=pending", headers=op_h).raise_for_status().json()
                 esc_ticket = next(t for t in esc_list if t["message_id"] == sup["id"])
                 client.post(

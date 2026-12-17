@@ -550,24 +550,24 @@ export default function EscalationQueue({ inbox, dateRange, reviewerName }: Esca
                       onChange={(e) => setDraftReply(e.target.value)}
                       rows={3}
                       className="text-sm"
-                      placeholder="Nhập câu trả lời của nhân viên hỗ trợ..."
+                      placeholder="Nhập câu trả lời..."
                     />
                   ) : (
                     <div className="text-xs text-muted-foreground bg-muted/30 p-2.5 rounded border border-border">
                       <span className="font-semibold text-foreground">AI nháp: </span>
-                      {ticket.ai_draft_reply || '(Chưa có câu nháp — cần nhân viên soạn trực tiếp)'}
+                      {ticket.ai_draft_reply || '(Chưa có nháp)'}
                     </div>
                   )}
                   {kbEditingId === ticket.id && (
                     <div className="space-y-2 p-3 rounded-lg border border-blue-500/30 bg-blue-500/5">
                       <p className="text-xs font-semibold text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
-                        <BookPlus size={13} /> Bổ sung vào Kho tri thức (Module 02)
+                        <BookPlus size={13} /> Thêm vào Kho tri thức
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <Input
                           value={kbTitle}
                           onChange={(e) => setKbTitle(e.target.value)}
-                          placeholder="Tiêu đề chính sách / phim..."
+                          placeholder="Tiêu đề..."
                           className="h-8 text-xs sm:col-span-2"
                         />
                         <Input
@@ -582,7 +582,7 @@ export default function EscalationQueue({ inbox, dateRange, reviewerName }: Esca
                         onChange={(e) => setKbContent(e.target.value)}
                         rows={2}
                         className="text-xs"
-                        placeholder="Nội dung chính sách chuẩn để AI dùng trả lời cho các câu hỏi sau..."
+                        placeholder="Nội dung chính sách..."
                       />
                       <div className="flex justify-end gap-2">
                         <Button type="button" size="sm" variant="ghost" onClick={() => setKbEditingId(null)}>

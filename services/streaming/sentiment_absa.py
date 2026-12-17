@@ -385,6 +385,26 @@ def _require_ml():
     return torch, nn, F, DataLoader, Dataset, AutoConfig, AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
 
 
+def masked_irony_loss(logits, labels, weights=None):
+    import torch.nn.functional as functional
+
+    mask = logits.new_tensor([type(label) is bool for label in labels])
+    targets = logits.new_tensor([label is True for label in labels])
+    if weights is not None:
+        mask = mask * weights
+    losses = functional.binary_cross_entropy_with_logits(logits.float(), targets.float(), reduction="none")
+    return (losses * mask).sum() / mask.sum().clamp_min(1e-6)
+
+
+def load_absa_weights(model, checkpoint, *, initialize_irony=False):
+    if not initialize_irony or checkpoint.get("architecture_version", 2) == 3:
+        model.load_state_dict(checkpoint["model_state_dict"])
+        return
+    incompatible = model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+    if set(incompatible.missing_keys) != {"irony_head.weight", "irony_head.bias"} or incompatible.unexpected_keys:
+        raise ValueError(f"Unexpected V2 weights: {incompatible}")
+
+
 def _build_model_and_dataset_classes():
     torch, nn, F, DataLoader, Dataset, AutoConfig, AutoModel, AutoTokenizer, get_sched = _require_ml()
 
@@ -410,12 +430,14 @@ def _build_model_and_dataset_classes():
                 "uncertain_target": t["uncertain_target"],
                 "uncertain_mask": t["uncertain_mask"],
                 "sample_weight": self.sample_weights[idx],
+                "ironic": self.rows[idx].get("ironic"),
             }
 
     class ViSoBERTMultiTaskClassifier(nn.Module):
         """ViSoBERT backbone with 7-aspect sentiment heads + multi-label intent & uncertain heads."""
 
-        def __init__(self, backbone: str = DEFAULT_BACKBONE, dropout: float = 0.2, from_config_only: bool = False) -> None:
+        def __init__(self, backbone: str = DEFAULT_BACKBONE, dropout: float = 0.2, from_config_only: bool = False,
+                     irony_head: bool = False) -> None:
             super().__init__()
             if from_config_only:
                 config = AutoConfig.from_pretrained(backbone)
@@ -445,6 +467,7 @@ def _build_model_and_dataset_classes():
                 nn.Linear(hidden // 2, len(INTENTS)),
             )
             self.uncertain_head = nn.Linear(pooled_dim, 1)
+            self.irony_head = nn.Linear(pooled_dim, 1) if irony_head else None
 
         def encode_pooled(self, input_ids, attention_mask):
             out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
@@ -455,11 +478,15 @@ def _build_model_and_dataset_classes():
             pooled = torch.cat([cls_vec, mean_vec], dim=-1)
             return self.dropout(self.norm(pooled))
 
-        def forward(self, input_ids, attention_mask):
+        def forward(self, input_ids, attention_mask, *, include_irony=False):
             feat = self.encode_pooled(input_ids, attention_mask)
             aspect_logits = torch.stack([head(feat) for head in self.aspect_heads], dim=1)
             intent_logits = self.intent_head(feat)
             uncertain_logits = self.uncertain_head(feat).squeeze(-1)
+            if include_irony:
+                if self.irony_head is None:
+                    raise ValueError("Checkpoint has no irony head")
+                return aspect_logits, intent_logits, uncertain_logits, self.irony_head(feat).squeeze(-1)
             return aspect_logits, intent_logits, uncertain_logits
 
     return torch, nn, F, DataLoader, AutoTokenizer, get_sched, ABSADataset, ViSoBERTMultiTaskClassifier
@@ -483,6 +510,7 @@ def make_collate_fn(tokenizer, max_length: int, torch_mod):
             "uncertain_target": torch_mod.tensor([b["uncertain_target"] for b in batch], dtype=torch_mod.float32),
             "uncertain_mask": torch_mod.tensor([b["uncertain_mask"] for b in batch], dtype=torch_mod.float32),
             "sample_weight": torch_mod.tensor([b.get("sample_weight", 1.0) for b in batch], dtype=torch_mod.float32),
+            "ironic": [b.get("ironic") for b in batch],
         }
 
     return _collate
@@ -569,6 +597,7 @@ def collect_raw_logits(
     batch_size: int = 32,
     max_length: int = 256,
     device: str | None = None,
+    include_irony: bool = False,
 ):
     """Run batched forward pass once and return raw CPU float tensors plus latency ms/comment."""
     torch, _, _, DataLoader, _, _, ABSADataset, _ = _build_model_and_dataset_classes()
@@ -584,31 +613,37 @@ def collect_raw_logits(
     aspect_chunks = []
     intent_chunks = []
     uncertain_chunks = []
+    irony_chunks = []
     started = time.perf_counter()
     with torch.no_grad():
         for batch in loader:
             input_ids = batch["input_ids"].to(dev)
             attention_mask = batch["attention_mask"].to(dev)
             with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
-                a_logits, i_logits, u_logits = model(input_ids, attention_mask)
+                outputs = model(input_ids, attention_mask, include_irony=True) if include_irony else model(input_ids, attention_mask)
+                a_logits, i_logits, u_logits = outputs[:3]
+            if include_irony:
+                irony_chunks.append(outputs[3].float().cpu())
             aspect_chunks.append(a_logits.float().cpu())
             intent_chunks.append(i_logits.float().cpu())
             uncertain_chunks.append(u_logits.float().cpu())
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     ms_per_row = round(elapsed_ms / max(1, len(records)), 3)
     if not aspect_chunks:
-        return (
+        result = (
             torch.zeros((0, len(ASPECTS), len(ASPECT_CLASSES)), dtype=torch.float32),
             torch.zeros((0, len(INTENTS)), dtype=torch.float32),
             torch.zeros((0,), dtype=torch.float32),
             ms_per_row,
         )
-    return (
+        return (*result, torch.zeros((0,))) if include_irony else result
+    result = (
         torch.cat(aspect_chunks, dim=0),
         torch.cat(intent_chunks, dim=0),
         torch.cat(uncertain_chunks, dim=0),
         ms_per_row,
     )
+    return (*result, torch.cat(irony_chunks)) if include_irony else result
 
 
 def focal_cross_entropy(
@@ -905,6 +940,7 @@ def train_and_evaluate(
     cpu_threads: int | None = None,
     from_config_only: bool = False,
     seed: int = 42,
+    irony_loss_weight: float = 0.0,
 ) -> dict[str, Any]:
     """Fine-tune multi-task ViSoBERT with Gold/Silver sample weights, VRAM guard & Gold-only validation selection."""
     torch, nn, F, DataLoader, AutoTokenizer, get_sched, ABSADataset, ViSoBERTMultiTaskClassifier = (
@@ -924,6 +960,11 @@ def train_and_evaluate(
         vram_guard=vram_guard,
     )
     train_raw = read_rows(splits_dir / "train.jsonl")
+    if not math.isfinite(irony_loss_weight) or irony_loss_weight < 0:
+        raise ValueError("Irony loss weight must be finite and nonnegative")
+    irony_enabled = irony_loss_weight > 0
+    if irony_enabled and not any(type(r.get("ironic")) is bool for r in train_raw):
+        raise ValueError("Irony training requires boolean training labels")
     val_raw = read_rows(splits_dir / "validation.jsonl")
     val_eval_rows = [r for r in val_raw if is_reference_label(r)]
     if not val_eval_rows:
@@ -941,10 +982,11 @@ def train_and_evaluate(
     )
 
     tokenizer = AutoTokenizer.from_pretrained(backbone)
-    model = ViSoBERTMultiTaskClassifier(backbone=backbone, from_config_only=from_config_only).to(dev)
-    if init_checkpoint is not None and Path(init_checkpoint).is_file():
+    model = ViSoBERTMultiTaskClassifier(backbone=backbone, from_config_only=from_config_only,
+                                        irony_head=irony_enabled).to(dev)
+    if init_checkpoint is not None:
         init_ckpt = torch.load(Path(init_checkpoint), map_location=dev, weights_only=True)
-        model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
+        load_absa_weights(model, init_ckpt, initialize_irony=irony_enabled)
     collate_fn = make_collate_fn(tokenizer, max_length, torch)
     train_loader = DataLoader(ABSADataset(train_rows), batch_size=eff_micro_bs, shuffle=True, collate_fn=collate_fn)
 
@@ -976,7 +1018,8 @@ def train_and_evaluate(
             sample_w = batch["sample_weight"].to(dev)
 
             with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
-                aspect_logits, intent_logits, uncertain_logits = model(input_ids, attention_mask)
+                outputs = model(input_ids, attention_mask, include_irony=irony_enabled)
+                aspect_logits, intent_logits, uncertain_logits = outputs[:3]
                 aspect_loss = torch.tensor(0.0, device=dev)
                 active_heads = 0
                 for a_idx in range(len(ASPECTS)):
@@ -1010,6 +1053,8 @@ def train_and_evaluate(
                     uncertain_loss = (per_u * unc_w).sum() / unc_w.sum().clamp(min=1e-6)
 
                 raw_loss = aspect_loss + 0.85 * intent_loss + 0.35 * uncertain_loss
+                if irony_enabled:
+                    raw_loss = raw_loss + irony_loss_weight * masked_irony_loss(outputs[3], batch["ironic"], sample_w)
                 loss = raw_loss / float(grad_accum)
 
             scaler.scale(loss).backward()
@@ -1063,6 +1108,9 @@ def train_and_evaluate(
                     "model_state_dict": model.state_dict(),
                     "backbone": backbone,
                     "from_config_only": from_config_only,
+                    "architecture_version": 3 if irony_enabled else 2,
+                    "irony_loss_weight": irony_loss_weight,
+                    **({"model_version_prefix": "visobert-absa-v3"} if irony_enabled else {}),
                     "epoch": epoch,
                 },
                 ckpt_path,
@@ -1115,6 +1163,9 @@ def train_and_evaluate(
             "model_state_dict": ckpt["model_state_dict"],
             "backbone": backbone,
             "from_config_only": from_config_only,
+            "architecture_version": 3 if irony_enabled else 2,
+            "irony_loss_weight": irony_loss_weight,
+            **({"model_version_prefix": "visobert-absa-v3"} if irony_enabled else {}),
             "epoch": best_epoch,
             "logit_bias": logit_bias,
             "temperature": temperature,
@@ -1193,6 +1244,7 @@ def main() -> None:
     parser.add_argument("--playback-head-weight", type=float, default=1.75)
     parser.add_argument("--no-logit-adjustment", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--irony-loss-weight", type=float, default=0.0)
     args = parser.parse_args()
 
     summary = train_and_evaluate(
@@ -1216,6 +1268,7 @@ def main() -> None:
         playback_head_weight=args.playback_head_weight,
         enable_logit_adjustment=not args.no_logit_adjustment,
         seed=args.seed,
+        irony_loss_weight=args.irony_loss_weight,
     )
     print(json.dumps({
         "best_epoch": summary["best_epoch"],

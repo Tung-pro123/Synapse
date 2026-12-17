@@ -4,7 +4,7 @@ Ngày 14/12/2026 · [Kế hoạch sửa S0–S6 và prompt bàn giao](ke-hoach-s
 
 **Câu chuyện chính:** Người xem thích phim nhưng ứng dụng bị đứng hình. Nếu chỉ đọc một nhãn tích cực, đội vận hành dễ bỏ lỡ lỗi phát. Synapse cho thấy từng ý, trả lời câu hỏi có căn cứ và cho phép kiểm tra lại bằng chứng.
 
-Demo chạy trên SQLite riêng, dữ liệu phim mẫu và ViSoBERT v2 CPU. S3 và S5 có cờ bật riêng. Môi trường demo tắt Gemini và collector.
+Demo chạy trên SQLite riêng, dữ liệu phim mẫu và ViSoBERT v2 CPU. Phản hồi nền bật mặc định. Cảnh báo lỗi phát có cờ bật riêng. Môi trường demo tắt Gemini và collector.
 
 ## Chạy bản demo cục bộ
 
@@ -16,7 +16,7 @@ Từ thư mục gốc trên PowerShell, dùng môi trường Python của dự �
 
 Mở `http://127.0.0.1:5190/login`. Dùng `--frontend-port` và `--backend-port` để chọn cổng khác khi cần. Chọn `--mode fixture` để dùng luật dự phòng. Thêm `--smoke` để chạy các ca API vào DB riêng và ghi `smoke.json`. Dùng `Ctrl+C` để dừng máy chủ.
 
-Bỏ `--absa-reply` để dùng luồng phản hồi cơ sở. Thêm `--playback-alerts` nếu đội diễn tập kịch bản cảnh báo. Với `--mode fixture --absa-reply`, dùng câu hỏi lịch riêng vì luật có thể bỏ sót ý hỏi lịch trong câu ba ý. Đợi terminal báo đã khởi động API sau khi làm nóng model rồi mới đăng nhập.
+Mặc định, hệ thống xác nhận ngay khi lưu bình luận và xử lý nhãn, phản hồi ở nền. Khi cần đối chiếu với luồng đồng bộ cũ, chạy với `--sync-reply` thay cho `--absa-reply`. Thêm `--playback-alerts` để diễn tập cảnh báo. Với `--mode fixture`, dùng câu hỏi lịch riêng vì luật có thể bỏ sót ý hỏi lịch trong câu ba ý. Đợi terminal báo đã khởi động API sau khi làm nóng model rồi mới đăng nhập.
 
 ## Chuẩn bị trước giờ thi
 

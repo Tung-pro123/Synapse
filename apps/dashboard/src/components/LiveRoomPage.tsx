@@ -71,7 +71,6 @@ function getFilmParam(): string | null {
 
 export default function LiveRoomPage({
   token,
-  user,
   canManage,
   onBackToCatalog,
   onGoDashboard,
@@ -453,10 +452,7 @@ export default function LiveRoomPage({
                   <div className="aspect-video flex flex-col items-center justify-center bg-[#121725] text-slate-400 p-8 text-center space-y-2">
                     <Sparkles size={26} className="text-[#F59E0B]" />
                     <p className="text-sm font-semibold text-white">
-                      {room.film_title || room.film_id} · Phòng trò chuyện trực tiếp
-                    </p>
-                    <p className="text-xs text-slate-400">
-                      Phim này chưa gắn video URL, khán giả vẫn có thể giao lưu trực tiếp trong khung chat bên cạnh.
+                      {room.film_title || room.film_id}
                     </p>
                   </div>
                 )}
@@ -490,12 +486,9 @@ export default function LiveRoomPage({
               <div className="border-b border-[#242D42] px-4 py-3 flex items-center justify-between gap-2">
                 <div>
                   <h2 className="font-display text-sm font-bold text-white">Chat phòng chiếu</h2>
-                  <p className="text-[11px] text-slate-400">
-                    {room.slow_mode_seconds > 0
-                      ? `Gửi chậm: ${room.slow_mode_seconds}s/tin`
-                      : 'Tự do trao đổi'}
-                    {room.spoiler_filter_enabled ? ' · Tự che spoiler' : ''}
-                  </p>
+                  {room.slow_mode_seconds > 0 && (
+                    <p className="text-[11px] text-slate-400">Chậm {room.slow_mode_seconds}s</p>
+                  )}
                 </div>
                 {canManage && (
                   <div className="flex items-center gap-1.5">
@@ -553,7 +546,7 @@ export default function LiveRoomPage({
               <div className="flex-1 overflow-y-auto p-4 space-y-2.5 text-sm">
                 {messages.length === 0 ? (
                   <p className="text-center text-xs text-slate-500 py-8">
-                    Chưa có tin nhắn nào trong phòng. Hãy gửi lời chào đầu tiên!
+                    Chưa có tin nhắn.
                   </p>
                 ) : (
                   messages.map((m) => {
@@ -581,7 +574,7 @@ export default function LiveRoomPage({
                         {isHiddenSpoiler ? (
                           <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-amber-500/40 bg-[#171E2F] px-2.5 py-1.5 text-[11px] text-amber-200">
                             <span className="inline-flex items-center gap-1">
-                              <EyeOff size={12} /> Tin nghi vấn tiết lộ nội dung
+                              <EyeOff size={12} /> Ẩn vì có Spoiler
                             </span>
                             <button
                               type="button"
@@ -646,8 +639,8 @@ export default function LiveRoomPage({
                     onChange={(e) => setDraft(e.target.value)}
                     placeholder={
                       cooldownLeft > 0
-                        ? `Đợi ${cooldownLeft}s (gửi chậm)...`
-                        : `Nhắn với tư cách @${user.username}...`
+                        ? `Đợi ${cooldownLeft}s...`
+                        : 'Nhập tin nhắn...'
                     }
                     className="flex-1 rounded-xl border border-[#242D42] bg-[#121725] px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-[#F59E0B] focus:outline-none"
                   />

@@ -69,7 +69,13 @@ def _ingest_pilot_rows(path: Path, btc_ids: set[str], records: list[dict], *, fi
             ))
 
 
-def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), extra_active=(), group_btc_by_core: bool = False):
+def _partitioned_irony(row):
+    return ("irony_source" in row or row.get("label_origin") == "synthetic_irony_v1"
+            or ("pair_id" in row and "ironic" in row and "split" in row))
+
+
+def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), extra_active=(),
+            group_btc_by_core: bool = False, irony_paths=(), irony_weak_weight=None):
     film_titles = None
     if group_btc_by_core:
         from .sentiment_expand import load_film_titles
@@ -94,6 +100,8 @@ def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), e
     authored_paths = [authored, *extra_authored]
     for a_path in authored_paths:
         for row in read_rows(Path(a_path)):
+            if _partitioned_irony(row):
+                raise ValueError(f"{row['id']}: use a partition-aware irony training input")
             parent = row.get("derived_from")
             if parent is not None and parent not in btc_ids:
                 raise ValueError(f"Missing source comment for {row['id']}: {parent}")
@@ -106,6 +114,8 @@ def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), e
     for act_path in extra_active:
         for row in read_rows(Path(act_path)):
             item = row.get("item") if isinstance(row.get("item"), dict) else row
+            if _partitioned_irony(row) or _partitioned_irony(item):
+                raise ValueError(f"{row.get('id')}: use a partition-aware irony training input")
             text = str(item.get("text") or "").strip()
             ann_raw = row.get("annotation")
             if not text or not isinstance(ann_raw, dict):
@@ -130,6 +140,29 @@ def prepare(movie_csv, pilot, authored, *, extra_pilots=(), extra_authored=(), e
                 family=row.get("family"),
                 derived_from=row.get("derived_from"),
             ))
+    if irony_weak_weight is not None and not 0.05 <= irony_weak_weight <= 0.35:
+        raise ValueError("Invalid irony weak weight")
+    for path in irony_paths:
+        for row in read_rows(Path(path)):
+            partition = {"train": "train", "dev": "validation", "validation": "validation", "test": "test"}.get(row.get("split"))
+            label = row.get("ironic")
+            provenance = row.get("irony_source")
+            if provenance is None and row.get("label_origin") == "synthetic_irony_v1":
+                provenance = "synthetic"
+            if not partition or provenance not in {"synthetic", "real"} or (label is not None and type(label) is not bool):
+                raise ValueError(f"{row.get('id')}: invalid irony partition, provenance or label")
+            reviewed = row.get("reviewed") is True
+            votes = row.get("review_votes")
+            if reviewed and (row.get("label_origin") != "human_agreed" or not isinstance(votes, dict) or len(votes) < 2):
+                raise ValueError(f"{row['id']}: independent review votes required")
+            if not reviewed and (partition != "train" or provenance != "synthetic" or irony_weak_weight is None):
+                continue
+            records.append(dict(row, source=f"irony_{provenance}", irony_source=provenance,
+                                aspect_labels=None, locked_split=partition,
+                                annotation=canonical(row["annotation"], row["text"]),
+                                label_origin="human_agreed" if reviewed else "synthetic_irony_v1",
+                                quality_tier="gold" if reviewed else "silver",
+                                sample_weight=1.0 if reviewed else irony_weak_weight))
     ids = set()
     for row in records:
         if row["id"] in ids or not row["text"].strip():
@@ -147,10 +180,12 @@ def main():
     parser.add_argument("--authored", type=Path, default=Path("data/sentiment/synapse_authored_v1.jsonl"))
     parser.add_argument("--extra-authored", type=Path, action="append", default=[])
     parser.add_argument("--extra-active", type=Path, action="append", default=[])
+    parser.add_argument("--irony-input", type=Path, action="append", default=[])
+    parser.add_argument("--irony-weak-weight", type=float)
     parser.add_argument("--group-btc-by-core", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    inputs = [args.vimovie, args.pilot, args.authored, *args.extra_pilot, *args.extra_authored, *args.extra_active]
+    inputs = [args.vimovie, args.pilot, args.authored, *args.extra_pilot, *args.extra_authored, *args.extra_active, *args.irony_input]
     if args.out.suffix.lower() != ".jsonl" or args.out.resolve() in {path.resolve() for path in inputs}:
         parser.error("Choose a separate JSONL output file")
     rows = prepare(
@@ -160,6 +195,8 @@ def main():
         extra_pilots=args.extra_pilot,
         extra_authored=args.extra_authored,
         extra_active=args.extra_active,
+        irony_paths=args.irony_input,
+        irony_weak_weight=args.irony_weak_weight,
         group_btc_by_core=bool(args.group_btc_by_core or args.extra_pilot),
     )
     write_rows(args.out, rows)
